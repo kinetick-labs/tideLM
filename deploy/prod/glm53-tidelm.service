@@ -1,0 +1,25 @@
+# systemd USER unit: GLM-5.3-Flash on tideLM (Rust engine), drop-in for glm53-tensorfold.service.
+# Install (does NOT start it):  deploy/prod/install.sh   (copies this to ~/.config/systemd/user/)
+# Switch:   deploy/prod/switch-to-tidelm.sh     Rollback: deploy/prod/rollback-to-tensorfold.sh
+# Conflicts= works both ways: starting this unit stops TensorFold, starting TensorFold stops this.
+[Unit]
+Description=GLM-5.3-Flash SAGE REXL3 2.48bpw on tideLM (INT8 dense prefill, c4s75, thinking budget 1024/1024), OpenAI API on :8083 (PORT in the env file)
+After=docker.service
+Wants=docker.service
+Conflicts=glm53-tensorfold.service qwen38-flash-next-tensorfold.service
+
+[Service]
+Type=simple
+# the frozen profile; TIDELM_PROD_REPO / TIDELM_PROD_PORT come from it too
+EnvironmentFile=%h/.config/tidelm-prod/glm53-tidelm.env
+ExecStartPre=-/usr/bin/docker rm -f glm53-prod tidelm-rank0
+# scripts/tide.sh start returns once the engine is up; the unit then follows the container's log
+ExecStart=/bin/bash -c 'cd "$TIDELM_PROD_REPO" && scripts/tide.sh start %h/.config/tidelm-prod/glm53-tidelm.env && exec /usr/bin/docker logs -f tidelm-rank0'
+ExecStop=/bin/bash -c 'cd "$TIDELM_PROD_REPO" && scripts/tide.sh stop %h/.config/tidelm-prod/glm53-tidelm.env'
+Restart=on-failure
+RestartSec=30
+TimeoutStartSec=1500
+TimeoutStopSec=120
+
+[Install]
+WantedBy=default.target

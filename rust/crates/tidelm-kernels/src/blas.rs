@@ -62,6 +62,11 @@ impl Blas {
         Ok(Blas { h })
     }
 
+    /// the cuBLAS handle (bound to this Blas's stream)
+    pub fn raw(&self) -> Handle {
+        self.h
+    }
+
     /// y[M][N] (row-major, ldy) = x[M][K] (row-major) . W, fp32 accumulation; W row-major
     /// [K][N] (`w_t` false) or [N][K] (`w_t` true: x . W^T, F.linear's weight).
     pub fn gemm_rm(&self, m: usize, n: usize, k: usize, x: Mat, w: Mat, w_t: bool, y: *mut c_void, y_ty: c_int,

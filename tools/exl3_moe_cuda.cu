@@ -2000,6 +2000,84 @@ __global__ void __launch_bounds__(256) dense_out4w_kernel(const float* __restric
 }
 
 // down_epilogue then combine in one launch: rotate * svh_d, then sum over the top-k slots in order.
+// int8 dense prefill (TIDELM_INT8_DENSE=1, opt-in, not bit-exact): dense_rot4w's rotation with the row
+// quantized to int8 at one symmetric scale a row (amax / 127, written to rs[r]); a warp a row over all of
+// K, two passes (amax, then the int8 stores: the second re-reads the row, mostly from L2).
+template <typename TIN>
+__global__ void __launch_bounds__(256) dense_rot8w_kernel(const TIN* __restrict__ x, int x_stride,
+        const half* __restrict__ suh, int8_t* __restrict__ out, float* __restrict__ rs, int K, int G, int R) {
+    pdl_enter();
+    const int r = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (r >= R) return;
+    const TIN* xr = x + (size_t)r * x_stride + 4 * lane;
+    const half* sr = suh + (size_t)(r % G) * K + 4 * lane;
+    float am = 0.f;
+    for (int b = 0; b < K; b += 128) {
+        float v[4], sv[4];
+        ld4f<TIN>(xr + b, v);
+        ld4f<half>(sr + b, sv);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] = v[j] * sv[j];
+        fwht128(v, lane);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) am = fmaxf(am, fabsf(v[j]));
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+    am *= HAD_SCALE;
+    const float inv = am > 0.f ? 127.f / am : 0.f;
+    if (lane == 0) rs[r] = am * (1.f / 127.f);
+    int8_t* o = out + (size_t)r * K + 4 * lane;
+    for (int b = 0; b < K; b += 128) {
+        float v[4], sv[4];
+        ld4f<TIN>(xr + b, v);
+        ld4f<half>(sr + b, sv);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] = v[j] * sv[j];
+        fwht128(v, lane);
+        char4 q;
+        q.x = (signed char)__float2int_rn(fminf(fmaxf(v[0] * HAD_SCALE * inv, -127.f), 127.f));
+        q.y = (signed char)__float2int_rn(fminf(fmaxf(v[1] * HAD_SCALE * inv, -127.f), 127.f));
+        q.z = (signed char)__float2int_rn(fminf(fmaxf(v[2] * HAD_SCALE * inv, -127.f), 127.f));
+        q.w = (signed char)__float2int_rn(fminf(fmaxf(v[3] * HAD_SCALE * inv, -127.f), 127.f));
+        *reinterpret_cast<char4*>(o + b) = q;
+    }
+}
+
+// dense_out4w over the int8 GEMM's int32 output: z * rs[r] * ws (the row's and the weights' scales), then
+// the same rotation and rounding as dense_out4w
+__global__ void __launch_bounds__(256) dense_out8w_kernel(const int* __restrict__ Z, const float* __restrict__ rs,
+        float ws, const half* __restrict__ svh, void* __restrict__ out, int rows, int N, int G, int out_bf16,
+        int out_stride) {
+    const size_t ldy = out_stride ? (size_t)out_stride : (size_t)N;
+    pdl_enter();
+    const int r = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (r >= rows) return;
+    const float sc = rs[r] * ws;
+    const int b1 = min(N, (int)(blockIdx.y + 1) * 512);
+#pragma unroll 2
+    for (int b = blockIdx.y * 512; b < b1; b += 128) {
+        const int n = b + 4 * lane;
+        const int4 z = *reinterpret_cast<const int4*>(Z + (size_t)r * N + n);
+        float v[4] = {(float)z.x * sc, (float)z.y * sc, (float)z.z * sc, (float)z.w * sc};
+        fwht128(v, lane);
+        float sv[4];
+        ld4f<half>(svh + (size_t)(r % G) * N + n, sv);
+        if (out_bf16) {
+            uint2 u;
+            __nv_bfloat16* e = reinterpret_cast<__nv_bfloat16*>(&u);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) e[j] = __float2bfloat16_rn(v[j] * HAD_SCALE * sv[j]);
+            *reinterpret_cast<uint2*>(reinterpret_cast<__nv_bfloat16*>(out) + r * ldy + n) = u;
+        } else {
+            float4 y;
+            y.x = v[0] * HAD_SCALE * sv[0]; y.y = v[1] * HAD_SCALE * sv[1];
+            y.z = v[2] * HAD_SCALE * sv[2]; y.w = v[3] * HAD_SCALE * sv[3];
+            *reinterpret_cast<float4*>(reinterpret_cast<float*>(out) + r * ldy + n) = y;
+        }
+    }
+}
+
 __global__ void down_combine_kernel(const float* __restrict__ Z, const int* __restrict__ pick,
                                     const half* __restrict__ svh_d,
                                     const float* __restrict__ wts, float* __restrict__ out, int P, int D, int SK,
@@ -2543,6 +2621,29 @@ void exl3m_dense_out(const float* Z, const void* svh, void* out, int rows, int N
     }
     dim3 grid((unsigned)rows, (unsigned)(N / 128));
     pdl_launch(exl3::dense_out_kernel, grid, 32, 0, s, Z, (const half*)svh, out, rows, N, SK, G, out_bf16, out_stride);
+}
+
+// int8 dense prefill (TIDELM_INT8_DENSE): 0 launched, 1 not applicable (the caller runs the fp16 path)
+int exl3m_dense_rot8(const void* x, int x_stride, const void* suh, void* out8, void* rs, int rows, int K, int G,
+                     int x_bf16, cudaStream_t s) {
+    if (!(rows > 0 && al8(x) && x_stride % 4 == 0 && al8(suh) && al8(out8) && al8(rs) && K % 128 == 0)) return 1;
+    const dim3 g((unsigned)((rows + 7) / 8));
+    if (x_bf16)
+        pdl_launch(exl3::dense_rot8w_kernel<__nv_bfloat16>, g, 256, 0, s, (const __nv_bfloat16*)x, x_stride,
+                   (const half*)suh, (int8_t*)out8, (float*)rs, K, G, rows);
+    else
+        pdl_launch(exl3::dense_rot8w_kernel<half>, g, 256, 0, s, (const half*)x, x_stride, (const half*)suh,
+                   (int8_t*)out8, (float*)rs, K, G, rows);
+    return 0;
+}
+
+int exl3m_dense_out8(const void* Z, const void* rs, float ws, const void* svh, void* out, int rows, int N, int G,
+                     int out_bf16, int out_stride, cudaStream_t s) {
+    if (!(rows > 0 && al16(Z) && al8(svh) && (out_bf16 ? al8(out) : al16(out)) && out_stride % 4 == 0 && N % 128 == 0))
+        return 1;
+    pdl_launch(exl3::dense_out8w_kernel, dim3((unsigned)((rows + 7) / 8), (unsigned)((N + 511) / 512)), 256, 0, s,
+               (const int*)Z, (const float*)rs, ws, (const half*)svh, out, rows, N, G, out_bf16, out_stride);
+    return 0;
 }
 
 void exl3m_down_combine(const float* Z, const int* pick, const void* svh_d, const float* wts, float* out,

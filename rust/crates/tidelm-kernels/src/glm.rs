@@ -10,6 +10,9 @@ extern "C" {
     /// and bit-identical); 1: the caller runs cublasGemmEx itself
     pub fn glm_gemm_f16f32_tuned(handle: *mut c_void, m: c_int, n: c_int, k: c_int, x: *const c_void, ldx: c_int,
                                  w: *const c_void, ldw: c_int, y: *mut c_void, ldy: c_int) -> c_int;
+    /// int8 dense prefill (TIDELM_INT8_DENSE): z[m][n] i32 = x8[m][k] i8 . wt[n][k]^T i8 (cublasLt IMMA); 0 ok
+    pub fn glm_gemm_i8i32(handle: *mut c_void, m: c_int, n: c_int, k: c_int, x8: *const c_void, wt: *const c_void,
+                          z: *mut c_void) -> c_int;
 }
 
 extern "C" {
@@ -75,6 +78,9 @@ extern "C" {
     /// `glm_exl3_unpack` for codebook `cb`: 2 mul1, 3 exlr8's (exl3::CB_MCG_E4M3)
     pub fn glm_exl3_unpack_cb(stream: CudaStream, trellis: *const c_void, k: c_int, n: c_int, bits: c_int, cb: c_int,
                               w: *mut c_void) -> c_int;
+    /// int8 dense prefill: the trellis to int8 Wt [N][K] (q = rint(v * inv)); 1 not applicable
+    pub fn glm_exl3_unpack_i8t(stream: CudaStream, trellis: *const c_void, k: c_int, n: c_int, bits: c_int, cb: c_int,
+                               inv: f32, wt: *mut c_void) -> c_int;
     pub fn glm_member_codes(stream: CudaStream, pair: *const c_void, n: c_int, k: c_int, out: *mut c_void) -> c_int;
     pub fn glm_count_live(stream: CudaStream, block_slot: *const c_void, nb: c_int, out: *mut c_void) -> c_int;
     pub fn glm_quant_kvb(stream: CudaStream, w: *const c_void, rows: c_int, q: *mut c_void, s_rows: *mut c_void) -> c_int;

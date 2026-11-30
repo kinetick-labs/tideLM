@@ -2762,7 +2762,8 @@ extern "C" int glm_gemm_f16f32_tuned(void* handle, int m, int n, int k, const vo
 // z[m][n] int32 = x8[m][k] int8 . Wt[n][k]^T int8 (both K-major: cuBLASLt's TN int8 layout), IMMA through
 // cublasLt with no workspace, cached a shape. The first call of a full chunk shape (m a multiple of 512, not
 // under stream capture) times the heuristic's no-workspace candidates (up to 8) on the real operands and keeps
-// the fastest (TIDELM_INT8_TUNE=0: the heuristic's first): int32 accumulation is exact, so every algorithm
+// the fastest, only with TIDELM_INT8_TUNE=1 (default: the heuristic's first, measured the fastest at every
+// GLM-5.3-Flash dense shape on GB10; the in-engine timing picked a slower one twice, 30 Nov): int32 accumulation is exact, so every algorithm
 // gives the same bits, and the timing runs write z, which the call then rewrites. No device memory is
 // allocated. Returns 0 on success, else nonzero (the caller then runs the fp16 path from the start).
 namespace {
@@ -2796,7 +2797,7 @@ extern "C" int glm_gemm_i8i32(void* handle, int m, int n, int k, const void* x8,
             cublasLtMatmulPreference_t pr = nullptr;
             size_t wss = 0;
             static int tune = -1;
-            if (tune < 0) { const char* v = getenv("TIDELM_INT8_TUNE"); tune = !(v && v[0] == '0'); }
+            if (tune < 0) { const char* v = getenv("TIDELM_INT8_TUNE"); tune = v && v[0] == '1'; }
             cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
             const bool timed = tune && m % 512 == 0 && cudaStreamIsCapturing(st, &cs) == cudaSuccess &&
                                cs == cudaStreamCaptureStatusNone;

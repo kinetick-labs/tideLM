@@ -4,6 +4,17 @@
 use crate::CudaStream;
 use std::os::raw::{c_int, c_void};
 
+#[link(name = "cublasLt")]
+extern "C" {
+    /// prefill-pg: y[m][n] f32 = x[m][k] f16 . W[k][n] f16 through a per-shape pick (cublasLt where it is faster
+    /// and bit-identical); 1: the caller runs cublasGemmEx itself
+    pub fn glm_gemm_f16f32_tuned(handle: *mut c_void, m: c_int, n: c_int, k: c_int, x: *const c_void, ldx: c_int,
+                                 w: *const c_void, ldw: c_int, y: *mut c_void, ldy: c_int) -> c_int;
+    /// int8 dense prefill (TIDELM_INT8_DENSE): z[m][n] i32 = x8[m][k] i8 . wt[n][k]^T i8 (cublasLt IMMA); 0 ok
+    pub fn glm_gemm_i8i32(handle: *mut c_void, m: c_int, n: c_int, k: c_int, x8: *const c_void, wt: *const c_void,
+                          z: *mut c_void) -> c_int;
+}
+
 extern "C" {
     pub fn glm_embed(stream: CudaStream, ids: *const c_void, t: c_int, q: *const c_void, sc: *const c_void, lo: c_int,
                      vl: c_int, h: c_int, pos: *const c_void, out: *mut c_void) -> c_int;
@@ -13,6 +24,8 @@ extern "C" {
                        world: c_int, esz: c_int) -> c_int;
     pub fn glm_rmsnorm(stream: CudaStream, h: *mut c_void, ldh: i64, a: *const c_void, lda: i64, w: *const c_void,
                        y: *mut c_void, ldy: i64, t: c_int, n: c_int, eps: f32) -> c_int;
+    pub fn glm_hc_pre_rms(stream: CudaStream, h: *const c_void, pre: *const c_void, hy: *mut c_void, w: *const c_void,
+                          y: *mut c_void, ldy: i64, t: c_int, n: c_int, eps: f32) -> c_int;
     pub fn glm_rope(stream: CudaStream, x: *const c_void, xt: i64, xh: i64, y: *mut c_void, yt: i64, yh: i64, t: c_int,
                     h: c_int, cos: *const c_void, sin: *const c_void, pos: *const c_void) -> c_int;
     pub fn glm_kv_fp8(stream: CudaStream, x: *const c_void, ldx: i64, rows: *const c_void, q: *mut c_void, s: *mut c_void,
@@ -65,6 +78,9 @@ extern "C" {
     /// `glm_exl3_unpack` for codebook `cb`: 2 mul1, 3 exlr8's (exl3::CB_MCG_E4M3)
     pub fn glm_exl3_unpack_cb(stream: CudaStream, trellis: *const c_void, k: c_int, n: c_int, bits: c_int, cb: c_int,
                               w: *mut c_void) -> c_int;
+    /// int8 dense prefill: the trellis to int8 Wt [N][K] (q = rint(v * inv)); 1 not applicable
+    pub fn glm_exl3_unpack_i8t(stream: CudaStream, trellis: *const c_void, k: c_int, n: c_int, bits: c_int, cb: c_int,
+                               inv: f32, wt: *mut c_void) -> c_int;
     pub fn glm_member_codes(stream: CudaStream, pair: *const c_void, n: c_int, k: c_int, out: *mut c_void) -> c_int;
     pub fn glm_count_live(stream: CudaStream, block_slot: *const c_void, nb: c_int, out: *mut c_void) -> c_int;
     pub fn glm_quant_kvb(stream: CudaStream, w: *const c_void, rows: c_int, q: *mut c_void, s_rows: *mut c_void) -> c_int;
@@ -84,6 +100,13 @@ extern "C" {
                         resident: *const c_void, hot: *mut c_void, ex_ids: *const c_void, ex_w: *const c_void,
                         demand: *mut c_void, acc: *mut c_void, live: *const c_void, lane_acc: *mut c_void,
                         lane_demand: *mut c_void, lane_stride: i64, row_lane: *const c_void, e: c_int) -> c_int;
+    pub fn glm_router_skip(stream: CudaStream, logits: *const c_void, bias: *const c_void, allowed: *const c_void,
+                           lut: *const c_void, t: c_int, k: c_int, scale: f32, ids: *mut c_void, w: *mut c_void,
+                           resident: *const c_void, hot: *mut c_void, ex_ids: *const c_void, ex_w: *const c_void,
+                           demand: *mut c_void, acc: *mut c_void, live: *const c_void, lane_acc: *mut c_void,
+                           lane_demand: *mut c_void, lane_stride: i64, row_lane: *const c_void, e: c_int, skip: f32,
+                           skip_acc: *mut c_void) -> c_int;
+    pub fn glm_skip_counters(dev: *mut *mut c_void, host: *mut *mut c_void) -> c_int;
     pub fn glm_quant_kvb_bf16(stream: CudaStream, w: *const c_void, rows: c_int, q: *mut c_void, s_rows: *mut c_void) -> c_int;
     pub fn glm_quant_int8_rows(stream: CudaStream, x: *const c_void, rows: c_int, h: c_int, q: *mut c_void,
                                s: *mut c_void) -> c_int;

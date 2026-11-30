@@ -14,6 +14,7 @@ use tidelm_core::numpy_rng::Pcg64;
 use tidelm_core::spec::{verify_sparse, SparseRow};
 
 use crate::forward::{Engine, Nucleus, Sampling, Seg, Want, TMAX};
+use crate::think::ThinkCtrl;
 use crate::Result;
 
 /// First index of the maximum of a bf16 row (torch.argmax over the engine's bf16 logits).
@@ -66,7 +67,9 @@ pub struct Generation {
 }
 
 fn digest(h: u64, logits: &[u16]) -> u64 {
-    logits.iter().fold(h, |h, &x| (h ^ x as u64).wrapping_mul(0x0000_0100_0000_01b3))
+    logits.iter().fold(h, |h, &x| {
+        (h ^ x as u64).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 /// Greedy verification of `block` = [tok, drafts..] against its rows' argmaxes `am`: the
@@ -119,7 +122,11 @@ pub struct DecodeOptions {
 
 impl DecodeOptions {
     pub fn greedy(digest: bool) -> Self {
-        DecodeOptions { sampling: Sampling::GREEDY, seed: 0, digest }
+        DecodeOptions {
+            sampling: Sampling::GREEDY,
+            seed: 0,
+            digest,
+        }
     }
 }
 
@@ -149,10 +156,19 @@ enum Rows {
     Sampled(Vec<Nucleus>),
 }
 
-fn step_rows(engine: &mut Engine, seg: Seg, opt: &DecodeOptions, g: &mut Generation) -> Result<Rows> {
+fn step_rows(
+    engine: &mut Engine,
+    seg: Seg,
+    opt: &DecodeOptions,
+    g: &mut Generation,
+) -> Result<Rows> {
     let v = engine.cfg.vocab_size;
     if !opt.sampling.is_greedy() {
-        return Ok(Rows::Sampled(engine.forward_batch_sampled(&[seg], &[opt.sampling])?.remove(0)));
+        return Ok(Rows::Sampled(
+            engine
+                .forward_batch_sampled(&[seg], &[opt.sampling])?
+                .remove(0),
+        ));
     }
     if opt.digest {
         let lg = engine.forward_batch(&[seg])?.remove(0);
@@ -171,13 +187,34 @@ fn next_token(rows: Rows, rng: &mut Pcg64) -> u32 {
 }
 
 /// Prefill `prompt` into lane 0 (seeding the drafter when `seed`) and pick the first token.
-fn prefill_first(engine: &mut Engine, prompt: &[u32], seed: bool, opt: &DecodeOptions, rng: &mut Pcg64,
-                 g: &mut Generation) -> Result<u32> {
+fn prefill_first(
+    engine: &mut Engine,
+    prompt: &[u32],
+    seed: bool,
+    opt: &DecodeOptions,
+    rng: &mut Pcg64,
+    g: &mut Generation,
+) -> Result<u32> {
     let chunks: Vec<&[u32]> = prompt.chunks(engine.pmax).collect();
     let mut first = None;
     for (i, chunk) in chunks.iter().enumerate() {
         if i + 1 == chunks.len() {
-            first = Some(next_token(step_rows(engine, Seg { lane: 0, ids: chunk, want: Want::Last, decode: false, next: &[], hashes: None }, opt, g)?, rng));
+            first = Some(next_token(
+                step_rows(
+                    engine,
+                    Seg {
+                        lane: 0,
+                        ids: chunk,
+                        want: Want::Last,
+                        decode: false,
+                        next: &[],
+                        hashes: None,
+                    },
+                    opt,
+                    g,
+                )?,
+                rng,
+            ));
         } else {
             engine.forward_next(chunk, chunks[i + 1], Want::Nothing)?;
         }
@@ -192,14 +229,25 @@ fn prefill_first(engine: &mut Engine, prompt: &[u32], seed: bool, opt: &DecodeOp
 /// from the prompt's last row), ending early at a token of `stop`. Each emitted burst goes
 /// to `on_token`. Greedy speculation emits exactly plain greedy's tokens at any depth;
 /// sampled speculation emits a sample from the same distribution as plain sampling.
-pub fn generate(engine: &mut Engine, prompt: &[u32], max_tokens: usize, stop: &[u32], mut depth: Depth,
-                opt: &DecodeOptions, mut on_token: impl FnMut(&[u32])) -> Result<Generation> {
+pub fn generate(
+    engine: &mut Engine,
+    prompt: &[u32],
+    max_tokens: usize,
+    stop: &[u32],
+    mut depth: Depth,
+    opt: &DecodeOptions,
+    mut on_token: impl FnMut(&[u32]),
+) -> Result<Generation> {
     engine.reset();
     match &mut depth {
         Depth::Confidence(p) => p.reset_request(),
         Depth::Window(p) => p.reset_request(),
         Depth::Fixed(d) if *d == 0 || *d > engine.cfg.dspark_block_size => {
-            return Err(format!("verify depth {d} outside 1..={}", engine.cfg.dspark_block_size).into());
+            return Err(format!(
+                "verify depth {d} outside 1..={}",
+                engine.cfg.dspark_block_size
+            )
+            .into());
         }
         _ => {}
     }
@@ -214,7 +262,22 @@ pub fn generate(engine: &mut Engine, prompt: &[u32], max_tokens: usize, stop: &[
     let mut pos = prompt.len(); // position of `tok`, not yet forwarded
     while g.tokens.len() < max_tokens && !stop.contains(&tok) {
         if !spec {
-            tok = next_token(step_rows(engine, Seg { lane: 0, ids: &[tok], want: Want::Last, decode: true, next: &[], hashes: None }, opt, &mut g)?, &mut rng);
+            tok = next_token(
+                step_rows(
+                    engine,
+                    Seg {
+                        lane: 0,
+                        ids: &[tok],
+                        want: Want::Last,
+                        decode: true,
+                        next: &[],
+                        hashes: None,
+                    },
+                    opt,
+                    &mut g,
+                )?,
+                &mut rng,
+            );
             pos += 1;
             g.tokens.push(tok);
             g.steps += 1;
@@ -231,21 +294,40 @@ pub fn generate(engine: &mut Engine, prompt: &[u32], max_tokens: usize, stop: &[
             (engine.draft(tok, pos - 1)?, Vec::new())
         } else {
             let u: Vec<f32> = (0..b).map(|_| unif(&mut rng)).collect();
-            engine.draft_batch_sampled(&[(0, tok, pos - 1)], &[opt.sampling], &u)?.remove(0)
+            engine
+                .draft_batch_sampled(&[(0, tok, pos - 1)], &[opt.sampling], &u)?
+                .remove(0)
         };
         let d = match &mut depth {
             Depth::Fixed(d) => *d,
             Depth::Window(_) => window.unwrap(),
             Depth::Confidence(p) => {
                 let conf: Vec<f64> = engine.draft_conf()[0].iter().map(|&x| x as f64).collect();
-                if greedy { p.choose(&conf) } else { p.choose_sampled(&conf) }.map_err(|e| e.0)?
+                if greedy {
+                    p.choose(&conf)
+                } else {
+                    p.choose_sampled(&conf)
+                }
+                .map_err(|e| e.0)?
             }
             Depth::Plain => unreachable!(),
         }
         .min(drafts.len());
         let mut block = vec![tok];
         block.extend_from_slice(&drafts[..d]);
-        let (a, mut emitted) = match step_rows(engine, Seg { lane: 0, ids: &block, want: Want::All, decode: true, next: &[], hashes: None }, opt, &mut g)? {
+        let (a, mut emitted) = match step_rows(
+            engine,
+            Seg {
+                lane: 0,
+                ids: &block,
+                want: Want::All,
+                decode: true,
+                next: &[],
+                hashes: None,
+            },
+            opt,
+            &mut g,
+        )? {
             Rows::Greedy(am) => accept(&block, &am, stop),
             Rows::Sampled(p) => {
                 let pr: Vec<SparseRow> = p.iter().map(|n| n.row()).collect();
@@ -253,16 +335,30 @@ pub fn generate(engine: &mut Engine, prompt: &[u32], max_tokens: usize, stop: &[
                 let u: Vec<f32> = (0..=d).map(|_| unif(&mut rng)).collect();
                 let ds: Vec<i64> = drafts[..d].iter().map(|&x| x as i64).collect();
                 let st: Vec<i64> = stop.iter().map(|&x| x as i64).collect();
-                let v = verify_sparse(&pr, &qr, &ds, &u, &st).map_err(|e| format!("verify: {e:?}"))?;
+                let v =
+                    verify_sparse(&pr, &qr, &ds, &u, &st).map_err(|e| format!("verify: {e:?}"))?;
                 if v.bonus.is_some() {
                     // positions 0..=accepted were tested (the last one failed unless all passed)
                     for i in 0..(v.accepted + 1).min(d) {
                         let (pi, qi) = (&p[i], &q[i]);
                         if !qi.ids.contains(&drafts[i]) {
-                            return Err(format!("draft {i} ({}) is outside the q it was drawn from", drafts[i]).into());
+                            return Err(format!(
+                                "draft {i} ({}) is outside the q it was drawn from",
+                                drafts[i]
+                            )
+                            .into());
                         }
-                        g.accept_expected += qi.ids.iter().zip(&qi.probs)
-                            .map(|(id, &qx)| pi.ids.iter().position(|x| x == id).map_or(0.0, |j| pi.probs[j].min(qx)) as f64)
+                        g.accept_expected += qi
+                            .ids
+                            .iter()
+                            .zip(&qi.probs)
+                            .map(|(id, &qx)| {
+                                pi.ids
+                                    .iter()
+                                    .position(|x| x == id)
+                                    .map_or(0.0, |j| pi.probs[j].min(qx))
+                                    as f64
+                            })
                             .sum::<f64>();
                         g.accept_seen += (i < v.accepted) as u64;
                         g.accept_tests += 1;
@@ -315,24 +411,57 @@ fn prefill(engine: &mut Engine, prompt: &[u32], seed: bool, g: &mut Generation) 
 }
 
 /// One token per backbone step, greedy, every logits row hashed into the digest.
-pub fn generate_plain(engine: &mut Engine, prompt: &[u32], max_tokens: usize, stop: &[u32],
-                      on_token: impl FnMut(&[u32])) -> Result<Generation> {
-    generate(engine, prompt, max_tokens, stop, Depth::Plain, &DecodeOptions::greedy(true), on_token)
+pub fn generate_plain(
+    engine: &mut Engine,
+    prompt: &[u32],
+    max_tokens: usize,
+    stop: &[u32],
+    on_token: impl FnMut(&[u32]),
+) -> Result<Generation> {
+    generate(
+        engine,
+        prompt,
+        max_tokens,
+        stop,
+        Depth::Plain,
+        &DecodeOptions::greedy(true),
+        on_token,
+    )
 }
 
 /// DSpark speculative greedy decoding at a fixed verify depth (<= dspark_block_size), every
 /// logits row hashed into the digest.
-pub fn generate_spec(engine: &mut Engine, prompt: &[u32], max_tokens: usize, depth: usize, stop: &[u32],
-                     on_token: impl FnMut(&[u32])) -> Result<Generation> {
-    generate(engine, prompt, max_tokens, stop, Depth::Fixed(depth), &DecodeOptions::greedy(true), on_token)
+pub fn generate_spec(
+    engine: &mut Engine,
+    prompt: &[u32],
+    max_tokens: usize,
+    depth: usize,
+    stop: &[u32],
+    on_token: impl FnMut(&[u32]),
+) -> Result<Generation> {
+    generate(
+        engine,
+        prompt,
+        max_tokens,
+        stop,
+        Depth::Fixed(depth),
+        &DecodeOptions::greedy(true),
+        on_token,
+    )
 }
 
 /// The speculative loop with the drafts supplied by `draft(engine, tok, last_main_pos,
 /// emitted_so_far)` — the DSpark drafter in serving, an oracle in tests (drafts with a known
 /// error position make every accepted length, and so every rollback depth, reachable).
-pub fn generate_spec_with(engine: &mut Engine, prompt: &[u32], max_tokens: usize, depth: usize, stop: &[u32],
-                          mut on_token: impl FnMut(&[u32]),
-                          mut draft: impl FnMut(&mut Engine, u32, usize, usize) -> Result<Vec<u32>>) -> Result<Generation> {
+pub fn generate_spec_with(
+    engine: &mut Engine,
+    prompt: &[u32],
+    max_tokens: usize,
+    depth: usize,
+    stop: &[u32],
+    mut on_token: impl FnMut(&[u32]),
+    mut draft: impl FnMut(&mut Engine, u32, usize, usize) -> Result<Vec<u32>>,
+) -> Result<Generation> {
     engine.reset();
     let mut g = Generation::default();
     let mut tok = prefill(engine, prompt, true, &mut g)?;
@@ -346,7 +475,9 @@ pub fn generate_spec_with(engine: &mut Engine, prompt: &[u32], max_tokens: usize
         block.extend_from_slice(&drafts[..depth.min(drafts.len())]);
         let logits = engine.forward(&block, Want::All)?;
         g.digest = digest(g.digest, &logits);
-        let am: Vec<u32> = (0..block.len()).map(|r| argmax_bf16(&logits[r * v..(r + 1) * v])).collect();
+        let am: Vec<u32> = (0..block.len())
+            .map(|r| argmax_bf16(&logits[r * v..(r + 1) * v]))
+            .collect();
         let (a, mut emitted) = accept(&block, &am, stop);
         engine.rollback(pos + a + 1)?;
         engine.seed_draft(a + 1)?;
@@ -379,7 +510,12 @@ pub struct Request {
 
 impl Request {
     pub fn greedy(prompt: Vec<u32>, max_tokens: usize) -> Self {
-        Request { prompt, max_tokens, sampling: Sampling::GREEDY, seed: 0 }
+        Request {
+            prompt,
+            max_tokens,
+            sampling: Sampling::GREEDY,
+            seed: 0,
+        }
     }
 }
 
@@ -488,6 +624,14 @@ pub struct Job {
     pub key: Option<Vec<u32>>,
     /// the copy drafter may draft for it (when the scheduler has one)
     pub copy_draft: bool,
+    /// Most reply tokens inside a think block before the engine writes `think_close` (0: no limit).
+    pub think_budget: usize,
+    /// Forced close when the budget is hit: typically newline, `</think>`, a blank line.
+    pub think_close: Vec<u32>,
+    /// The closing think marker; a natural occurrence ends thinking early.
+    pub think_end: Option<u32>,
+    /// Reply tokens after `think_end` at most, within `max_tokens` (0: `max_tokens` alone).
+    pub answer_max: usize,
 }
 
 struct Slot {
@@ -518,6 +662,7 @@ struct Slot {
     /// back from the disk tier with its last token pending: its next step verifies that token
     /// alone, which seeds the drafter (a restore brings no drafter state)
     resumed: bool,
+    think: ThinkCtrl,
 }
 
 /// Tokens every running request must still be able to grow before another is admitted or
@@ -553,7 +698,11 @@ struct ProbeRun {
 /// logits alone - else `restored`. The probe and the boundary pass count new tokens from here,
 /// as the Python engine's full hit (new == 0) does.
 fn known(restored: usize, len: usize) -> usize {
-    if restored > 0 && restored + 1 == len { len } else { restored }
+    if restored > 0 && restored + 1 == len {
+        len
+    } else {
+        restored
+    }
 }
 
 /// A lane's part of the RAM prefix cache (v41_engine's _prefix_cache / _prefix_snapshots): the
@@ -626,17 +775,29 @@ impl Scheduler {
             DepthMode::Window | DepthMode::Confidence => b,
         };
         if 1 + max_depth > budget {
-            return Err(format!("a {}-row verify block does not fit {budget} rows per step", 1 + max_depth).into());
+            return Err(format!(
+                "a {}-row verify block does not fit {budget} rows per step",
+                1 + max_depth
+            )
+            .into());
         }
         let lanes = engine.max_lanes();
         let policies = (0..lanes)
             .map(|_| -> Result<LanePolicy> {
                 Ok(match opt.depth {
                     DepthMode::Window => LanePolicy::Window(
-                        DepthPolicy::new((3, 5), tidelm_core::depth::DepthOptions { interval: 8, ..Default::default() })
-                            .map_err(|e| e.0)?,
+                        DepthPolicy::new(
+                            (3, 5),
+                            tidelm_core::depth::DepthOptions {
+                                interval: 8,
+                                ..Default::default()
+                            },
+                        )
+                        .map_err(|e| e.0)?,
                     ),
-                    DepthMode::Confidence => LanePolicy::Confidence(ConfidenceDepthPolicy::new(true, 0)),
+                    DepthMode::Confidence => {
+                        LanePolicy::Confidence(ConfidenceDepthPolicy::new(true, 0))
+                    }
                     _ => LanePolicy::None,
                 })
             })
@@ -691,21 +852,42 @@ impl Scheduler {
     /// last prompt: its length and id (0, None: a miss, and every snapshot of the lane goes).
     /// Snapshots past it are of rows this prompt rewrites, so they go too (v41_engine
     /// _restore_prefix); the prompt's own snapshot at its length - 1 becomes a boundary.
-    fn prefix_admit(&mut self, engine: &mut Engine, lane: usize, prompt: &[u32]) -> Result<(usize, Option<u64>, bool)> {
+    fn prefix_admit(
+        &mut self,
+        engine: &mut Engine,
+        lane: usize,
+        prompt: &[u32],
+    ) -> Result<(usize, Option<u64>, bool)> {
         if self.prefix_snaps.is_none() {
             return Ok((0, None, false));
         }
         let lp = &self.prefix[lane];
-        let common = lp.tokens.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+        let common = lp
+            .tokens
+            .iter()
+            .zip(prompt)
+            .take_while(|(a, b)| a == b)
+            .count();
         let limit = common.min(prompt.len().saturating_sub(1));
-        let best = lp.full.iter().copied().chain(lp.bounds.iter().map(|(&n, &id)| (n, id))).filter(|&(n, _)| n <= limit).max();
+        let best = lp
+            .full
+            .iter()
+            .copied()
+            .chain(lp.bounds.iter().map(|(&n, &id)| (n, id)))
+            .filter(|&(n, _)| n <= limit)
+            .max();
         // the disk tier, when it restores more than the lane's RAM snapshots do (ties: RAM)
         let ram_n = best.map(|b| b.0).unwrap_or(0);
         let disk = engine.prefix_disk_candidates(prompt, prompt.len().saturating_sub(1));
         if let Some((n, id)) = disk.into_iter().find(|&(n, _)| n > ram_n) {
             let snap = self.new_snap();
             let lp = &mut self.prefix[lane];
-            let old: Vec<u64> = lp.bounds.values().copied().chain(lp.full.map(|(_, id)| id)).collect();
+            let old: Vec<u64> = lp
+                .bounds
+                .values()
+                .copied()
+                .chain(lp.full.map(|(_, id)| id))
+                .collect();
             lp.bounds.clear();
             lp.full = None;
             lp.tokens = prompt.to_vec();
@@ -715,7 +897,10 @@ impl Scheduler {
                 self.prefix[lane].bounds.insert(n, snap);
                 self.stats.prefix_hits += 1;
                 self.stats.prefix_tokens += n;
-                eprintln!("prefix disk: restored {n} of {} tokens from bundle {id}", prompt.len());
+                eprintln!(
+                    "prefix disk: restored {n} of {} tokens from bundle {id}",
+                    prompt.len()
+                );
                 return Ok((n, Some(snap), false));
             }
             return Ok((0, None, false));
@@ -758,7 +943,9 @@ impl Scheduler {
     /// A boundary snapshot of `lane` at its fed length `n` before its next prompt chunk (the
     /// Python engine's span starts), the shortest dropped past the limit.
     fn prefix_boundary(&mut self, engine: &mut Engine, lane: usize, n: usize) -> Result<()> {
-        let Some(keep) = self.prefix_snaps else { return Ok(()) };
+        let Some(keep) = self.prefix_snaps else {
+            return Ok(());
+        };
         if n == 0 || keep == 0 || self.prefix[lane].bounds.contains_key(&n) {
             return Ok(());
         }
@@ -790,11 +977,22 @@ impl Scheduler {
         let restored = self.slots[lane].as_ref().map(|s| s.restored).unwrap_or(0);
         if p > restored + 1 && engine.prefix_disk_due() {
             let lp = &self.prefix[lane];
-            let snaps: Vec<(usize, u64)> = lp.bounds.iter().map(|(&n, &id)| (n, id)).chain(lp.full).collect();
+            let snaps: Vec<(usize, u64)> = lp
+                .bounds
+                .iter()
+                .map(|(&n, &id)| (n, id))
+                .chain(lp.full)
+                .collect();
             let ns: Vec<usize> = snaps.iter().map(|s| s.0).collect();
             if !engine.prefix_disk_duplicate(&lp.tokens, &ns) {
-                let bid = format!("{:016x}{:08x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0),
-                                  self.next_snap as u32);
+                let bid = format!(
+                    "{:016x}{:08x}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as u64)
+                        .unwrap_or(0),
+                    self.next_snap as u32
+                );
                 let tokens = lp.tokens.clone();
                 let ids: Vec<u64> = snaps.iter().map(|s| s.1).collect();
                 engine.prefix_disk_save(lane, &bid, &tokens, &ids)?;
@@ -806,7 +1004,11 @@ impl Scheduler {
     /// Adaptive residency for this scheduler's engine, which must record demand
     /// (Options::record_demand).
     /// `probe`: also probe each prompt before its prefill (the "pre-prefill" pass).
-    pub fn set_adapt(&mut self, adapt: crate::adapt::Adapt, probe: Option<crate::adapt::ProbeConfig>) {
+    pub fn set_adapt(
+        &mut self,
+        adapt: crate::adapt::Adapt,
+        probe: Option<crate::adapt::ProbeConfig>,
+    ) {
         self.adapt = Some(adapt);
         self.probe = probe;
     }
@@ -826,24 +1028,45 @@ impl Scheduler {
                 None => engine.reset_lane(lane)?,
             }
         }
-        let Some(adapt) = self.adapt.as_ref() else { return Ok(()) };
-        let keep = engine.resident_mask().ok_or("adaptive residency needs resident mode")?;
+        let Some(adapt) = self.adapt.as_ref() else {
+            return Ok(());
+        };
+        let keep = engine
+            .resident_mask()
+            .ok_or("adaptive residency needs resident mode")?;
         let predicted = adapt.predicted_miss(&keep, &d);
         self.stats.probes += 1;
         self.stats.probe_rows += pr.ids.len();
         if predicted >= adapt.cfg.gate {
             let n = self.slots[lane].as_ref().unwrap().job.prompt.len();
-            self.adapt_pass(engine, Some(&d), &format!("probe, {} {} of {n} tokens, predicted miss {predicted:.4}", pr.kind, pr.ids.len()))?;
+            self.adapt_pass(
+                engine,
+                Some(&d),
+                &format!(
+                    "probe, {} {} of {n} tokens, predicted miss {predicted:.4}",
+                    pr.kind,
+                    pr.ids.len()
+                ),
+            )?;
         }
         Ok(())
     }
 
     /// Re-fit the residents to the history (previewed with `pending`), moving experts on both
     /// ranks; logs and counts what it did. `why` names the trigger.
-    fn adapt_pass(&mut self, engine: &mut Engine, pending: Option<&crate::forward::LaneDemand>, why: &str) -> Result<()> {
-        let Some(adapt) = self.adapt.as_mut() else { return Ok(()) };
+    fn adapt_pass(
+        &mut self,
+        engine: &mut Engine,
+        pending: Option<&crate::forward::LaneDemand>,
+        why: &str,
+    ) -> Result<()> {
+        let Some(adapt) = self.adapt.as_mut() else {
+            return Ok(());
+        };
         let t0 = std::time::Instant::now();
-        let keep = engine.resident_mask().ok_or("adaptive residency needs resident mode")?;
+        let keep = engine
+            .resident_mask()
+            .ok_or("adaptive residency needs resident mode")?;
         let plan = adapt.plan(&keep, pending)?;
         if plan.is_empty() {
             return Ok(());
@@ -852,7 +1075,10 @@ impl Scheduler {
         adapt.generation += 1;
         let across = plan.iter().filter(|m| m[0] != m[2]).count();
         let after = engine.resident_mask().unwrap();
-        let per: Vec<usize> = after.iter().map(|k| k.iter().filter(|&&b| b).count()).collect();
+        let per: Vec<usize> = after
+            .iter()
+            .map(|k| k.iter().filter(|&&b| b).count())
+            .collect();
         let dt = t0.elapsed().as_secs_f64();
         eprintln!("adapt ({why}): moved {} experts ({across} across layers; residents a layer {}-{}, generation {}) in {:.2} s",
                   plan.len(), per.iter().min().unwrap(), per.iter().max().unwrap(), adapt.generation, dt);
@@ -866,7 +1092,9 @@ impl Scheduler {
     /// demand folds into the history; a prompt of at least min_new tokens that the residents
     /// served worse than the gate re-fits them.
     fn adapt_boundary(&mut self, engine: &mut Engine, lane: usize) -> Result<()> {
-        let Some(adapt) = self.adapt.as_mut() else { return Ok(()) };
+        let Some(adapt) = self.adapt.as_mut() else {
+            return Ok(());
+        };
         let d = engine.lane_demand(lane, true)?;
         adapt.fold(&d);
         let s = self.slots[lane].as_mut().unwrap();
@@ -875,9 +1103,16 @@ impl Scheduler {
         }
         s.mark = (s.gen.tokens.len().max(1), 0.0, 0.0);
         let (rate, _) = crate::adapt::miss_rate(&d);
-        let (picks, new) = (d.miss[1] + d.miss[5], s.job.prompt.len() - known(s.restored, s.job.prompt.len()));
+        let (picks, new) = (
+            d.miss[1] + d.miss[5],
+            s.job.prompt.len() - known(s.restored, s.job.prompt.len()),
+        );
         if new >= adapt.cfg.min_new && picks > 0.0 && rate >= adapt.cfg.gate {
-            self.adapt_pass(engine, None, &format!("prompt of {new} tokens, miss rate {rate:.4}"))?;
+            self.adapt_pass(
+                engine,
+                None,
+                &format!("prompt of {new} tokens, miss rate {rate:.4}"),
+            )?;
         }
         Ok(())
     }
@@ -886,7 +1121,9 @@ impl Scheduler {
     /// the gate re-fits them to the history previewed with the answer's demand so far (no
     /// vote cast).
     fn adapt_decode(&mut self, engine: &mut Engine, lane: usize) -> Result<()> {
-        let Some(adapt) = self.adapt.as_ref() else { return Ok(()) };
+        let Some(adapt) = self.adapt.as_ref() else {
+            return Ok(());
+        };
         let n = adapt.cfg.decode_tokens;
         let (gate, mark) = (adapt.cfg.gate, self.slots[lane].as_ref().unwrap().mark);
         let n_out = self.slots[lane].as_ref().unwrap().gen.tokens.len();
@@ -897,8 +1134,15 @@ impl Scheduler {
         let (missed, picks) = (d.miss[4] - mark.1, d.miss[5] - mark.2);
         self.slots[lane].as_mut().unwrap().mark = (n_out, d.miss[4], d.miss[5]);
         if picks > 0.0 && missed / picks >= gate {
-            self.adapt_pass(engine, Some(&d), &format!("output token {n_out}, miss rate {:.4} over the last {} tokens",
-                                                       missed / picks, n_out - mark.0))?;
+            self.adapt_pass(
+                engine,
+                Some(&d),
+                &format!(
+                    "output token {n_out}, miss rate {:.4} over the last {} tokens",
+                    missed / picks,
+                    n_out - mark.0
+                ),
+            )?;
         }
         Ok(())
     }
@@ -924,8 +1168,10 @@ impl Scheduler {
     pub fn expert_map(&self, engine: &Engine) -> Option<crate::expert_map::ExpertMap> {
         let mut m = engine.expert_map(self.adapt.as_ref().map(|a| a.mass()))?;
         m.busy = !self.idle();
-        m.counters.push(("adaptation passes", self.stats.adapt_passes as f64));
-        m.counters.push(("experts moved", self.stats.adapt_moves as f64));
+        m.counters
+            .push(("adaptation passes", self.stats.adapt_passes as f64));
+        m.counters
+            .push(("experts moved", self.stats.adapt_moves as f64));
         Some(m)
     }
 
@@ -940,7 +1186,9 @@ impl Scheduler {
     /// End `lane`'s request: with adaptive residency its demand folds into the history
     /// (saved), and a plan re-fits the residents before the next step.
     fn finish(&mut self, engine: &mut Engine, lane: usize, why: Finish) -> Result<()> {
-        let Some(mut s) = self.slots[lane].take() else { return Ok(()) };
+        let Some(mut s) = self.slots[lane].take() else {
+            return Ok(());
+        };
         if let Some(adapt) = self.adapt.as_mut() {
             let d = engine.lane_demand(lane, true)?;
             adapt.fold(&d);
@@ -952,8 +1200,10 @@ impl Scheduler {
         let gen = std::mem::take(&mut s.gen);
         (s.job.sink)(Event::Done(why, gen));
         if let Some(h) = engine.hot_stats() {
-            eprintln!("hot reads: {} reads over {} decode steps since boot ({} capped, {:.2} s waited)", h.reads, h.steps, h.capped,
-                      h.wait_s);
+            eprintln!(
+                "hot reads: {} reads over {} decode steps since boot ({} capped, {:.2} s waited)",
+                h.reads, h.steps, h.capped, h.wait_s
+            );
         }
         if self.adapt.is_some() {
             self.adapt_pass(engine, None, "end of request")?;
@@ -964,20 +1214,31 @@ impl Scheduler {
     /// Cache pages `lane` could have at once (crate::kv): the pool's free ones and every other
     /// idle lane's, which kv_room hands back first.
     fn kv_avail(&self, engine: &Engine, lane: usize) -> usize {
-        let idle: usize = (0..self.slots.len()).filter(|&l| l != lane && self.slots[l].is_none()).map(|l| engine.kv_held(l)).sum();
+        let idle: usize = (0..self.slots.len())
+            .filter(|&l| l != lane && self.slots[l].is_none())
+            .map(|l| engine.kv_held(l))
+            .sum();
         engine.kv_free() + idle
     }
 
     /// Pages the running requests need to grow KV_HEADROOM tokens each: what a request admitted or
     /// resumed beside them must leave, or the newest is swapped out again within a few steps.
     fn kv_headroom(&self, engine: &Engine) -> usize {
-        (0..self.slots.len()).filter(|&l| self.slots[l].is_some()).map(|l| engine.kv_need(l, engine.lane_len(l) + KV_HEADROOM)).sum()
+        (0..self.slots.len())
+            .filter(|&l| self.slots[l].is_some())
+            .map(|l| engine.kv_need(l, engine.lane_len(l) + KV_HEADROOM))
+            .sum()
     }
 
     /// An idle lane's cache pages back to the pool; its RAM prefix goes with them.
     fn kv_reclaim(&mut self, engine: &mut Engine, lane: usize) -> Result<usize> {
         let lp = std::mem::take(&mut self.prefix[lane]);
-        let ids: Vec<u64> = lp.bounds.values().copied().chain(lp.full.map(|(_, id)| id)).collect();
+        let ids: Vec<u64> = lp
+            .bounds
+            .values()
+            .copied()
+            .chain(lp.full.map(|(_, id)| id))
+            .collect();
         engine.prefix_drop(lane, &ids)?;
         engine.kv_release(lane)
     }
@@ -987,8 +1248,9 @@ impl Scheduler {
     /// preemption order but kept rather than recomputed. True: a request left the step, which
     /// is planned again.
     fn kv_room(&mut self, engine: &mut Engine, need: usize, step: &[usize]) -> Result<bool> {
-        let mut idle: Vec<usize> =
-            (0..self.slots.len()).filter(|&l| self.slots[l].is_none() && !step.contains(&l) && engine.kv_held(l) > 0).collect();
+        let mut idle: Vec<usize> = (0..self.slots.len())
+            .filter(|&l| self.slots[l].is_none() && !step.contains(&l) && engine.kv_held(l) > 0)
+            .collect();
         idle.sort_by_key(|&l| std::cmp::Reverse(engine.kv_held(l)));
         for l in idle {
             if engine.kv_free() >= need {
@@ -1001,15 +1263,25 @@ impl Scheduler {
             return Ok(false);
         }
         if !self.kv_swap {
-            return Err(format!("kv pool: a step needs {need} chunks, {} free, and nothing may be swapped out", engine.kv_free()).into());
+            return Err(format!(
+                "kv pool: a step needs {need} chunks, {} free, and nothing may be swapped out",
+                engine.kv_free()
+            )
+            .into());
         }
         // a probing lane is mid-way through a pass it would have to redo; the pool holds one
         // lane at max_seq, so some other request always qualifies
         let victim = (0..self.slots.len())
-            .filter(|&l| matches!(&self.slots[l], Some(s) if s.probe.is_none()) && engine.lane_len(l) > 0)
+            .filter(|&l| {
+                matches!(&self.slots[l], Some(s) if s.probe.is_none()) && engine.lane_len(l) > 0
+            })
             .max_by_key(|&l| self.slots[l].as_ref().unwrap().seq);
         let Some(v) = victim else {
-            return Err(format!("kv pool: a step needs {need} chunks, {} free, and no request can be swapped out", engine.kv_free()).into());
+            return Err(format!(
+                "kv pool: a step needs {need} chunks, {} free, and no request can be swapped out",
+                engine.kv_free()
+            )
+            .into());
         };
         self.park(engine, v)?;
         Ok(true)
@@ -1028,11 +1300,19 @@ impl Scheduler {
             tokens.extend_from_slice(&s.gen.tokens[..s.gen.tokens.len().saturating_sub(1)]);
         }
         if tokens.len() != n {
-            return Err(format!("kv: request {} holds {n} tokens in its lane, {} by its history", s.job.id, tokens.len()).into());
+            return Err(format!(
+                "kv: request {} holds {n} tokens in its lane, {} by its history",
+                s.job.id,
+                tokens.len()
+            )
+            .into());
         }
         let id = self.new_snap();
         engine.prefix_snapshot(lane, n, id)?;
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
         let bundle = format!("swap{now:016x}{:08x}", id as u32);
         engine.prefix_disk_save(lane, &bundle, &tokens, &[id])?;
         if let Some(adapt) = self.adapt.as_mut() {
@@ -1044,33 +1324,67 @@ impl Scheduler {
             }
         }
         let lp = std::mem::take(&mut self.prefix[lane]);
-        let ids: Vec<u64> = lp.bounds.values().copied().chain(lp.full.map(|(_, i)| i)).chain([id]).collect();
+        let ids: Vec<u64> = lp
+            .bounds
+            .values()
+            .copied()
+            .chain(lp.full.map(|(_, i)| i))
+            .chain([id])
+            .collect();
         engine.prefix_drop(lane, &ids)?;
         let freed = engine.kv_release(lane)?;
         let slot = self.slots[lane].take().unwrap();
-        eprintln!("kv: request {} swapped out at {n} tokens to bundle {bundle} ({freed} chunks back)", slot.job.id);
+        eprintln!(
+            "kv: request {} swapped out at {n} tokens to bundle {bundle} ({freed} chunks back)",
+            slot.job.id
+        );
         self.stats.kv_swaps += 1;
-        self.parked.push_back(Parked { slot, bundle, tokens });
+        self.parked.push_back(Parked {
+            slot,
+            bundle,
+            tokens,
+        });
         Ok(())
     }
 
     /// A parked request back into `lane` from its bundle, exactly as it was swapped out; if the
     /// bundle cannot be restored it ends with an error.
     fn resume(&mut self, engine: &mut Engine, lane: usize, p: Parked) -> Result<()> {
-        let Parked { mut slot, bundle, tokens } = p;
+        let Parked {
+            mut slot,
+            bundle,
+            tokens,
+        } = p;
         let n = tokens.len();
         engine.reset_lane(lane)?;
         let lp = std::mem::take(&mut self.prefix[lane]);
-        let old: Vec<u64> = lp.bounds.values().copied().chain(lp.full.map(|(_, i)| i)).collect();
+        let old: Vec<u64> = lp
+            .bounds
+            .values()
+            .copied()
+            .chain(lp.full.map(|(_, i)| i))
+            .collect();
         engine.prefix_drop(lane, &old)?;
         let snap = self.new_snap();
         if !engine.prefix_disk_load(lane, &bundle, n, snap, &tokens)? {
-            eprintln!("kv: request {} could not come back from bundle {bundle}", slot.job.id);
+            eprintln!(
+                "kv: request {} could not come back from bundle {bundle}",
+                slot.job.id
+            );
             let gen = std::mem::take(&mut slot.gen);
-            (slot.job.sink)(Event::Done(Finish::Error(format!("swapped out at {n} tokens; the disk tier could not restore it")), gen));
+            (slot.job.sink)(Event::Done(
+                Finish::Error(format!(
+                    "swapped out at {n} tokens; the disk tier could not restore it"
+                )),
+                gen,
+            ));
             return Ok(());
         }
-        self.prefix[lane] = LanePrefix { tokens, bounds: [(n, snap)].into(), full: None };
+        self.prefix[lane] = LanePrefix {
+            tokens,
+            bounds: [(n, snap)].into(),
+            full: None,
+        };
         // the images its prefill still reaches (none once it decodes)
         engine.set_images(lane, &slot.job.images, n)?;
         match &mut self.policies[lane] {
@@ -1079,7 +1393,10 @@ impl Scheduler {
             LanePolicy::None => {}
         }
         (slot.resumed, slot.shortcut) = (slot.tok.is_some(), false);
-        eprintln!("kv: request {} back at {n} tokens from bundle {bundle}", slot.job.id);
+        eprintln!(
+            "kv: request {} back at {n} tokens from bundle {bundle}",
+            slot.job.id
+        );
         self.stats.kv_resumes += 1;
         self.slots[lane] = Some(slot);
         Ok(())
@@ -1135,7 +1452,8 @@ impl Scheduler {
             // with an overcommitted pool a queued request waits until its prompt's rows fit
             if self.kv_swap
                 && self.queue.front().is_some_and(|j| {
-                    engine.kv_need(lane, j.prompt.len() + 1) + self.kv_headroom(engine) > self.kv_avail(engine, lane)
+                    engine.kv_need(lane, j.prompt.len() + 1) + self.kv_headroom(engine)
+                        > self.kv_avail(engine, lane)
                 })
             {
                 break;
@@ -1149,48 +1467,93 @@ impl Scheduler {
                         LanePolicy::None => {}
                     }
                     let rng = Pcg64::from_seed(job.seed as u128);
-                    let (restored, snap, from_full) = self.prefix_admit(engine, lane, job.key.as_deref().unwrap_or(&job.prompt))?;
+                    let (restored, snap, from_full) =
+                        self.prefix_admit(engine, lane, job.key.as_deref().unwrap_or(&job.prompt))?;
                     // the images its prefill still reaches (or none: the lane's previous go)
                     if let Err(e) = engine.set_images(lane, &job.images, restored) {
                         eprintln!("request {}: images: {e}", job.id);
-                        (job.sink)(Event::Done(Finish::Error(e.to_string()), Generation::default()));
+                        (job.sink)(Event::Done(
+                            Finish::Error(e.to_string()),
+                            Generation::default(),
+                        ));
                         continue;
                     }
                     // one excerpt at a time in the probe lane
                     let probe_lane = engine.probe_lane();
-                    let lane_busy = self.slots.iter().flatten().any(|s| s.probe.as_ref().is_some_and(|p| p.lane == probe_lane));
+                    let lane_busy = self
+                        .slots
+                        .iter()
+                        .flatten()
+                        .any(|s| s.probe.as_ref().is_some_and(|p| p.lane == probe_lane));
                     // the probe routes prompt rows as text: an image request skips it (probe_prefill.py)
                     let probe = match (&self.adapt, &self.probe) {
-                        (Some(a), Some(pc)) if job.images.is_empty() => pc.positions(job.prompt.len(), known(restored, job.prompt.len()), a.cfg.min_new).and_then(|(pos, kind)| {
-                            let excerpt = kind == "excerpt";
-                            if excerpt && lane_busy {
-                                return None;
-                            }
-                            Some(ProbeRun {
-                                ids: pos.iter().map(|&p| job.prompt[p]).collect(),
-                                hashes: engine.prompt_hashes(&job.prompt, &pos),
-                                fed: 0,
-                                kind,
-                                lane: if excerpt { probe_lane } else { lane },
-                                vote_from: if excerpt { pos.iter().take_while(|&&p| p < restored).count() } else { 0 },
-                                restore: if excerpt { None } else { snap },
-                            })
-                        }),
+                        (Some(a), Some(pc)) if job.images.is_empty() => pc
+                            .positions(
+                                job.prompt.len(),
+                                known(restored, job.prompt.len()),
+                                a.cfg.min_new,
+                            )
+                            .and_then(|(pos, kind)| {
+                                let excerpt = kind == "excerpt";
+                                if excerpt && lane_busy {
+                                    return None;
+                                }
+                                Some(ProbeRun {
+                                    ids: pos.iter().map(|&p| job.prompt[p]).collect(),
+                                    hashes: engine.prompt_hashes(&job.prompt, &pos),
+                                    fed: 0,
+                                    kind,
+                                    lane: if excerpt { probe_lane } else { lane },
+                                    vote_from: if excerpt {
+                                        pos.iter().take_while(|&&p| p < restored).count()
+                                    } else {
+                                        0
+                                    },
+                                    restore: if excerpt { None } else { snap },
+                                })
+                            }),
                         _ => None,
                     };
                     if probe.as_ref().is_some_and(|p| p.lane == probe_lane) {
                         engine.reset_lane(probe_lane)?;
                     }
-                    let gen = Generation { cached: restored, admitted: Some(std::time::Instant::now()), ..Default::default() };
+                    let gen = Generation {
+                        cached: restored,
+                        admitted: Some(std::time::Instant::now()),
+                        ..Default::default()
+                    };
                     // an image span's positions all carry its placeholder id: never copied
                     let skip = (!job.images.is_empty()).then_some(engine.cfg.image_token_id);
-                    let copy = self.copy.clone().filter(|_| job.copy_draft).map(|c| crate::copy::CopyDraft::new(&job.prompt, c, skip));
-                    let shortcut = engine.swa_replay() && from_full && restored + 1 == job.prompt.len();
+                    let copy = self
+                        .copy
+                        .clone()
+                        .filter(|_| job.copy_draft)
+                        .map(|c| crate::copy::CopyDraft::new(&job.prompt, c, skip));
+                    let shortcut =
+                        engine.swa_replay() && from_full && restored + 1 == job.prompt.len();
                     let seq = self.admitted;
                     self.admitted += 1;
+                    let think = ThinkCtrl::new(
+                        job.think_budget,
+                        job.think_close.clone(),
+                        job.think_end,
+                        job.answer_max,
+                    );
                     self.slots[lane] = Some(Slot {
-                        job, fed: restored, tok: None, gen, rng, q: Vec::new(), mark: (1, 0.0, 0.0), probe, restored, copy, shortcut,
-                        seq, resumed: false,
+                        job,
+                        fed: restored,
+                        tok: None,
+                        gen,
+                        rng,
+                        q: Vec::new(),
+                        mark: (1, 0.0, 0.0),
+                        probe,
+                        restored,
+                        copy,
+                        shortcut,
+                        seq,
+                        resumed: false,
+                        think,
                     });
                 }
             }
@@ -1206,7 +1569,11 @@ impl Scheduler {
         let b = engine.cfg.dspark_block_size;
         let budget = self.opt.step_rows.clamp(1, TMAX);
         let spec = self.opt.depth != DepthMode::Plain;
-        let max_decode = if spec { engine.max_draft_lanes() } else { usize::MAX };
+        let max_decode = if spec {
+            engine.max_draft_lanes()
+        } else {
+            usize::MAX
+        };
         // decoding lanes first, starting from a rotating lane so none waits forever when they
         // do not all fit, each reserving its block (a confidence lane its widest); prompt
         // chunks take what is left. The window policy decides before the draft, as in
@@ -1214,7 +1581,7 @@ impl Scheduler {
         // then waits for room changes nothing.
         let mut room = budget;
         let mut decode: Vec<(usize, usize)> = Vec::new(); // (lane, depth: decided now, or the reserve)
-        // per decoding lane, the copy it verifies instead of a DSpark draft (copy.rs)
+                                                          // per decoding lane, the copy it verifies instead of a DSpark draft (copy.rs)
         let mut copies: Vec<Option<Vec<u32>>> = Vec::new();
         // a lane with prompt rows left prefills alone, in prefill-sized steps, while the decoding
         // lanes wait (server/concurrency.py: admission runs its whole prefill at once). Sharing
@@ -1233,13 +1600,37 @@ impl Scheduler {
                 (_, LanePolicy::Window(w)) => w.decide(),
                 _ => b,
             };
-            // a resumed lane verifies its pending token alone (an empty "copy": no DSpark draft)
-            let copy = if self.slots[lane].as_ref().unwrap().resumed {
-                Some(Vec::new())
-            } else {
-                self.slots[lane].as_ref().unwrap().copy.as_ref().map(|c| c.propose()).filter(|p| !p.is_empty() && room > p.len())
+            let (think_cut, think_room) = {
+                let s = self.slots[lane].as_ref().unwrap();
+                let cut = s.think.forcing() || s.think.cuts_next(s.gen.tokens.len());
+                (
+                    cut,
+                    s.think.draft_room(s.gen.tokens.len(), s.job.max_tokens),
+                )
             };
-            let d = copy.as_ref().map_or(d, |p| p.len());
+            // a resumed lane verifies its pending token alone (an empty "copy": no DSpark draft)
+            let copy = if self.slots[lane].as_ref().unwrap().resumed || think_cut {
+                if self.slots[lane].as_ref().unwrap().resumed {
+                    Some(Vec::new())
+                } else {
+                    None
+                }
+            } else {
+                self.slots[lane]
+                    .as_ref()
+                    .unwrap()
+                    .copy
+                    .as_ref()
+                    .map(|c| c.propose())
+                    .filter(|p| !p.is_empty() && room > p.len() && p.len() < think_room)
+            };
+            let d = if think_cut {
+                0
+            } else {
+                copy.as_ref()
+                    .map_or(d, |p| p.len())
+                    .min(think_room.saturating_sub(1))
+            };
             if room > d && decode.len() < max_decode {
                 decode.push((lane, d));
                 copies.push(copy);
@@ -1249,7 +1640,11 @@ impl Scheduler {
         self.rr = (self.rr + 1) % lanes;
         // a step no lane decodes in is the prompts': it may be a prefill-sized step
         if decode.is_empty() {
-            room = self.opt.prefill_rows.unwrap_or(budget).clamp(1, engine.pmax);
+            room = self
+                .opt
+                .prefill_rows
+                .unwrap_or(budget)
+                .clamp(1, engine.pmax);
         }
         // (lane, rows, a probe's rows)
         let mut prefill = Vec::new();
@@ -1271,17 +1666,34 @@ impl Scheduler {
         // through every layer for their demand) and a shortcut's last row run whole - a step is
         // one or the other, those first
         let replay = engine.swa_replay();
-        let whole = |s: &Self, e: &(usize, usize, bool)| e.2 || s.slots[e.0].as_ref().unwrap().shortcut;
+        let whole =
+            |s: &Self, e: &(usize, usize, bool)| e.2 || s.slots[e.0].as_ref().unwrap().shortcut;
         if replay && prefill.iter().any(|e| whole(self, e)) {
             prefill.retain(|e| whole(self, e));
         }
-        let encoder = replay && !prefill.is_empty() && decode.is_empty() && !prefill.iter().any(|e| whole(self, e));
+        let encoder = replay
+            && !prefill.is_empty()
+            && decode.is_empty()
+            && !prefill.iter().any(|e| whole(self, e));
         // the cache pages this step writes into (crate::kv): when the pool cannot cover them,
         // idle lanes' cached prefixes go first, then the newest request to the disk tier, and the
         // step is planned again without it
-        let mut ends: Vec<(usize, usize)> = decode.iter().map(|&(l, d)| (l, engine.lane_len(l) + 1 + d)).collect();
+        let mut ends: Vec<(usize, usize)> = decode
+            .iter()
+            .map(|&(l, d)| (l, engine.lane_len(l) + 1 + d))
+            .collect();
         for &(lane, c, probing) in &prefill {
-            let l = if probing { self.slots[lane].as_ref().unwrap().probe.as_ref().unwrap().lane } else { lane };
+            let l = if probing {
+                self.slots[lane]
+                    .as_ref()
+                    .unwrap()
+                    .probe
+                    .as_ref()
+                    .unwrap()
+                    .lane
+            } else {
+                lane
+            };
             ends.push((l, engine.lane_len(l) + c));
         }
         let need: usize = ends.iter().map(|&(l, e)| engine.kv_need(l, e)).sum();
@@ -1302,14 +1714,32 @@ impl Scheduler {
         let td = std::time::Instant::now();
         // DSpark drafts for the lanes that copy nothing; a copying lane's q is a delta at each
         // copied token, so a sampled verification keeps the target's distribution
-        let drafting: Vec<(usize, usize)> = decode.iter().zip(&copies).filter(|(_, c)| c.is_none()).map(|(&x, _)| x).collect();
+        let drafting: Vec<(usize, usize)> = decode
+            .iter()
+            .zip(&copies)
+            .filter(|(_, c)| c.is_none())
+            .filter(|(&(l, _), _)| {
+                let s = self.slots[l].as_ref().unwrap();
+                !(s.think.forcing() || s.think.cuts_next(s.gen.tokens.len()))
+            })
+            .map(|(&x, _)| x)
+            .collect();
         let dspark: Vec<Vec<u32>> = if spec && !drafting.is_empty() {
             self.stats.drafts += 1;
             let dreq: Vec<(usize, u32, usize)> = drafting
                 .iter()
-                .map(|&(l, _)| (l, self.slots[l].as_ref().unwrap().tok.unwrap(), engine.lane_len(l) - 1))
+                .map(|&(l, _)| {
+                    (
+                        l,
+                        self.slots[l].as_ref().unwrap().tok.unwrap(),
+                        engine.lane_len(l) - 1,
+                    )
+                })
                 .collect();
-            let sm: Vec<Sampling> = drafting.iter().map(|&(l, _)| self.slots[l].as_ref().unwrap().job.sampling).collect();
+            let sm: Vec<Sampling> = drafting
+                .iter()
+                .map(|&(l, _)| self.slots[l].as_ref().unwrap().job.sampling)
+                .collect();
             if sm.iter().all(|s| s.is_greedy()) {
                 engine.draft_batch(&dreq)?
             } else {
@@ -1337,7 +1767,13 @@ impl Scheduler {
             .zip(&copies)
             .map(|(&(l, _), c)| match c {
                 Some(p) => {
-                    self.slots[l].as_mut().unwrap().q = p.iter().map(|&t| Nucleus { ids: vec![t], probs: vec![1.0] }).collect();
+                    self.slots[l].as_mut().unwrap().q = p
+                        .iter()
+                        .map(|&t| Nucleus {
+                            ids: vec![t],
+                            probs: vec![1.0],
+                        })
+                        .collect();
                     p.clone()
                 }
                 None => next_dspark.next().unwrap_or_default(),
@@ -1350,13 +1786,33 @@ impl Scheduler {
                 if copies[i].is_some() {
                     continue;
                 }
-                if let LanePolicy::Confidence(p) = &mut self.policies[*lane] {
-                    let conf: Vec<f64> = engine.draft_conf()[j].iter().map(|&x| x as f64).collect();
-                    let greedy = self.slots[*lane].as_ref().unwrap().job.sampling.is_greedy();
-                    *d = if greedy { p.choose(&conf) } else { p.choose_sampled(&conf) }.map_err(|e| e.0)?;
+                let cut = {
+                    let s = self.slots[*lane].as_ref().unwrap();
+                    s.think.forcing() || s.think.cuts_next(s.gen.tokens.len())
+                };
+                if !cut {
+                    if let LanePolicy::Confidence(p) = &mut self.policies[*lane] {
+                        let conf: Vec<f64> =
+                            engine.draft_conf()[j].iter().map(|&x| x as f64).collect();
+                        let greedy = self.slots[*lane].as_ref().unwrap().job.sampling.is_greedy();
+                        *d = if greedy {
+                            p.choose(&conf)
+                        } else {
+                            p.choose_sampled(&conf)
+                        }
+                        .map_err(|e| e.0)?;
+                    }
+                    *d = (*d).min(drafts[i].len());
+                    let s = self.slots[*lane].as_ref().unwrap();
+                    *d = (*d).min(
+                        s.think
+                            .draft_room(s.gen.tokens.len(), s.job.max_tokens)
+                            .saturating_sub(1),
+                    );
+                    j += 1;
+                } else {
+                    *d = 0;
                 }
-                *d = (*d).min(drafts[i].len());
-                j += 1;
             }
         }
         let blocks: Vec<Vec<u32>> = decode
@@ -1373,7 +1829,14 @@ impl Scheduler {
         let mut segs: Vec<Seg> = decode
             .iter()
             .zip(&blocks)
-            .map(|(&(lane, _), blk)| Seg { lane, ids: blk, want: if spec { Want::All } else { Want::Last }, decode: true, next: &[], hashes: None })
+            .map(|(&(lane, _), blk)| Seg {
+                lane,
+                ids: blk,
+                want: if spec { Want::All } else { Want::Last },
+                decode: true,
+                next: &[],
+                hashes: None,
+            })
             .collect();
         for &(lane, c, probing) in &prefill {
             let s = self.slots[lane].as_ref().unwrap();
@@ -1382,25 +1845,46 @@ impl Scheduler {
                 let pr = s.probe.as_ref().unwrap();
                 let per = pr.hashes.len() / pr.ids.len();
                 segs.push(Seg {
-                    lane: pr.lane, ids: &pr.ids[pr.fed..pr.fed + c], want: Want::Nothing, decode: false, next: &[],
+                    lane: pr.lane,
+                    ids: &pr.ids[pr.fed..pr.fed + c],
+                    want: Want::Nothing,
+                    decode: false,
+                    next: &[],
                     hashes: Some(&pr.hashes[pr.fed * per..(pr.fed + c) * per]),
                 });
                 continue;
             }
             let p = &s.job.prompt;
-            let want = if s.fed + c == p.len() && !encoder { Want::Last } else { Want::Nothing };
+            let want = if s.fed + c == p.len() && !encoder {
+                Want::Last
+            } else {
+                Want::Nothing
+            };
             // the next chunk, as wide as this one: prefetched engram rows past what the next
             // step takes stay cached for the one after
             let next = &p[s.fed + c..p.len().min(s.fed + 2 * c)];
-            segs.push(Seg { lane, ids: &p[s.fed..s.fed + c], want, decode: false, next, hashes: None });
+            segs.push(Seg {
+                lane,
+                ids: &p[s.fed..s.fed + c],
+                want,
+                decode: false,
+                next,
+                hashes: None,
+            });
         }
         self.stats.steps += 1;
         let step_rows = segs.iter().map(|s| s.ids.len()).sum::<usize>();
         self.stats.rows += step_rows;
         if std::env::var_os("TIDELM_TRACE_STEPS").is_some() {
             let free = tidelm_cuda::mem_get_info().map(|m| m.0 >> 20).unwrap_or(0);
-            eprintln!("step {}: segments {:?}, {} MiB free", self.stats.steps,
-                      segs.iter().map(|s| (s.lane, s.ids.len(), s.decode)).collect::<Vec<_>>(), free);
+            eprintln!(
+                "step {}: segments {:?}, {} MiB free",
+                self.stats.steps,
+                segs.iter()
+                    .map(|s| (s.lane, s.ids.len(), s.decode))
+                    .collect::<Vec<_>>(),
+                free
+            );
         }
         let tf = std::time::Instant::now();
         self.stats.draft_s += (tf - td).as_secs_f64();
@@ -1408,19 +1892,36 @@ impl Scheduler {
         // sampled lanes, every row's nucleus (a greedy row's is its argmax alone)
         // by the request each segment serves (a probe's segment may be in the probe lane): the
         // decoding lanes', then the prefill entries', in segment order
-        let owners = decode.iter().map(|d| d.0).chain(prefill.iter().map(|p| p.0));
-        let seg_sampling: Vec<Sampling> = owners.map(|l| self.slots[l].as_ref().unwrap().job.sampling).collect();
+        let owners = decode
+            .iter()
+            .map(|d| d.0)
+            .chain(prefill.iter().map(|p| p.0));
+        let seg_sampling: Vec<Sampling> = owners
+            .map(|l| self.slots[l].as_ref().unwrap().job.sampling)
+            .collect();
         let (am, logits, nuc): (Vec<Vec<u32>>, Vec<Vec<u16>>, Vec<Vec<Nucleus>>) = if encoder {
             engine.encode_batch(&segs)?;
             (Vec::new(), Vec::new(), Vec::new())
         } else if self.opt.logits {
             let lg = engine.forward_batch(&segs)?;
-            (lg.iter().map(|l| l.chunks(v).map(argmax_bf16).collect()).collect(), lg, Vec::new())
+            (
+                lg.iter()
+                    .map(|l| l.chunks(v).map(argmax_bf16).collect())
+                    .collect(),
+                lg,
+                Vec::new(),
+            )
         } else if seg_sampling.iter().all(|s| s.is_greedy()) {
             (engine.forward_batch_argmax(&segs)?, Vec::new(), Vec::new())
         } else {
             let nuc = engine.forward_batch_sampled(&segs, &seg_sampling)?;
-            (nuc.iter().map(|rows| rows.iter().map(|n| n.ids[0]).collect()).collect(), Vec::new(), nuc)
+            (
+                nuc.iter()
+                    .map(|rows| rows.iter().map(|n| n.ids[0]).collect())
+                    .collect(),
+                Vec::new(),
+                nuc,
+            )
         };
         let tp = std::time::Instant::now();
         self.stats.forward_s += (tp - tf).as_secs_f64();
@@ -1442,7 +1943,8 @@ impl Scheduler {
                     let u: Vec<f32> = (0..=d).map(|_| unif(&mut s.rng)).collect();
                     let ds: Vec<i64> = block[1..].iter().map(|&x| x as i64).collect();
                     let st: Vec<i64> = s.job.stop.iter().map(|&x| x as i64).collect();
-                    let vd = verify_sparse(&pr, &qr, &ds, &u, &st).map_err(|e| format!("verify: {e:?}"))?;
+                    let vd = verify_sparse(&pr, &qr, &ds, &u, &st)
+                        .map_err(|e| format!("verify: {e:?}"))?;
                     let mut em: Vec<u32> = vd.tokens.iter().map(|&x| x as u32).collect();
                     em.extend(vd.bonus.map(|x| x as u32));
                     (vd.accepted, em)
@@ -1461,14 +1963,20 @@ impl Scheduler {
                 } else if copies[i].is_some() {
                     // the depth policies model DSpark's drafts: a copy step is not theirs to see
                     s.copy.as_mut().unwrap().observe(a);
-                    (s.gen.copy_steps, s.gen.copy_accepted) = (s.gen.copy_steps + 1, s.gen.copy_accepted + a);
-                    (self.stats.copy_steps, self.stats.copy_accepted) = (self.stats.copy_steps + 1, self.stats.copy_accepted + a);
+                    (s.gen.copy_steps, s.gen.copy_accepted) =
+                        (s.gen.copy_steps + 1, s.gen.copy_accepted + a);
+                    (self.stats.copy_steps, self.stats.copy_accepted) =
+                        (self.stats.copy_steps + 1, self.stats.copy_accepted + a);
                     emits.push((lane, emitted, None, false));
                 } else {
                     emits.push((lane, emitted, Some((d, a)), false));
                 }
             } else {
-                let t = if sampled { draw(&nuc[i][0], unif(&mut s.rng)) } else { am[i][0] };
+                let t = if sampled {
+                    draw(&nuc[i][0], unif(&mut s.rng))
+                } else {
+                    am[i][0]
+                };
                 emits.push((lane, vec![t], None, false));
             }
         }
@@ -1503,7 +2011,9 @@ impl Scheduler {
                 if self.opt.logits {
                     s.gen.digest = digest(s.gen.digest, &logits[decode.len() + j]);
                 }
-                let t = if s.job.sampling.is_greedy() { am[decode.len() + j][0] } else {
+                let t = if s.job.sampling.is_greedy() {
+                    am[decode.len() + j][0]
+                } else {
                     draw(&nuc[decode.len() + j][0], unif(&mut s.rng))
                 };
                 emits.push((lane, vec![t], None, true));
@@ -1512,7 +2022,10 @@ impl Scheduler {
         // the decoder half over each finished prompt's tail (model.py::decoder_replay): the
         // first token, and the drafter seeded from the replayed rows
         if !replay_lanes.is_empty() {
-            let sm: Vec<Sampling> = replay_lanes.iter().map(|&l| self.slots[l].as_ref().unwrap().job.sampling).collect();
+            let sm: Vec<Sampling> = replay_lanes
+                .iter()
+                .map(|&l| self.slots[l].as_ref().unwrap().job.sampling)
+                .collect();
             let toks: Vec<u32> = if sm.iter().all(|x| x.is_greedy()) {
                 engine.replay_batch_argmax(&replay_lanes)?
             } else {
@@ -1521,7 +2034,13 @@ impl Scheduler {
                     .iter()
                     .zip(&nuc)
                     .zip(&sm)
-                    .map(|((&l, n), x)| if x.is_greedy() { n.ids[0] } else { draw(n, unif(&mut self.slots[l].as_mut().unwrap().rng)) })
+                    .map(|((&l, n), x)| {
+                        if x.is_greedy() {
+                            n.ids[0]
+                        } else {
+                            draw(n, unif(&mut self.slots[l].as_mut().unwrap().rng))
+                        }
+                    })
                     .collect()
             };
             for (&l, &t) in replay_lanes.iter().zip(&toks) {
@@ -1536,7 +2055,13 @@ impl Scheduler {
         engine.rollback_batch(&rollbacks)?;
         engine.seed_draft_batch(&seeds)?;
         self.stats.cache_s += tc.elapsed().as_secs_f64();
-        let split = [step_rows as f64, (tf - td).as_secs_f64(), (tp - tf).as_secs_f64(), (tc - tp).as_secs_f64(), tc.elapsed().as_secs_f64()];
+        let split = [
+            step_rows as f64,
+            (tf - td).as_secs_f64(),
+            (tp - tf).as_secs_f64(),
+            (tc - tp).as_secs_f64(),
+            tc.elapsed().as_secs_f64(),
+        ];
         for &(lane, _) in &decode {
             let g = &mut self.slots[lane].as_mut().unwrap().gen;
             g.split.iter_mut().zip(split).for_each(|(a, b)| *a += b);
@@ -1548,12 +2073,23 @@ impl Scheduler {
             if let Some((d, a)) = verify {
                 match &mut self.policies[lane] {
                     LanePolicy::Window(p) => p.observe(d, a as u64, emitted.len() as u64, step_s),
-                    LanePolicy::Confidence(p) => p.observe(d, a as u64, emitted.len() as u64, step_s),
+                    LanePolicy::Confidence(p) => {
+                        p.observe(d, a as u64, emitted.len() as u64, step_s)
+                    }
                     LanePolicy::None => {}
                 }
             }
             // the limit is on emitted tokens, not steps
-            emitted.truncate(s.job.max_tokens - s.gen.tokens.len());
+            let already = s.gen.tokens.len();
+            if s.think.forcing() {
+                // the previous forced (or close) token was just forwarded; emit the next one
+                emitted.clear();
+                if let Some(t) = s.think.pop_force() {
+                    emitted.push(t);
+                }
+            }
+            let limited = s.think.apply(already, &mut emitted, s.job.max_tokens);
+            emitted.truncate(s.job.max_tokens.saturating_sub(already));
             if let Some(&last) = emitted.last() {
                 s.tok = Some(last);
             }
@@ -1562,7 +2098,7 @@ impl Scheduler {
                 c.push(&emitted);
             }
             let stopped = emitted.iter().any(|t| s.job.stop.contains(t));
-            let full = s.gen.tokens.len() >= s.job.max_tokens;
+            let full = s.gen.tokens.len() >= s.job.max_tokens || limited;
             (s.job.sink)(Event::Tokens(emitted));
             // the first token came from the pre-adaptation step, as model.py's does
             if prompt_end {
@@ -1571,7 +2107,15 @@ impl Scheduler {
                 self.adapt_boundary(engine, lane)?;
             }
             if stopped || full {
-                self.finish(engine, lane, if stopped { Finish::Stop } else { Finish::Length })?;
+                self.finish(
+                    engine,
+                    lane,
+                    if stopped {
+                        Finish::Stop
+                    } else {
+                        Finish::Length
+                    },
+                )?;
             } else if !prompt_end {
                 self.adapt_decode(engine, lane)?;
             }
@@ -1585,13 +2129,26 @@ impl Scheduler {
 
 /// `reqs` through the scheduler at a fixed depth (or plain), every request submitted at once:
 /// each request's Generation, in order.
-pub fn generate_batch(engine: &mut Engine, reqs: &[Request], opt: &BatchOptions) -> Result<(Vec<Generation>, BatchStats)> {
+pub fn generate_batch(
+    engine: &mut Engine,
+    reqs: &[Request],
+    opt: &BatchOptions,
+) -> Result<(Vec<Generation>, BatchStats)> {
     let depth = match opt.spec_depth {
         None => DepthMode::Plain,
         Some(d) => DepthMode::Fixed(d),
     };
-    let mut sched = Scheduler::new(engine, SchedOptions { depth, step_rows: opt.step_rows, prefill_rows: None, logits: opt.logits })?;
-    let out: std::sync::Arc<std::sync::Mutex<Vec<Option<Generation>>>> = std::sync::Arc::new(std::sync::Mutex::new(vec![None; reqs.len()]));
+    let mut sched = Scheduler::new(
+        engine,
+        SchedOptions {
+            depth,
+            step_rows: opt.step_rows,
+            prefill_rows: None,
+            logits: opt.logits,
+        },
+    )?;
+    let out: std::sync::Arc<std::sync::Mutex<Vec<Option<Generation>>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(vec![None; reqs.len()]));
     for (i, r) in reqs.iter().enumerate() {
         let out = out.clone();
         sched.submit(Job {
@@ -1609,11 +2166,20 @@ pub fn generate_batch(engine: &mut Engine, reqs: &[Request], opt: &BatchOptions)
             images: Vec::new(),
             key: None,
             copy_draft: true,
+            think_budget: 0,
+            think_close: Vec::new(),
+            think_end: None,
+            answer_max: 0,
         })?;
     }
     while !sched.idle() {
         sched.step(engine)?;
     }
     let gens = std::mem::take(&mut *out.lock().unwrap());
-    Ok((gens.into_iter().map(|g| g.expect("every request retires")).collect(), sched.stats))
+    Ok((
+        gens.into_iter()
+            .map(|g| g.expect("every request retires"))
+            .collect(),
+        sched.stats,
+    ))
 }

@@ -17,11 +17,12 @@ pub mod draft_vocab;
 pub mod expert_map;
 pub mod forward;
 pub mod hot;
-pub mod kv;
 pub mod keep;
+pub mod kv;
 pub mod pair;
 pub mod prefix_disk;
 pub mod rope;
+pub mod think;
 pub mod vision;
 pub mod weights;
 

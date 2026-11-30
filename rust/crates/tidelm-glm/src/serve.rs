@@ -12,6 +12,7 @@ use std::time::Instant;
 use tidelm_core::numpy_rng::Pcg64;
 use tidelm_engine::copy::{CopyConfig, CopyDraft};
 use tidelm_engine::decode::{Event, Finish, Generation, Job};
+use tidelm_engine::think::ThinkCtrl;
 
 use crate::forward::{Engine, Hidden, MtpRows, RowCands, HEAD_ROWS};
 use crate::weights::MAX_ROWS;
@@ -397,6 +398,41 @@ struct Run {
     res0: crate::adapt::ResStats,
     lane0: [f64; 4],
     lane1: Option<[f64; 4]>,
+    /// the job's thinking budget / answer limit (inactive unless the job sets them): the budget-th
+    /// anchor becomes the close's first token and the rest is forced one anchor a round; after
+    /// `think_end`, `answer_max` ends the reply
+    think: ThinkCtrl,
+}
+
+/// Drafts a round may add after `emitted` reply tokens without crossing the thinking budget
+/// (the budget-th token is the anchor the close replaces) or the answer limit; none while forcing.
+fn think_room(t: &ThinkCtrl, emitted: usize) -> usize {
+    if t.forcing() {
+        return 0;
+    }
+    let mut room = usize::MAX;
+    if t.open && t.budget > 0 && !t.close.is_empty() {
+        room = t.budget.saturating_sub(1).saturating_sub(emitted);
+    }
+    if let Some(from) = t.answer_from {
+        if t.answer_max > 0 {
+            room = room.min(t.answer_max.saturating_sub(emitted.saturating_sub(from)));
+        }
+    }
+    room
+}
+
+/// `tok` was just emitted as reply token `emitted - 1`: the think block closes at `think_end`.
+fn think_seen(t: &mut ThinkCtrl, tok: u32, emitted: usize) {
+    if t.answer_from.is_none() && t.think_end == Some(tok) {
+        t.open = false;
+        t.answer_from = Some(emitted);
+    }
+}
+
+/// The answer has its `answer_max` tokens.
+fn answer_done(t: &ThinkCtrl, emitted: usize) -> bool {
+    matches!(t.answer_from, Some(from) if t.answer_max > 0 && emitted.saturating_sub(from) >= t.answer_max)
 }
 
 /// A phase's routing counts, DS's Generation::miss order: [missed, picks, missed score, score].
@@ -807,8 +843,9 @@ impl Server {
             job, g, lane, rng: Pcg64::from_seed(0), greedy, temp, top_p, depth, anchor: 0, z_anchor: None, anchor_cands: None,
             lookup: None, copier: None, copied: 0, synced: 0, out: vec![], unlisted: 0.0, folded: 0, next_adapt: self.opt.adapt_every, rounds: 0,
             cancelled: false, part: None, conv, prompt_vote: None, stats: Stats::default(), res0: self.eng.res.stats.clone(),
-            lane0: self.eng.lane_miss(lane)?, lane1: None,
+            lane0: self.eng.lane_miss(lane)?, lane1: None, think: ThinkCtrl::inactive(),
         };
+        run.think = ThinkCtrl::new(run.job.think_budget, run.job.think_close.clone(), run.job.think_end, run.job.answer_max);
         run.rng = Pcg64::from_seed(run.job.seed as u128);
         if self.eng.has_draft_list() {
             let tail = &run.job.prompt[run.job.prompt.len().saturating_sub(256)..];
@@ -999,9 +1036,24 @@ impl Server {
         } else {
             String::new()
         };
+        // expert-skip (opt-in): experts kept a routed row since the last request line (both lanes')
+        let skipped = {
+            static LAST: std::sync::Mutex<[u64; 4]> = std::sync::Mutex::new([0; 4]);
+            let now = crate::forward::expert_skip_counts();
+            let mut last = LAST.lock().unwrap();
+            let d: Vec<u64> = (0..4).map(|i| now[i].saturating_sub(last[i])).collect();
+            *last = now;
+            let k = self.eng.cfg.topk as f64;
+            let avg = |v: u64, kept: u64| if v > 0 { format!("{:.2}", kept as f64 / v as f64 * k) } else { "-".into() };
+            if now.iter().any(|&x| x > 0) {
+                format!(", experts kept a row: decode {} / prefill {} of {}", avg(d[0], d[1]), avg(d[2], d[3]), k)
+            } else {
+                String::new()
+            }
+        };
         let line = format!("request {}, {}: {:.2} drafted / {:.2} accepted a round, copy rounds {} ({} long, {} accepted), \
                             miss rate {:.1}% (prompt {:.1}%, decode {:.1}%; by score {:.1}%), hot reads {} (kept {}, {} inline, {:.2} s waited), \
-                            swaps {} ({:.2} s waited), preload {} ({} MB, {:.2} s), fallbacks {}{nan}{beside}{listed}",
+                            swaps {} ({:.2} s waited), preload {} ({} MB, {:.2} s), fallbacks {}{nan}{beside}{listed}{skipped}",
                            run.job.id, self.eng.cfg.arch.name(), s.drafted as f64 / rounds, s.accepted as f64 / rounds, s.copy_rounds, s.long_copies,
                            s.copy_accepted, pct(p[0] + d[0], p[1] + d[1]), pct(p[0], p[1]), pct(d[0], d[1]),
                            pct(p[2] + d[2], p[3] + d[3]), r1.hot_reads - r0.hot_reads, r1.hot_kept - r0.hot_kept,
@@ -1120,10 +1172,19 @@ impl Server {
         // the anchors out; a lane at a stop token or its length ends, the cache holding its anchor
         // (the next turn's prompt matches through it)
         for mut r in keep.drain(..) {
+            // thinking budget: a forced close token, or the budget-th token replaced by the close
+            if let Some(t) = r.think.pop_force() {
+                r.anchor = t;
+            } else if r.think.cuts_next(r.out.len()) {
+                r.anchor = r.think.close[0];
+                r.think.force = r.think.close[1..].to_vec();
+                r.think.open = false;
+            }
             (r.job.sink)(Event::Tokens(vec![r.anchor]));
             r.out.push(r.anchor);
             r.g.tokens.push(r.anchor);
-            if r.job.stop.contains(&r.anchor) || r.out.len() >= r.job.max_tokens {
+            think_seen(&mut r.think, r.anchor, r.out.len());
+            if r.job.stop.contains(&r.anchor) || r.out.len() >= r.job.max_tokens || answer_done(&r.think, r.out.len()) {
                 self.eng.select(r.lane)?;
                 if self.eng.pos < max_seq && self.make_room(r.lane, self.eng.pos + 1, 0)? {
                     self.eng.forward(&[r.anchor], false)?;
@@ -1146,7 +1207,7 @@ impl Server {
         let mut promised = 0usize; // chunks the round's lanes so far will map in its passes
         for (i, r) in runs.iter_mut().enumerate() {
             let p = self.eng.lane_pos(r.lane);
-            let room = max_seq.saturating_sub(p + 1).min(r.job.max_tokens - r.out.len());
+            let room = max_seq.saturating_sub(p + 1).min(r.job.max_tokens - r.out.len()).min(think_room(&r.think, r.out.len()));
             let dmax = r.depth.min(room);
             let mut b = Block { i, p, plain: dmax == 0, copy: false, long: false, dmax, drafts: vec![], qs: vec![], pending: vec![],
                                 pks: vec![], conf: 1.0, row: None };
@@ -1204,7 +1265,39 @@ impl Server {
         // cache row alone), the next ones the lanes whose chain goes on
         // Inkling 2: one block pass of the DSpark drafter a lane gives its 7 drafts at once (greedy:
         // q is a point mass, as a copy's), kept while the gate holds; no MTP layer, no chain of passes
-        let dspark = self.eng.has_drafter();
+        // DFlash2: one block round gives every non-plain, non-copy lane its drafts, scored by the
+        // target's own head over the same rows the last verify step ran. Beside DSpark's branch
+        // rather than inside it: DSpark drafts for Inkling 2, this for GLM-5.3-Flash, and the
+        // verification that follows is the same code.
+        if self.eng.dflash.is_some() {
+            for k in 0..blocks.len() {
+                if blocks[k].plain || blocks[k].copy {
+                    continue;
+                }
+                let p0 = blocks[k].p as i64 + 1;
+                // The taps hold the residuals of the rows the last pass ran, i.e. positions
+                // p0-1 .. p0+BLOCK-2 -- so the block's row i is at p0-1+i, not p0+i. Declaring the
+                // latter rotated every row a token ahead of its own content: a systematic
+                // off-by-one in both the RoPE and the walker's per-step row, which reads exactly
+                // like a drafter that never guesses right.
+                let bpos: Vec<i64> = (0..tidelm_dflash::BLOCK as i64).map(|i| p0 - 1 + i).collect();
+                // The short seed covers the BLOCK positions before the anchor, which is the window
+                // attention reads. `from` is the first of them: any earlier position in the ring
+                // was never written by this sequence.
+                let bseed: Vec<i64> = (0..tidelm_dflash::BLOCK as i64).map(|i| p0 - tidelm_dflash::BLOCK as i64 + i).collect();
+                let from = bseed[0].max(0);
+                let anchor = runs[blocks[k].i].anchor as i32;
+                let picks = self.eng.dflash_drafts(&[p0], &[from], &bpos, &bseed, &[anchor])?;
+                let dmax = blocks[k].dmax;
+                blocks[k].drafts = picks.into_iter().take(dmax).map(|d| d as u32).collect();
+                blocks[k].qs = vec![None; blocks[k].drafts.len()];
+            }
+        }
+        // Not both: DFlash2's seven picks and the MTP chain's seven compose a fifteen-row verify
+        // pass, which is what the row-count probe found (t=15 eight times, t=8 only twice). The tap's
+        // condition is t == VERIFY_ROWS, so the block's input came from those two stray passes and
+        // every other round drafted from stale residuals. One drafter a lane, chosen by attachment.
+        let dspark = self.eng.has_drafter() && self.eng.dflash.is_none();
         if dspark {
             for k in 0..blocks.len() {
                 if blocks[k].plain || blocks[k].copy {
@@ -1243,7 +1336,16 @@ impl Server {
                 }
             }
         }
-        let mtp_lanes: Vec<usize> = if dspark { vec![] } else { (0..blocks.len()).filter(|&k| !blocks[k].plain).collect() };
+        // A lane gets one drafter. This line is where DFlash2 lost its acceptance: with the MTP
+        // chain still running on the same lane, `drafts` held fourteen entries -- MTP's seven first
+        // -- and the acceptance loop stops at the first mismatch, so DFlash2's chain was never read.
+        // The round log is what showed it: drafts [8, 0, 13, 4, 8, 0, 0, 1001, 1002, ...] against a
+        // target starting at 1001, matching five in a row from entry seven on.
+        let mtp_lanes: Vec<usize> = if dspark || self.eng.dflash.is_some() {
+            vec![]
+        } else {
+            (0..blocks.len()).filter(|&k| !blocks[k].plain).collect()
+        };
         if !mtp_lanes.is_empty() {
             let logits = mtp_lanes.iter().any(|&k| !blocks[k].copy);
             if self.eng.has_draft_list() {
@@ -1431,6 +1533,7 @@ impl Server {
                 st.rounds += 1;
                 st.drafted += nd;
                 st.accepted += n_acc;
+                self.eng.note_dflash(n_acc);
                 if b.long {
                     st.long_copies += 1;
                 }
@@ -1493,7 +1596,16 @@ impl Server {
         for k in 0..blocks.len() {
             let b = &blocks[k];
             let mut r = taken[b.i].take().unwrap();
-            let n_acc = acc[k].1;
+            let mut n_acc = acc[k].1;
+            // the answer limit: no accepted draft past it (a draft may close the think block)
+            if r.think.answer_max > 0 {
+                let from = r.think.answer_from.or_else(|| {
+                    b.drafts[..n_acc].iter().position(|&d| r.think.think_end == Some(d)).map(|i| r.out.len() + i + 1)
+                });
+                if let Some(from) = from {
+                    n_acc = n_acc.min((from + r.think.answer_max).saturating_sub(r.out.len()));
+                }
+            }
             if n_acc > 0 {
                 (r.job.sink)(Event::Tokens(b.drafts[..n_acc].to_vec()));
             }
@@ -1501,11 +1613,12 @@ impl Server {
             for &d in &b.drafts[..n_acc] {
                 r.out.push(d);
                 r.g.tokens.push(d);
+                think_seen(&mut r.think, d, r.out.len());
                 if r.job.stop.contains(&d) {
                     end = Some(Finish::Stop);
                     break;
                 }
-                if r.out.len() >= r.job.max_tokens {
+                if r.out.len() >= r.job.max_tokens || answer_done(&r.think, r.out.len()) {
                     end = Some(Finish::Length);
                     break;
                 }
@@ -1539,7 +1652,7 @@ impl Server {
             let sampling = if sampled { tidelm_engine::forward::Sampling { temperature: 0.6, top_p: 0.95 } }
                            else { tidelm_engine::forward::Sampling::GREEDY };
             Job { id: 0, prompt: p, max_tokens: 48, sampling, seed: 1, stop: stop.clone(), sink: Box::new(|_| {}), images: vec![],
-                  key: None, copy_draft: false }
+                  key: None, copy_draft: false, think_budget: 0, think_close: vec![], think_end: None, answer_max: 0 }
         };
         for (n, p) in prompts.iter().enumerate() {
             self.run(job(p.clone(), n == 2), &mut || false)?;
@@ -1594,6 +1707,35 @@ mod tests {
         assert!(ta[3..7].windows(2).all(|w| w[0] != w[1]));
     }
     use super::*;
+
+    #[test]
+    fn think_helpers_off_are_inert() {
+        let t = ThinkCtrl::new(0, vec![], None, 0);
+        assert_eq!(think_room(&t, 10), usize::MAX);
+        assert!(!t.cuts_next(10));
+        assert!(!answer_done(&t, 10_000));
+    }
+
+    #[test]
+    fn think_room_stops_drafts_before_the_budget_and_the_answer_limit() {
+        // close = [nl, END, blank], budget 8: the anchor at reply index 7 is replaced
+        let (nl, end) = (10u32, 99u32);
+        let mut t = ThinkCtrl::new(8, vec![nl, end, nl], Some(end), 4);
+        assert_eq!(think_room(&t, 3), 4); // drafts at 3..=6, the next anchor index 7
+        assert!(!t.cuts_next(6));
+        assert!(t.cuts_next(7));
+        // a natural close at index 2 (emitted 3): the answer gets 4 tokens
+        think_seen(&mut t, end, 3);
+        assert!(!t.open);
+        assert_eq!(t.answer_from, Some(3));
+        assert_eq!(think_room(&t, 5), 2);
+        assert!(!answer_done(&t, 6));
+        assert!(answer_done(&t, 7));
+        // forcing: no drafts
+        let mut f = ThinkCtrl::new(8, vec![nl, end, nl], Some(end), 0);
+        f.force = vec![end, nl];
+        assert_eq!(think_room(&f, 7), 0);
+    }
 
     #[test]
     fn lookup_proposes_the_longest_settled_match() {

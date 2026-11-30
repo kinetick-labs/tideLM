@@ -12,7 +12,7 @@ use tidelm_kernels::glm::*;
 use tidelm_model::Checkpoint;
 
 use crate::config::GlmConfig;
-use crate::lin::Lin;
+use crate::lin::{Lin, RowStack};
 use crate::{ck, Result};
 
 /// Decode calls take at most this many rows (exl3_dense.MAX_ROWS); more go the prefill path.
@@ -132,7 +132,7 @@ impl Exl3Mat {
     /// Decode (rows <= 16): rotate in, the grouped split-K GEMV, combine + rotate out.
     /// x bf16 rows (ldx elements apart) -> out [rows][G * N] contiguous, bf16 or fp32.
     pub fn decode(&self, st: &Stream, m: &Members, s: &Exl3Scratch, x: *const c_void, ldx: usize, rows: usize,
-                  out: *mut c_void, out_bf16: bool) -> Result<()> {
+                  out: *mut c_void, ldy: usize, out_bf16: bool) -> Result<()> {
         if rows == 0 || rows > MAX_ROWS {
             return Err(format!("EXL3 decode call of {rows} rows").into());
         }
@@ -152,7 +152,7 @@ impl Exl3Mat {
                           count, members, s.z.raw(), k as i32, n as i32, r as i32, split as i32, MAX_MEMBERS,
                           g as i32, g as i32, 1, self.nt as i32, 4, self.pf, 2, self.hi, self.cb, st.raw());
             exl3m_dense_out(s.z.raw(), self.svh.raw(), out, r as i32, n as i32, split as i32, g as i32,
-                            out_bf16 as i32, st.raw());
+                            out_bf16 as i32, ldy as i32, st.raw());
         }
         ck(unsafe { tidelm_cuda::ffi::cudaGetLastError() }, "exl3 decode")
     }
@@ -171,10 +171,13 @@ impl Exl3Mat {
     /// cuBLAS (fp32 accumulation), combine + rotate out (Exl3Lin._prefill). out [rows][N].
     #[allow(clippy::too_many_arguments)]
     pub fn prefill(&self, st: &Stream, blas: &Blas, s: &Exl3Scratch, grp: usize, x: *const c_void, ldx: usize,
-                   rows: usize, out: *mut c_void, out_bf16: bool) -> Result<()> {
+                   rows: usize, out: *mut c_void, ldy: usize, out_bf16: bool) -> Result<()> {
         let (k, n) = (self.k, self.n);
         if rows * k > s.xh.len() || k * n > s.wq.len() || rows * n > s.z.len() {
             return Err(format!("EXL3 prefill of {rows} x {k} x {n}: scratch too small").into());
+        }
+        if int8_dense_min().is_some_and(|m| rows >= m) && self.prefill_i8(st, blas, s, grp, x, ldx, rows, out, ldy, out_bf16)? {
+            return Ok(());
         }
         unsafe {
             exl3m_dense_rot(x, ldx as i32, self.suh.ptr_at(grp * k), s.xh.raw(), rows as i32, k as i32, 1, 1, st.raw());
@@ -183,8 +186,72 @@ impl Exl3Mat {
         ck(unsafe { glm_exl3_unpack_cb(st.raw(), tr, k as i32, n as i32, self.bits[grp] as i32, self.cb, s.wq.raw()) }, "exl3 unpack")?;
         blas.gemm_rm(rows, n, k, Mat { ptr: s.xh.raw(), ty: R_16F, ld: k as i64 }, Mat { ptr: s.wq.raw(), ty: R_16F, ld: n as i64 },
                      false, s.z.raw(), R_32F, n as i64)?;
-        unsafe { exl3m_dense_out(s.z.raw(), self.svh.ptr_at(grp * n), out, rows as i32, n as i32, 1, 1, out_bf16 as i32, st.raw()) };
+        unsafe { exl3m_dense_out(s.z.raw(), self.svh.ptr_at(grp * n), out, rows as i32, n as i32, 1, 1, out_bf16 as i32, ldy as i32, st.raw()) };
         ck(unsafe { tidelm_cuda::ffi::cudaGetLastError() }, "exl3 prefill")
+    }
+}
+
+/// TIDELM_INT8_DENSE=1 (opt-in, not bit-exact): the dense prefill GEMMs in int8 (W8A8) from at least
+/// TIDELM_INT8_DENSE_MIN rows (default 256); None: off (the fp16 path, unchanged)
+fn int8_dense_min() -> Option<usize> {
+    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let on = std::env::var("TIDELM_INT8_DENSE").map(|v| v == "1").unwrap_or(false);
+        let min = std::env::var("TIDELM_INT8_DENSE_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
+        if on { eprintln!("boot: TIDELM_INT8_DENSE=1: dense prefill GEMMs int8 W8A8 from {min} rows"); }
+        on.then_some(min)
+    })
+}
+
+/// A bound on |v| over codebook `cb`'s values (glm.cu exl3_unpack_value): 2 mul1 (h in [1024, 2044] -> [-3.4531,
+/// 3.4495]), 5 / 6 mul1 rounded towards E4M3 (<= 3.5), 3 / 4 mcg (each fp16 half < 2, their sum <= 4)
+fn cb_amax(cb: i32) -> Option<f32> {
+    match cb {
+        2 => Some(3.453125),
+        5 | 6 => Some(3.5),
+        3 | 4 => Some(4.0),
+        _ => None,
+    }
+}
+
+impl Exl3Mat {
+    /// `prefill` in int8 (TIDELM_INT8_DENSE): the rotated rows to int8 at a scale a row (in xh: the int8 rows,
+    /// then the f32 scales), the trellis to int8 Wt [N][K] at the codebook's scale (in wq), one int8 x int8 ->
+    /// int32 GEMM (in z), then dense_out with both scales. The same scratch as the fp16 path, nothing kept
+    /// between calls. Ok(false): not applicable, the caller runs the fp16 path from the start.
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_i8(&self, st: &Stream, blas: &Blas, s: &Exl3Scratch, grp: usize, x: *const c_void, ldx: usize,
+                  rows: usize, out: *mut c_void, ldy: usize, out_bf16: bool) -> Result<bool> {
+        let (k, n) = (self.k, self.n);
+        let Some(amax) = cb_amax(self.cb) else { return Ok(false) };
+        let rs_off = (rows * k + 255) / 256 * 256;
+        if k % 128 != 0 || n % 128 != 0 || rs_off + 4 * rows > 2 * s.xh.len() || k * n > 2 * s.wq.len()
+            || rows * n > s.z.len() || self.bits[grp] > 16 {
+            return Ok(false);
+        }
+        let x8 = s.xh.raw() as *mut u8;
+        let rs = unsafe { x8.add(rs_off) } as *mut c_void;
+        let tr = unsafe { (self.tr.raw() as *const u8).add(grp * self.tr_bytes) } as *const c_void;
+        unsafe {
+            if exl3m_dense_rot8(x, ldx as i32, self.suh.ptr_at(grp * k), x8 as *mut c_void, rs, rows as i32, k as i32, 1, 1,
+                                st.raw()) != 0 {
+                return Ok(false);
+            }
+            if glm_exl3_unpack_i8t(st.raw(), tr, k as i32, n as i32, self.bits[grp] as i32, self.cb, 127.0 / amax,
+                                   s.wq.raw()) != 0 {
+                return Ok(false);
+            }
+            if glm_gemm_i8i32(blas.raw(), rows as i32, n as i32, k as i32, x8 as *const c_void, s.wq.raw() as *const c_void,
+                              s.z.raw()) != 0 {
+                return Ok(false);
+            }
+            if exl3m_dense_out8(s.z.raw() as *const c_void, rs, amax / 127.0, self.svh.ptr_at(grp * n), out, rows as i32,
+                                n as i32, 1, out_bf16 as i32, ldy as i32, st.raw()) != 0 {
+                return Ok(false);
+            }
+        }
+        ck(unsafe { tidelm_cuda::ffi::cudaGetLastError() }, "exl3 prefill int8")?;
+        Ok(true)
     }
 }
 
@@ -461,7 +528,7 @@ pub struct MlaW {
 /// GLM-5.3-Flash's KDA layer. `proj` rows: this rank's q | k | v (dl = heads x 128 each), f_a and
 /// g_a (128 each, whole), this rank's b (a row a head): KDA_PROJ_OFFSETS.
 pub struct KdaW {
-    pub proj: Lin,
+    pub proj: RowStack,
     /// f_b, g_b [dl][128]: the forget gate's and the output gate's second halves
     pub f_b: Lin,
     pub g_b: Lin,
@@ -486,10 +553,10 @@ impl KdaW {
 /// the pools' compress gate 128; `proj_b` rows (from q_a's norm): this rank's q_b heads x 256 |
 /// the indexer's wq_b 32 x 128.
 pub struct DsaW {
-    pub proj_a: Lin,
+    pub proj_a: RowStack,
     pub q_norm: DeviceBuffer<u16>,
     pub kv_norm: DeviceBuffer<u16>,
-    pub proj_b: Lin,
+    pub proj_b: RowStack,
     /// kv_b of this rank's heads: FP8 [hl * 512][512], scales [hl * 512][4]
     pub kvb_q: DeviceBuffer<u8>,
     pub kvb_s: DeviceBuffer<f32>,

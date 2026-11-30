@@ -2760,12 +2760,8 @@ extern "C" int glm_gemm_f16f32_tuned(void* handle, int m, int n, int k, const vo
 
 // ------------------------------------------------------------------ int8 dense prefill GEMM (TIDELM_INT8_DENSE)
 // z[m][n] int32 = x8[m][k] int8 . Wt[n][k]^T int8 (both K-major: cuBLASLt's TN int8 layout), IMMA through
-// cublasLt with no workspace, cached a shape. The first call of a full chunk shape (m a multiple of 512, not
-// under stream capture) times the heuristic's no-workspace candidates (up to 8) on the real operands and keeps
-// the fastest, only with TIDELM_INT8_TUNE=1 (default: the heuristic's first, measured the fastest at every
-// GLM-5.3-Flash dense shape on GB10; the in-engine timing picked a slower one twice, 30 Nov): int32 accumulation is exact, so every algorithm
-// gives the same bits, and the timing runs write z, which the call then rewrites. No device memory is
-// allocated. Returns 0 on success, else nonzero (the caller then runs the fp16 path from the start).
+// cublasLt with no workspace, the heuristic's first algorithm, cached a shape. Returns 0 on success, else
+// nonzero (the caller then runs the fp16 path from the start).
 namespace {
 struct LtI8 {
     cublasLtMatmulDesc_t op = nullptr;
@@ -2796,60 +2792,15 @@ extern "C" int glm_gemm_i8i32(void* handle, int m, int n, int k, const void* x8,
         if (ok) {
             cublasLtMatmulPreference_t pr = nullptr;
             size_t wss = 0;
-            static int tune = -1;
-            if (tune < 0) { const char* v = getenv("TIDELM_INT8_TUNE"); tune = v && v[0] == '1'; }
-            cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-            const bool timed = tune && m % 512 == 0 && cudaStreamIsCapturing(st, &cs) == cudaSuccess &&
-                               cs == cudaStreamCaptureStatusNone;
-            cublasLtMatmulHeuristicResult_t res[8];
+            cublasLtMatmulHeuristicResult_t res[1];
             int nres = 0;
             ok = cublasLtMatmulPreferenceCreate(&pr) == CUBLAS_STATUS_SUCCESS &&
                  cublasLtMatmulPreferenceSetAttribute(pr, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wss, sizeof(wss)) ==
                      CUBLAS_STATUS_SUCCESS &&
-                 cublasLtMatmulAlgoGetHeuristic(g_lt, p.op, p.A, p.B, p.C, p.C, pr, timed ? 8 : 1, res, &nres) ==
-                     CUBLAS_STATUS_SUCCESS &&
+                 cublasLtMatmulAlgoGetHeuristic(g_lt, p.op, p.A, p.B, p.C, p.C, pr, 1, res, &nres) == CUBLAS_STATUS_SUCCESS &&
                  nres > 0;
             if (ok) p.algo = res[0].algo;
             if (pr) cublasLtMatmulPreferenceDestroy(pr);
-            if (ok && timed && nres > 1) {
-                const int32_t one = 1, zero = 0;
-                cudaEvent_t e0 = nullptr, e1 = nullptr;
-                if (cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess) {
-                    float best = 1e30f, first = 0.f;
-                    int bi = 0;
-                    for (int i = 0; i < nres; ++i) {
-                        auto run = [&] {
-                            return cublasLtMatmul(g_lt, p.op, &one, wt, p.A, x8, p.B, &zero, z, p.C, z, p.C, &res[i].algo,
-                                                  nullptr, 0, st) == CUBLAS_STATUS_SUCCESS;
-                        };
-                        if (!run()) continue;
-                        cudaEventRecord(e0, st);
-                        bool good = true;
-                        for (int r = 0; r < 3; ++r) good = good && run();
-                        cudaEventRecord(e1, st);
-                        cudaEventSynchronize(e1);
-                        float ms = 0.f;
-                        cudaEventElapsedTime(&ms, e0, e1);
-                        if (i == 0) first = ms / 3;
-                        if (good && ms / 3 < best) { best = ms / 3; bi = i; }
-                    }
-                    p.algo = res[bi].algo;
-                    static int tlog = -1;
-                    if (tlog < 0) { const char* v = getenv("TIDELM_GEMM_TUNE_LOG"); tlog = v && v[0] == '1'; }
-                    if (tlog) {
-                        int id = -1, tile = -1, stages = -1, sk = -1;
-                        size_t sz = 0;
-                        cublasLtMatmulAlgoConfigGetAttribute(&p.algo, CUBLASLT_ALGO_CONFIG_ID, &id, sizeof(id), &sz);
-                        cublasLtMatmulAlgoConfigGetAttribute(&p.algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz);
-                        cublasLtMatmulAlgoConfigGetAttribute(&p.algo, CUBLASLT_ALGO_CONFIG_STAGES_ID, &stages, sizeof(stages), &sz);
-                        cublasLtMatmulAlgoConfigGetAttribute(&p.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk), &sz);
-                        fprintf(stderr, "int8 gemm tune m %d n %d k %d: %d candidates, first %.3f ms, pick #%d %.3f ms (algo %d tile %d stages %d splitk %d)\n",
-                                m, n, k, nres, first, bi, best, id, tile, stages, sk);
-                    }
-                }
-                if (e0) cudaEventDestroy(e0);
-                if (e1) cudaEventDestroy(e1);
-            }
         }
         p.ok = ok;
         static int log = -1;

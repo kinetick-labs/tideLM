@@ -3,7 +3,7 @@
 //!
 //!   tidelm-server [--host 0.0.0.0] [--port 8000] [--served-model-name deepseek]
 //!                 [--lanes 1] [--depth window|confidence|plain|N] [--step-rows 64]
-//!                 [--thinking] [--effort 75]
+//!                 [--thinking] [--effort 75] [--thinking-budget N] [--thinking-reserve N]
 //!                 --resident --graphs [--keep-db FILE --budget N] [--max-seq 32768]
 //!                 [--world 2 --rank R --addr HOST:PORT] [--layers N --keep-first K] (tests)
 //!
@@ -23,8 +23,8 @@ mod anthropic;
 mod api;
 mod convlog;
 mod expert_map;
-mod glm_main;
 mod glm;
+mod glm_main;
 mod http;
 mod output;
 #[cfg(test)]
@@ -45,7 +45,19 @@ use tidelm_engine::forward::{Engine, Options};
 use tidelm_text::Text;
 
 fn arg(args: &[String], name: &str) -> Option<String> {
-    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1).cloned())
+}
+
+/// `--name N`, default 0 (off). Used by --thinking-budget and --thinking-reserve.
+pub fn arg_usize(args: &[String], name: &str) -> Result<usize, String> {
+    match arg(args, name) {
+        None => Ok(0),
+        Some(v) => v
+            .parse()
+            .map_err(|_| format!("{name}: expected a non-negative integer, not {v}")),
+    }
 }
 
 /// What connection threads send the engine thread.
@@ -65,6 +77,12 @@ pub struct Ctx {
     pub default_effort: u32,
     pub eos: u32,
     pub think_end: Option<u32>,
+    /// `--thinking-budget` (0: off). A request's `thinking_budget` overrides; 0 or absent keeps this.
+    pub thinking_budget: usize,
+    /// `--thinking-reserve` (0: off): added to `max_tokens` when thinking is on, which then limits the answer.
+    pub thinking_reserve: usize,
+    /// encode("\n") + [think_end] + encode("\n\n"); empty if this model has no think-end token.
+    pub think_close: Vec<u32>,
     /// image inputs (the engine has vision): the preprocessing's settings
     pub vision: Option<vision::VisionCtx>,
     pub engine: mpsc::Sender<Cmd>,
@@ -86,10 +104,13 @@ pub struct Ctx {
 /// server answers anyone, as before). Read from the environment, not a flag, so that no key shows in
 /// a process list.
 pub fn api_keys() -> Vec<String> {
-    std::env::var("TIDELM_API_KEY").unwrap_or_default().split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty())
+    std::env::var("TIDELM_API_KEY")
+        .unwrap_or_default()
+        .split(',')
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
         .collect()
 }
-
 
 /// The process's heap, watched: with TIDELM_MEM_LOG_MB set, an allocation of at least that many
 /// MB after launch is logged with the engine lines that made it (tidelm_cuda::mem logs the
@@ -101,7 +122,8 @@ thread_local! {
 }
 
 /// The watched allocations still live, by address: their size and where they were made.
-static LIVE: std::sync::Mutex<Option<std::collections::HashMap<usize, (usize, String)>>> = std::sync::Mutex::new(None);
+static LIVE: std::sync::Mutex<Option<std::collections::HashMap<usize, (usize, String)>>> =
+    std::sync::Mutex::new(None);
 
 fn heap_seen(p: *mut u8, bytes: usize) {
     if p.is_null() || !tidelm_cuda::mem::heap_watch(bytes) {
@@ -113,14 +135,28 @@ fn heap_seen(p: *mut u8, bytes: usize) {
             return;
         }
         let bt = std::backtrace::Backtrace::force_capture().to_string();
-        let at: Vec<&str> = bt.lines().map(str::trim)
-            .filter(|l| l.starts_with("at ") && l.contains("crates/tidelm-") && !l.contains("tidelm-server/src/main.rs"))
-            .map(|l| &l[l.find("crates/").unwrap_or(0)..]).take(3).collect();
+        let at: Vec<&str> = bt
+            .lines()
+            .map(str::trim)
+            .filter(|l| {
+                l.starts_with("at ")
+                    && l.contains("crates/tidelm-")
+                    && !l.contains("tidelm-server/src/main.rs")
+            })
+            .map(|l| &l[l.find("crates/").unwrap_or(0)..])
+            .take(3)
+            .collect();
         let at = at.join(" < ");
         if bytes >= tidelm_cuda::mem::LATE_MB << 20 {
-            eprintln!("memory: {:.1} MB of heap allocated after launch, at {at}", bytes as f64 / 1e6);
+            eprintln!(
+                "memory: {:.1} MB of heap allocated after launch, at {at}",
+                bytes as f64 / 1e6
+            );
         }
-        LIVE.lock().unwrap().get_or_insert_with(Default::default).insert(p as usize, (bytes, at));
+        LIVE.lock()
+            .unwrap()
+            .get_or_insert_with(Default::default)
+            .insert(p as usize, (bytes, at));
         inside.set(false);
     });
 }
@@ -155,8 +191,13 @@ pub fn heap_live_top(n: usize) -> Option<String> {
         }
     }
     let mut v: Vec<_> = by.into_iter().collect();
-    v.sort_by(|a, b| b.1.0.cmp(&a.1.0));
-    let s = v.iter().take(n).map(|(at, (b, c))| format!("{:.1} MB in {c} at {at}", *b as f64 / 1e6)).collect::<Vec<_>>().join("; ");
+    v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+    let s = v
+        .iter()
+        .take(n)
+        .map(|(at, (b, c))| format!("{:.1} MB in {c} at {at}", *b as f64 / 1e6))
+        .collect::<Vec<_>>()
+        .join("; ");
     let _ = IN_LOG.try_with(|inside| inside.set(false));
     Some(s)
 }
@@ -208,11 +249,43 @@ fn main() -> tidelm_engine::Result<()> {
     }
     // an unknown flag is an error: a test flag the server ignores (--keep-first once) loaded
     // every expert and ran the box out of memory
-    const VALUED: [&str; 33] = ["--swa-replay", "--copy-draft", "--bench-width", "--vision", "--model-dir", "--max-seq", "--lanes", "--depth", "--step-rows", "--keep-db", "--budget",
-                                "--keep-first", "--layers", "--served-model-name", "--effort", "--host", "--port", "--world",
-                                "--rank", "--adapt-db", "--trace", "--adapt-sensitivity", "--adapt-prior", "--adapt-decode-tokens", "--adapt-probe", "--hot-ring", "--prefix-cache",
-                                "--prefix-snapshots", "--prefix-disk", "--prefix-disk-gb", "--prefix-disk-interval",
-                                "--prefix-disk-dedup", "--kv-tokens"];
+    const VALUED: [&str; 35] = [
+        "--swa-replay",
+        "--copy-draft",
+        "--bench-width",
+        "--vision",
+        "--model-dir",
+        "--max-seq",
+        "--lanes",
+        "--depth",
+        "--step-rows",
+        "--keep-db",
+        "--budget",
+        "--keep-first",
+        "--layers",
+        "--served-model-name",
+        "--effort",
+        "--host",
+        "--port",
+        "--world",
+        "--rank",
+        "--adapt-db",
+        "--trace",
+        "--adapt-sensitivity",
+        "--adapt-prior",
+        "--adapt-decode-tokens",
+        "--adapt-probe",
+        "--hot-ring",
+        "--prefix-cache",
+        "--prefix-snapshots",
+        "--prefix-disk",
+        "--prefix-disk-gb",
+        "--prefix-disk-interval",
+        "--prefix-disk-dedup",
+        "--kv-tokens",
+        "--thinking-budget",
+        "--thinking-reserve",
+    ];
     const FLAGS: [&str; 3] = ["--resident", "--graphs", "--thinking"];
     let mut i = 1;
     while i < args.len() {
@@ -226,27 +299,42 @@ fn main() -> tidelm_engine::Result<()> {
         }
     }
     let flag = |name: &str| args.iter().any(|a| a == name);
-    let model_dir = arg(&args, "--model-dir").map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(std::env::var("HOME").unwrap()).join("models/DeepSeek-V4.1-Flash-1017")
-    });
-    let max_seq: usize = arg(&args, "--max-seq").map(|v| v.parse().unwrap()).unwrap_or(32768);
-    let lanes: usize = arg(&args, "--lanes").map(|v| v.parse().unwrap()).unwrap_or(1);
+    let model_dir = arg(&args, "--model-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var("HOME").unwrap()).join("models/DeepSeek-V4.1-Flash-1017")
+        });
+    let max_seq: usize = arg(&args, "--max-seq")
+        .map(|v| v.parse().unwrap())
+        .unwrap_or(32768);
+    let lanes: usize = arg(&args, "--lanes")
+        .map(|v| v.parse().unwrap())
+        .unwrap_or(1);
     let depth = match arg(&args, "--depth").as_deref().unwrap_or("confidence") {
         "plain" => DepthMode::Plain,
         "window" => DepthMode::Window,
         "confidence" => DepthMode::Confidence,
-        d => DepthMode::Fixed(d.parse().map_err(|_| format!("--depth {d}: window, confidence, plain or a depth"))?),
+        d => DepthMode::Fixed(
+            d.parse()
+                .map_err(|_| format!("--depth {d}: window, confidence, plain or a depth"))?,
+        ),
     };
     // a step's row budget: prompt chunks fill what decoding rows leave, so the full TMAX keeps
     // a prompt's chunks as wide as the single-sequence loop's
-    let step_rows: usize = arg(&args, "--step-rows").map(|v| v.parse().unwrap()).unwrap_or(tidelm_engine::forward::TMAX);
+    let step_rows: usize = arg(&args, "--step-rows")
+        .map(|v| v.parse().unwrap())
+        .unwrap_or(tidelm_engine::forward::TMAX);
     let t0 = Instant::now();
     let text = Text::load(&model_dir)?;
     let (token_map, _) = text.compressed_token_map()?;
     eprintln!("boot: tokenizer {:.1} s", t0.elapsed().as_secs_f64());
     tidelm_cuda::set_device(0)?;
     let scores = match arg(&args, "--keep-db") {
-        Some(db) => Some(tidelm_engine::keep::load_demand(std::path::Path::new(&db), 40, 384)?),
+        Some(db) => Some(tidelm_engine::keep::load_demand(
+            std::path::Path::new(&db),
+            40,
+            384,
+        )?),
         None => None,
     };
     // --keep-first K (tests): the first K experts of every layer
@@ -260,15 +348,29 @@ fn main() -> tidelm_engine::Result<()> {
     let adapt = match arg(&args, "--adapt-db") {
         Some(db) => {
             let sens = arg(&args, "--adapt-sensitivity").unwrap_or_else(|| "high".into());
-            let prior: f64 = arg(&args, "--adapt-prior").map(|v| v.parse()).transpose()?.unwrap_or(4.0);
-            let every: usize = arg(&args, "--adapt-decode-tokens").map(|v| v.parse()).transpose()?.unwrap_or(600);
+            let prior: f64 = arg(&args, "--adapt-prior")
+                .map(|v| v.parse())
+                .transpose()?
+                .unwrap_or(4.0);
+            let every: usize = arg(&args, "--adapt-decode-tokens")
+                .map(|v| v.parse())
+                .transpose()?
+                .unwrap_or(600);
             let cfg = tidelm_engine::adapt::AdaptConfig::new(&sens, prior, every, 6)?
                 .ok_or("--adapt-sensitivity off: drop --adapt-db to freeze the residents")?;
             if leader {
-                let trace = arg(&args, "--trace").ok_or("--adapt-db needs --trace (a routing trace's coverage.json)")?;
-                let trace = tidelm_engine::adapt::load_trace(std::path::Path::new(&trace), 40, 384)?;
+                let trace = arg(&args, "--trace")
+                    .ok_or("--adapt-db needs --trace (a routing trace's coverage.json)")?;
+                let trace =
+                    tidelm_engine::adapt::load_trace(std::path::Path::new(&trace), 40, 384)?;
                 eprintln!("adapt: {cfg:?}");
-                Some(tidelm_engine::adapt::Adapt::new(cfg, trace, 40, 384, Some(PathBuf::from(db)))?)
+                Some(tidelm_engine::adapt::Adapt::new(
+                    cfg,
+                    trace,
+                    40,
+                    384,
+                    Some(PathBuf::from(db)),
+                )?)
             } else {
                 None
             }
@@ -280,7 +382,11 @@ fn main() -> tidelm_engine::Result<()> {
         (Some(a), _, Some(b)) => Some(a.boot_keep(b.parse()?)?),
         (Some(_), _, None) => return Err("--adapt-db needs --budget (the resident experts)".into()),
         (None, _, _) if record => None,
-        (None, Some(s), Some(b)) => Some(tidelm_engine::keep::keep_from_scores(s, 6, b.parse().unwrap())?),
+        (None, Some(s), Some(b)) => Some(tidelm_engine::keep::keep_from_scores(
+            s,
+            6,
+            b.parse().unwrap(),
+        )?),
         _ => keep_first.map(|k| vec![(0..384).map(|e| e < k).collect::<Vec<bool>>(); 40]),
     };
     let mut opts = Options {
@@ -319,10 +425,15 @@ fn main() -> tidelm_engine::Result<()> {
             let p = tidelm_engine::pair::join(&mut opts, &model_dir, pa)?;
             Some(std::thread::spawn(move || Ok(p)))
         }
-        Some(pa) => Some(tidelm_engine::pair::join_in_background(&mut opts, &model_dir, pa)?),
+        Some(pa) => Some(tidelm_engine::pair::join_in_background(
+            &mut opts, &model_dir, pa,
+        )?),
         None => None,
     };
-    eprintln!("boot: demand, residency, pair {:.1} s", t0.elapsed().as_secs_f64());
+    eprintln!(
+        "boot: demand, residency, pair {:.1} s",
+        t0.elapsed().as_secs_f64()
+    );
     // an overcommitted page pool (--kv-tokens under lanes x max_seq): a lane short of pages swaps
     // the newest request out to the disk tier, so the tier must be there to keep it
     let kv_swap = opts.kv_tokens.is_some_and(|t| t < lanes * max_seq);
@@ -339,20 +450,33 @@ fn main() -> tidelm_engine::Result<()> {
     if let Some(dir) = arg(&args, "--prefix-disk") {
         engine.enable_prefix_disk(tidelm_engine::prefix_disk::DiskConfig {
             dir: PathBuf::from(dir),
-            budget: (arg(&args, "--prefix-disk-gb").map(|v| v.parse::<f64>()).transpose()?.unwrap_or(20.0) * 1e9) as u64,
-            min_interval_s: arg(&args, "--prefix-disk-interval").map(|v| v.parse()).transpose()?.unwrap_or(300.0),
+            budget: (arg(&args, "--prefix-disk-gb")
+                .map(|v| v.parse::<f64>())
+                .transpose()?
+                .unwrap_or(20.0)
+                * 1e9) as u64,
+            min_interval_s: arg(&args, "--prefix-disk-interval")
+                .map(|v| v.parse())
+                .transpose()?
+                .unwrap_or(300.0),
             dedup: arg(&args, "--prefix-disk-dedup").as_deref() != Some("0"),
         })?;
     }
     // the RAM prefix cache's snapshots, on both ranks: a lane keeps --prefix-snapshots of them,
     // its prompt's own and one restored from disk, all allocated now rather than while serving
     if arg(&args, "--prefix-cache").as_deref() != Some("0") {
-        let keep: usize = arg(&args, "--prefix-snapshots").map(|v| v.parse()).transpose()?.unwrap_or(16);
+        let keep: usize = arg(&args, "--prefix-snapshots")
+            .map(|v| v.parse())
+            .transpose()?
+            .unwrap_or(16);
         engine.reserve_snapshots(lanes * (keep + 2))?;
     }
     if engine.is_paired() {
         if engine.rank() == 1 {
-            eprintln!("rank 1: engine up in {:.1}s, following rank 0", t0.elapsed().as_secs_f64());
+            eprintln!(
+                "rank 1: engine up in {:.1}s, following rank 0",
+                t0.elapsed().as_secs_f64()
+            );
             tidelm_cuda::mem::mark_up();
             eprintln!("memory at boot: {}", tidelm_cuda::mem::report());
             engine.follow()?;
@@ -365,11 +489,24 @@ fn main() -> tidelm_engine::Result<()> {
         return bench_width(&mut engine, &path);
     }
     // a step no lane decodes in prefills up to the engine's prefill rows (TIDELM_PREFILL_ROWS)
-    let mut sched = Scheduler::new(&engine, SchedOptions { depth, step_rows, prefill_rows: Some(engine.pmax), logits: false })?;
+    let mut sched = Scheduler::new(
+        &engine,
+        SchedOptions {
+            depth,
+            step_rows,
+            prefill_rows: Some(engine.pmax),
+            logits: false,
+        },
+    )?;
     sched.set_kv_swap(kv_swap);
     // the RAM prefix cache (DSV41_PREFIX_CACHE=1, DSV41_PREFIX_SNAPSHOTS=16): --prefix-cache 0 off
     if arg(&args, "--prefix-cache").as_deref() != Some("0") {
-        sched.set_prefix_cache(arg(&args, "--prefix-snapshots").map(|v| v.parse()).transpose()?.unwrap_or(16));
+        sched.set_prefix_cache(
+            arg(&args, "--prefix-snapshots")
+                .map(|v| v.parse())
+                .transpose()?
+                .unwrap_or(16),
+        );
     }
     // the copy drafter (copy.rs; TIDELM_COPY_* tune it): --copy-draft 0 drafts with DSpark alone
     if arg(&args, "--copy-draft").as_deref() != Some("0") {
@@ -386,22 +523,37 @@ fn main() -> tidelm_engine::Result<()> {
             _ => None,
         }
     };
-    let eos = single(tidelm_text::chat::EOS).ok_or("the tokenizer has no single end-of-sentence token")?;
+    let eos = single(tidelm_text::chat::EOS)
+        .ok_or("the tokenizer has no single end-of-sentence token")?;
     let think_end = single(tidelm_text::chat::THINK_END);
     let (tx, rx) = mpsc::channel::<Cmd>();
+    let thinking_budget = arg_usize(&args, "--thinking-budget")?;
+    let thinking_reserve = arg_usize(&args, "--thinking-reserve")?;
+    let think_close = think_end
+        .map(|t| crate::api::think_close_tokens(&text, t))
+        .unwrap_or_default();
     let ctx = Arc::new(Ctx {
         text,
         model: arg(&args, "--served-model-name").unwrap_or_else(|| "deepseek".into()),
         max_seq,
         default_thinking: flag("--thinking"),
-        default_effort: arg(&args, "--effort").map(|v| v.parse().unwrap()).unwrap_or(75),
+        default_effort: arg(&args, "--effort")
+            .map(|v| v.parse().unwrap())
+            .unwrap_or(75),
         eos,
         think_end,
+        thinking_budget,
+        thinking_reserve,
+        think_close,
         vision: engine.vision().then(|| {
             let c = &engine.cfg;
             vision::VisionCtx {
-                plan: tidelm_image::Plan { patch: c.vision_patch_size, ratio: c.vision_downsample_ratio,
-                                           max_tokens: c.vision_max_n_token, min_pixels: c.vision_min_pixels },
+                plan: tidelm_image::Plan {
+                    patch: c.vision_patch_size,
+                    ratio: c.vision_downsample_ratio,
+                    max_tokens: c.vision_max_n_token,
+                    min_pixels: c.vision_min_pixels,
+                },
                 image_token_id: c.image_token_id,
             }
         }),
@@ -413,15 +565,25 @@ fn main() -> tidelm_engine::Result<()> {
         convlog: convlog::Log::from_env(),
         map_last: Default::default(),
     });
-    let addr = format!("{}:{}", arg(&args, "--host").unwrap_or_else(|| "0.0.0.0".into()),
-                       arg(&args, "--port").unwrap_or_else(|| "8000".into()));
+    let addr = format!(
+        "{}:{}",
+        arg(&args, "--host").unwrap_or_else(|| "0.0.0.0".into()),
+        arg(&args, "--port").unwrap_or_else(|| "8000".into())
+    );
     let listener = TcpListener::bind(&addr)?;
-    eprintln!("engine up in {:.1}s; serving {} on {addr} ({lanes} lane{}, depth {depth:?})", t0.elapsed().as_secs_f64(),
-              ctx.model, if lanes == 1 { "" } else { "s" });
-    eprintln!("api keys: {}", match ctx.api_keys.len() {
-        0 => "none (TIDELM_API_KEY unset: every client is answered)".to_string(),
-        n => format!("{n} (Authorization: Bearer or x-api-key; /health open)"),
-    });
+    eprintln!(
+        "engine up in {:.1}s; serving {} on {addr} ({lanes} lane{}, depth {depth:?})",
+        t0.elapsed().as_secs_f64(),
+        ctx.model,
+        if lanes == 1 { "" } else { "s" }
+    );
+    eprintln!(
+        "api keys: {}",
+        match ctx.api_keys.len() {
+            0 => "none (TIDELM_API_KEY unset: every client is answered)".to_string(),
+            n => format!("{n} (Authorization: Bearer or x-api-key; /health open)"),
+        }
+    );
     tidelm_cuda::mem::mark_up();
     eprintln!("memory at boot: {}", tidelm_cuda::mem::report());
     {
@@ -443,17 +605,37 @@ fn main() -> tidelm_engine::Result<()> {
 fn bench_width(engine: &mut Engine, path: &str) -> tidelm_engine::Result<()> {
     use tidelm_engine::forward::{Seg, Want};
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
-    let ids = |k: &str| -> Vec<u32> { v[k].as_array().map(|a| a.iter().filter_map(|x| x.as_u64()).map(|x| x as u32).collect()).unwrap_or_default() };
+    let ids = |k: &str| -> Vec<u32> {
+        v[k].as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_u64())
+                    .map(|x| x as u32)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     let (prompt, out) = (ids("prompt_ids"), ids("token_ids"));
     let k0 = 200.min(out.len().saturating_sub(40));
     if prompt.is_empty() || out.len() < k0 + 33 {
-        return Err(format!("{path}: needs prompt_ids and at least {} token_ids", k0 + 33).into());
+        return Err(format!(
+            "{path}: needs prompt_ids and at least {} token_ids",
+            k0 + 33
+        )
+        .into());
     }
     let lane = 0;
     engine.reset_lane(lane)?;
     let ctx: Vec<u32> = prompt.iter().chain(&out[..k0]).copied().collect();
     for c in ctx.chunks(engine.pmax) {
-        engine.forward_batch_argmax(&[Seg { lane, ids: c, want: Want::Last, decode: false, next: &[], hashes: None }])?;
+        engine.forward_batch_argmax(&[Seg {
+            lane,
+            ids: c,
+            want: Want::Last,
+            decode: false,
+            next: &[],
+            hashes: None,
+        }])?;
     }
     let base = engine.lane_len(lane);
     let median = |mut ts: Vec<f64>| -> (f64, f64, f64) {
@@ -466,7 +648,14 @@ fn bench_width(engine: &mut Engine, path: &str) -> tidelm_engine::Result<()> {
         let mut ts = Vec::new();
         for i in 0..25 {
             let t = Instant::now();
-            engine.forward_batch_argmax(&[Seg { lane, ids: block, want: Want::All, decode: true, next: &[], hashes: None }])?;
+            engine.forward_batch_argmax(&[Seg {
+                lane,
+                ids: block,
+                want: Want::All,
+                decode: true,
+                next: &[],
+                hashes: None,
+            }])?;
             let dt = t.elapsed().as_secs_f64() * 1e3;
             engine.rollback_batch(&[(lane, base)])?;
             if i >= 5 {
@@ -493,7 +682,11 @@ fn bench_width(engine: &mut Engine, path: &str) -> tidelm_engine::Result<()> {
 /// The engine thread: admit and cancel at step boundaries, step while there is work, block on
 /// the channel while there is none. An engine error is fatal - a pair that failed one call
 /// cannot continue in step.
-fn engine_loop(mut engine: Engine, mut sched: Scheduler, rx: mpsc::Receiver<Cmd>) -> tidelm_engine::Result<()> {
+fn engine_loop(
+    mut engine: Engine,
+    mut sched: Scheduler,
+    rx: mpsc::Receiver<Cmd>,
+) -> tidelm_engine::Result<()> {
     let apply = |sched: &mut Scheduler, engine: &Engine, cmd: Cmd| match cmd {
         Cmd::Submit(job) => {
             let id = job.id;

@@ -617,3 +617,20 @@ Measured on one Spark (2.48 bpw profile, frozen routing state, ABAB, two boots a
 | MemAvailable min | 8.85-8.95 GiB | 8.90 GiB |
 
 The generation gate passed 6/6. It changes outputs, so it stays opt-in.
+
+## Thinking budget and reserve (opt-in)
+
+Off by default, so a boot without the flags is unchanged. TensorFold's semantics:
+
+- `--thinking-budget N` (or `TIDELM_THINKING_BUDGET` in `scripts/rust-up.sh`) caps reasoning
+  at N tokens. The Nth token is replaced by a newline, `</think>` and a blank line, then the
+  answer continues. A model that closes the block earlier is left alone. A request may send
+  `thinking_budget`; absent or 0 keeps the server's value.
+- `--thinking-reserve N` (or `TIDELM_THINKING_RESERVE`) keeps the client's `max_tokens` for the
+  answer when thinking is on. The server adds N to the reply limit, capped by the context
+  window. Reasoning shorter than N leaves the answer its full `max_tokens`; longer reasoning
+  counts against the total.
+- Usage includes `completion_tokens_details.reasoning_tokens`, through the closing think marker.
+
+A TensorFold-compatible prod profile is `TIDELM_THINKING_BUDGET=1024 TIDELM_THINKING_RESERVE=1024`.
+Inkling 2 has no think-end token: a positive budget is refused, the reserve is not applied.

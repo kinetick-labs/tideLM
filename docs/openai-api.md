@@ -79,6 +79,10 @@ Other stream details worth knowing:
 * Token bursts are detokenised incrementally and text is released only when the decode is
   stable, so a multi-byte UTF-8 character is never split across two deltas.
 * `usage.completion_tokens_details.reasoning_tokens` counts the tokens before `</think>`.
+  On GLM it counts through the closing marker. `--thinking-budget N` / a request's
+  `thinking_budget` (off unless the flag is set; 0 or absent keeps the server default) caps
+  reasoning, forces the close, and continues with the answer. `--thinking-reserve N` keeps
+  `max_tokens` for the answer (docs/glm-flash.md).
 * `x_engine_stats` rides on non-stream responses and on the final SSE chunk (the one with
   `finish_reason`). It is `Engine.stats()` — hit rate, NVMe GB, engram rows, accepted
   length, the attention/MoE split — plus `server_completion_tok_per_s`. On a recipe that

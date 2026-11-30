@@ -36,11 +36,16 @@ impl Family {
     /// test), else DeepSeek.
     pub fn load(model_dir: &Path, text: &Text) -> Result<Family, tidelm_text::Error> {
         let cfg: Value = serde_json::from_slice(&std::fs::read(model_dir.join("config.json"))?)?;
-        Ok(if matches!(cfg["model_type"].as_str(), Some("glm_moe_dsa") | Some("glm5_next") | Some("inkling2")) {
-            Family::Glm(crate::glm::GlmSettings::load(model_dir, text)?)
-        } else {
-            Family::Ds
-        })
+        Ok(
+            if matches!(
+                cfg["model_type"].as_str(),
+                Some("glm_moe_dsa") | Some("glm5_next") | Some("inkling2")
+            ) {
+                Family::Glm(crate::glm::GlmSettings::load(model_dir, text)?)
+            } else {
+                Family::Ds
+            },
+        )
     }
 }
 
@@ -55,6 +60,12 @@ pub struct Request {
     pub seed: u64,
     pub stop: Vec<u32>,
     pub copy_draft: bool,
+    /// Most reasoning tokens before `think_close` is forced (0: off).
+    pub think_budget: usize,
+    pub think_close: Vec<u32>,
+    pub think_end: Option<u32>,
+    /// Reply tokens after `think_end` at most (0: no separate answer limit).
+    pub answer_max: usize,
 }
 
 /// Queue a request; its events arrive on the receiver, on the engine's thread's schedule.
@@ -72,8 +83,16 @@ pub fn submit(ctx: &Ctx, r: Request) -> Result<(u64, mpsc::Receiver<Event>), Api
         images: r.images,
         key: r.key,
         copy_draft: r.copy_draft,
+        think_budget: r.think_budget,
+        think_close: r.think_close,
+        think_end: r.think_end,
+        answer_max: r.answer_max,
     };
-    ctx.engine.send(Cmd::Submit(job)).map_err(|_| ApiError { status: 503, message: "the engine is not running".into(), param: None })?;
+    ctx.engine.send(Cmd::Submit(job)).map_err(|_| ApiError {
+        status: 503,
+        message: "the engine is not running".into(),
+        param: None,
+    })?;
     Ok((id, rx))
 }
 
@@ -92,10 +111,22 @@ pub fn sink(id: u64, prompt: usize, tx: mpsc::Sender<Event>) -> Box<dyn FnMut(Ev
                 n += t.len();
             }
             Event::Done(f, g) => {
-                eprintln!("{}", request_line(id, prompt, n, [t0, first.unwrap_or(t0), Instant::now()], first.is_some(), f, g));
+                eprintln!(
+                    "{}",
+                    request_line(
+                        id,
+                        prompt,
+                        n,
+                        [t0, first.unwrap_or(t0), Instant::now()],
+                        first.is_some(),
+                        f,
+                        g
+                    )
+                );
                 if std::env::var_os("TIDELM_STEP_SPLIT").is_some() && g.steps > 0 {
                     let (k, sp) = (g.steps as f64, &g.split);
-                    let depth = g.depths.iter().sum::<usize>() as f64 / g.depths.len().max(1) as f64;
+                    let depth =
+                        g.depths.iter().sum::<usize>() as f64 / g.depths.len().max(1) as f64;
                     eprintln!("request {id} a decode step: {:.2} rows (depth {depth:.2}), draft {:.1} ms, forward {:.1} ms, accept {:.1} ms, \
                                rollback + seed {:.1} ms",
                               sp[0] / k, sp[1] / k * 1e3, sp[2] / k * 1e3, sp[3] / k * 1e3, sp[4] / k * 1e3);
@@ -111,7 +142,15 @@ pub fn sink(id: u64, prompt: usize, tx: mpsc::Sender<Event>) -> Box<dyn FnMut(Ev
 }
 
 /// `at`: submitted, first token, done
-pub fn request_line(id: u64, prompt: usize, n: usize, at: [Instant; 3], got: bool, f: &Finish, g: &Generation) -> String {
+pub fn request_line(
+    id: u64,
+    prompt: usize,
+    n: usize,
+    at: [Instant; 3],
+    got: bool,
+    f: &Finish,
+    g: &Generation,
+) -> String {
     let s = |a: Instant, b: Instant| b.saturating_duration_since(a).as_secs_f64();
     let [t0, first, end] = at;
     let start = g.admitted.unwrap_or(t0).max(t0);
@@ -124,11 +163,24 @@ pub fn request_line(id: u64, prompt: usize, n: usize, at: [Instant; 3], got: boo
         line += &format!(", queued {queued:.2} s");
     }
     if got {
-        let (new, pf, dt) = (prompt.saturating_sub(g.cached), s(start, first), s(first, end));
-        line += &format!(", prefill {new} in {pf:.2} s ({:.0} tok/s)", new as f64 / pf.max(1e-9));
-        line += &format!(", decode {n} in {dt:.2} s ({:.2} tok/s", n.saturating_sub(1) as f64 / dt.max(1e-9));
+        let (new, pf, dt) = (
+            prompt.saturating_sub(g.cached),
+            s(start, first),
+            s(first, end),
+        );
+        line += &format!(
+            ", prefill {new} in {pf:.2} s ({:.0} tok/s)",
+            new as f64 / pf.max(1e-9)
+        );
+        line += &format!(
+            ", decode {n} in {dt:.2} s ({:.2} tok/s",
+            n.saturating_sub(1) as f64 / dt.max(1e-9)
+        );
         if g.steps > 0 {
-            line += &format!(", {:.2} a step", n.saturating_sub(1) as f64 / g.steps as f64);
+            line += &format!(
+                ", {:.2} a step",
+                n.saturating_sub(1) as f64 / g.steps as f64
+            );
         }
         line += ")";
     } else {
@@ -147,12 +199,86 @@ pub fn body_json(body: &[u8]) -> Result<Value, ApiError> {
     if body.is_empty() {
         return Ok(json!({}));
     }
-    let s = std::str::from_utf8(body).map_err(|e| ApiError::bad(format!("invalid JSON: {e}"), None))?;
+    let s =
+        std::str::from_utf8(body).map_err(|e| ApiError::bad(format!("invalid JSON: {e}"), None))?;
     py_loads(s).map_err(|e| ApiError::bad(format!("invalid JSON: {e}"), None))
 }
 
 pub fn time_seed() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+/// encode("\n") + [think_end] + encode("\n\n"), TensorFold's forced think close.
+pub fn think_close_tokens(text: &Text, think_end: u32) -> Vec<u32> {
+    let mut v = text.encode("\n").unwrap_or_default();
+    v.push(think_end);
+    v.extend(text.encode("\n\n").unwrap_or_default());
+    v
+}
+
+/// A request's `thinking_budget`; absent or 0 takes `default` (TensorFold).
+pub fn parse_thinking_budget(body: &Value, default: usize) -> Result<usize, ApiError> {
+    match body.get("thinking_budget") {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => {
+            let n = v
+                .as_i64()
+                .or_else(|| v.as_u64().map(|u| u as i64))
+                .ok_or_else(|| {
+                    ApiError::bad(
+                        "`thinking_budget` must be a non-negative integer",
+                        Some("thinking_budget"),
+                    )
+                })?;
+            if n < 0 {
+                return Err(ApiError::bad(
+                    "`thinking_budget` must be a non-negative integer",
+                    Some("thinking_budget"),
+                ));
+            }
+            Ok(if n == 0 { default } else { n as usize })
+        }
+    }
+}
+
+/// Apply the resolved budget and the server's reserve. `room` is how many reply tokens
+/// the context still holds. A positive budget on a model with no think close is refused.
+pub fn apply_thinking(
+    r: &mut Request,
+    thinking: bool,
+    budget: usize,
+    reserve: usize,
+    close: &[u32],
+    think_end: Option<u32>,
+    room: usize,
+) -> Result<(), ApiError> {
+    if !thinking {
+        return Ok(());
+    }
+    if budget > 0 {
+        if close.is_empty() || think_end.is_none() {
+            return Err(ApiError::bad(
+                "thinking_budget is not supported for this model",
+                Some("thinking_budget"),
+            ));
+        }
+        r.think_budget = budget;
+        r.think_close = close.to_vec();
+        r.think_end = think_end;
+    }
+    if reserve > 0 {
+        let (total, answer) =
+            tidelm_engine::think::apply_reserve(r.max_tokens, reserve, room, think_end);
+        r.max_tokens = total;
+        r.answer_max = answer;
+        if r.think_end.is_none() {
+            r.think_end = think_end;
+        }
+    }
+    Ok(())
 }
 
 /// A request that failed: with an answer for the client, or on the connection itself.
@@ -177,7 +303,13 @@ impl From<ApiError> for Failure {
 const DEFAULT_MAX_TOKENS: usize = 131072;
 const DEFAULT_TEMPERATURE: f64 = 1.0;
 const DEFAULT_TOP_P: f64 = 0.95;
-const EFFORT_ALIASES: [(&str, u32); 5] = [("low", 50), ("medium", 60), ("high", 75), ("xhigh", 90), ("max", 100)];
+const EFFORT_ALIASES: [(&str, u32); 5] = [
+    ("low", 50),
+    ("medium", 60),
+    ("high", 75),
+    ("xhigh", 90),
+    ("max", 100),
+];
 const NO_THINKING_EFFORTS: [&str; 2] = ["none", "low"];
 
 struct ChatReq {
@@ -209,10 +341,16 @@ fn num(body: &Value, key: &'static str, default: f64, lo: f64, hi: f64) -> Resul
             if (lo..=hi).contains(&v) {
                 Ok(v)
             } else {
-                Err(ApiError::bad(format!("`{key}` must be in [{lo}, {hi}]"), Some(key)))
+                Err(ApiError::bad(
+                    format!("`{key}` must be in [{lo}, {hi}]"),
+                    Some(key),
+                ))
             }
         }
-        _ => Err(ApiError::bad(format!("`{key}` must be a number"), Some(key))),
+        _ => Err(ApiError::bad(
+            format!("`{key}` must be a number"),
+            Some(key),
+        )),
     }
 }
 
@@ -220,13 +358,27 @@ fn num(body: &Value, key: &'static str, default: f64, lo: f64, hi: f64) -> Resul
 /// chat_template_kwargs.enable_thinking; the effort from reasoning.effort, reasoning_effort or
 /// chat_template_kwargs.reasoning_effort (a name or 1..=100, which also sets thinking unless
 /// thinking was given); the server's defaults otherwise.
-fn resolve_thinking(body: &Value, default_thinking: bool, default_effort: u32) -> Result<(bool, u32), ApiError> {
-    let ctk = body.get("chat_template_kwargs").cloned().unwrap_or(Value::Null);
+fn resolve_thinking(
+    body: &Value,
+    default_thinking: bool,
+    default_effort: u32,
+) -> Result<(bool, u32), ApiError> {
+    let ctk = body
+        .get("chat_template_kwargs")
+        .cloned()
+        .unwrap_or(Value::Null);
     if !ctk.is_null() && !ctk.is_object() {
-        return Err(ApiError::bad("`chat_template_kwargs` must be an object", Some("chat_template_kwargs")));
+        return Err(ApiError::bad(
+            "`chat_template_kwargs` must be an object",
+            Some("chat_template_kwargs"),
+        ));
     }
     let mut thinking = None;
-    for (src, key) in [(&ctk, "thinking"), (body, "enable_thinking"), (&ctk, "enable_thinking")] {
+    for (src, key) in [
+        (&ctk, "thinking"),
+        (body, "enable_thinking"),
+        (&ctk, "enable_thinking"),
+    ] {
         match src.get(key) {
             None | Some(Value::Null) => continue,
             Some(Value::Bool(b)) => {
@@ -246,14 +398,23 @@ fn resolve_thinking(body: &Value, default_thinking: bool, default_effort: u32) -
     if let Some(raw) = raw {
         let as_int = match raw {
             Value::Number(n) => n.as_i64(),
-            Value::String(s) if s.trim().trim_start_matches('-').chars().all(|c| c.is_ascii_digit()) && !s.trim().is_empty() => {
+            Value::String(s)
+                if s.trim()
+                    .trim_start_matches('-')
+                    .chars()
+                    .all(|c| c.is_ascii_digit())
+                    && !s.trim().is_empty() =>
+            {
                 s.trim().parse::<i64>().ok()
             }
             _ => None,
         };
         if let Some(e) = as_int {
             if !(1..=100).contains(&e) {
-                return Err(ApiError::bad("integer reasoning effort must be within 1-100", Some("reasoning_effort")));
+                return Err(ApiError::bad(
+                    "integer reasoning effort must be within 1-100",
+                    Some("reasoning_effort"),
+                ));
             }
             (effort, effort_thinking) = (Some(e as u32), Some(true));
         } else if let Value::String(s) = raw {
@@ -261,16 +422,23 @@ fn resolve_thinking(body: &Value, default_thinking: bool, default_effort: u32) -
             if name == "none" {
                 effort_thinking = Some(false);
             } else if let Some(&(_, e)) = EFFORT_ALIASES.iter().find(|(n, _)| *n == name) {
-                (effort, effort_thinking) = (Some(e), Some(!NO_THINKING_EFFORTS.contains(&name.as_str())));
+                (effort, effort_thinking) =
+                    (Some(e), Some(!NO_THINKING_EFFORTS.contains(&name.as_str())));
             } else {
                 return Err(ApiError::bad(format!("unknown reasoning effort {s:?}; use none/low/medium/high/xhigh/max or 1-100"),
                                          Some("reasoning_effort")));
             }
         } else {
-            return Err(ApiError::bad("reasoning effort must be a string or an integer 1-100", Some("reasoning_effort")));
+            return Err(ApiError::bad(
+                "reasoning effort must be a string or an integer 1-100",
+                Some("reasoning_effort"),
+            ));
         }
     }
-    Ok((thinking.or(effort_thinking).unwrap_or(default_thinking), effort.unwrap_or(default_effort)))
+    Ok((
+        thinking.or(effort_thinking).unwrap_or(default_thinking),
+        effort.unwrap_or(default_effort),
+    ))
 }
 
 /// A typed `<｜deepseek_image｜>` with a zero-width space after the "<": the same characters
@@ -286,7 +454,9 @@ fn escape_images(v: &mut Value) {
         Value::String(s) if s.contains(IMAGE) => *s = s.replace(IMAGE, IMAGE_ESCAPED),
         Value::Array(a) => a.iter_mut().for_each(escape_images),
         Value::Object(m) => {
-            if let Some(Value::String(args)) = m.get_mut("function").and_then(|f| f.get_mut("arguments")) {
+            if let Some(Value::String(args)) =
+                m.get_mut("function").and_then(|f| f.get_mut("arguments"))
+            {
                 *args = match serde_json::from_str::<Value>(args) {
                     Ok(mut d) => {
                         escape_images(&mut d);
@@ -302,7 +472,10 @@ fn escape_images(v: &mut Value) {
 }
 
 fn is_image_block(b: &Value) -> bool {
-    matches!(b.get("type").and_then(|t| t.as_str()), Some("image") | Some("image_url") | Some("input_image"))
+    matches!(
+        b.get("type").and_then(|t| t.as_str()),
+        Some("image") | Some("image_url") | Some("input_image")
+    )
 }
 
 fn nonempty(v: &Value) -> bool {
@@ -316,19 +489,29 @@ fn nonempty(v: &Value) -> bool {
 
 /// build_chat_prompt's message rules, up to the encoder.
 fn parse_messages(body: &Value, vision: bool) -> Result<Vec<Value>, ApiError> {
-    let msgs = body.get("messages").and_then(|m| m.as_array()).filter(|m| !m.is_empty())
+    let msgs = body
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .filter(|m| !m.is_empty())
         .ok_or_else(|| ApiError::bad("`messages` must be a non-empty list", Some("messages")))?;
     let mut msgs = msgs.clone();
     for (i, m) in msgs.iter_mut().enumerate() {
         let Some(role) = m.get("role").and_then(|r| r.as_str()) else {
-            return Err(ApiError::bad(format!("messages[{i}] must be an object with a `role`"), Some("messages")));
+            return Err(ApiError::bad(
+                format!("messages[{i}] must be an object with a `role`"),
+                Some("messages"),
+            ));
         };
         // V4.1 has no developer role: fold it into system, mid-conversation too
         if role == "developer" {
             m["role"] = Value::String("system".into());
         }
         escape_images(m);
-        if !vision && m.get("content").and_then(|c| c.as_array()).is_some_and(|c| c.iter().any(is_image_block)) {
+        if !vision
+            && m.get("content")
+                .and_then(|c| c.as_array())
+                .is_some_and(|c| c.iter().any(is_image_block))
+        {
             return Err(ApiError::bad(NO_VISION, Some("messages")));
         }
     }
@@ -344,7 +527,11 @@ fn parse_messages(body: &Value, vision: bool) -> Result<Vec<Value>, ApiError> {
     let mut schema = None;
     if let Some(rf) = body.get("response_format").and_then(|r| r.as_object()) {
         if rf.get("type").and_then(|t| t.as_str()) == Some("json_schema") {
-            schema = rf.get("json_schema").and_then(|j| j.get("schema")).filter(|s| !s.is_null()).cloned();
+            schema = rf
+                .get("json_schema")
+                .and_then(|j| j.get("schema"))
+                .filter(|s| !s.is_null())
+                .cloned();
         }
     }
     for v in tools.iter_mut().chain(schema.iter_mut()) {
@@ -366,39 +553,63 @@ fn parse_messages(body: &Value, vision: bool) -> Result<Vec<Value>, ApiError> {
 }
 
 fn parse(body: &[u8], ctx: &Ctx) -> Result<ChatReq, ApiError> {
-    let body: Value = serde_json::from_slice(body).map_err(|e| ApiError::bad(format!("invalid JSON: {e}"), None))?;
+    let body: Value = serde_json::from_slice(body)
+        .map_err(|e| ApiError::bad(format!("invalid JSON: {e}"), None))?;
     parse_value(body, ctx)
 }
 
 fn parse_value(body: Value, ctx: &Ctx) -> Result<ChatReq, ApiError> {
     let messages = parse_messages(&body, ctx.vision.is_some())?;
     let (thinking, effort) = resolve_thinking(&body, ctx.default_thinking, ctx.default_effort)?;
-    let mt = body.get("max_completion_tokens").filter(|v| !v.is_null()).or_else(|| body.get("max_tokens").filter(|v| !v.is_null()));
+    let mt = body
+        .get("max_completion_tokens")
+        .filter(|v| !v.is_null())
+        .or_else(|| body.get("max_tokens").filter(|v| !v.is_null()));
     let max_tokens = match mt {
         None => DEFAULT_MAX_TOKENS,
-        Some(v) => v.as_u64().filter(|&n| n >= 1).ok_or_else(|| ApiError::bad("`max_tokens` must be a positive integer", Some("max_tokens")))?
-            as usize,
+        Some(v) => v.as_u64().filter(|&n| n >= 1).ok_or_else(|| {
+            ApiError::bad(
+                "`max_tokens` must be a positive integer",
+                Some("max_tokens"),
+            )
+        })? as usize,
     };
     let stop = match body.get("stop") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::String(s)) => vec![s.clone()],
-        Some(Value::Array(a)) if a.iter().all(|s| s.is_string()) => a.iter().map(|s| s.as_str().unwrap().to_string()).collect(),
-        _ => return Err(ApiError::bad("`stop` must be a string or a list of strings", Some("stop"))),
+        Some(Value::Array(a)) if a.iter().all(|s| s.is_string()) => {
+            a.iter().map(|s| s.as_str().unwrap().to_string()).collect()
+        }
+        _ => {
+            return Err(ApiError::bad(
+                "`stop` must be a string or a list of strings",
+                Some("stop"),
+            ))
+        }
     }
     .into_iter()
     .filter(|s| !s.is_empty())
     .collect();
     let seed = match body.get("seed") {
         None | Some(Value::Null) => None,
-        Some(v) => Some(v.as_i64().ok_or_else(|| ApiError::bad("`seed` must be an integer", Some("seed")))? as u64),
+        Some(v) => Some(
+            v.as_i64()
+                .ok_or_else(|| ApiError::bad("`seed` must be an integer", Some("seed")))?
+                as u64,
+        ),
     };
-    if !matches!(body.get("n"), None | Some(Value::Null)) && body.get("n").and_then(|n| n.as_u64()) != Some(1) {
+    if !matches!(body.get("n"), None | Some(Value::Null))
+        && body.get("n").and_then(|n| n.as_u64()) != Some(1)
+    {
         return Err(ApiError::bad("only n=1 is supported", Some("n")));
     }
     // the tool-call grammar's per-request switch; the grammar itself is off in the serving
     // profile (DSV41_TOOL_GRAMMAR=0) and not ported, but the field is checked the same way
     if body.get("tool_grammar").is_some_and(|t| !t.is_boolean()) {
-        return Err(ApiError::bad("`tool_grammar` must be a boolean", Some("tool_grammar")));
+        return Err(ApiError::bad(
+            "`tool_grammar` must be a boolean",
+            Some("tool_grammar"),
+        ));
     }
     let flag = |k: &'static str| -> Result<bool, ApiError> {
         match body.get(k) {
@@ -418,7 +629,11 @@ fn parse_value(body: Value, ctx: &Ctx) -> Result<ChatReq, ApiError> {
         seed,
         ignore_eos: flag("ignore_eos")?,
         stream: flag("stream")?,
-        include_usage: body.get("stream_options").and_then(|o| o.get("include_usage")).and_then(|b| b.as_bool()).unwrap_or(false),
+        include_usage: body
+            .get("stream_options")
+            .and_then(|o| o.get("include_usage"))
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false),
         debug: flag("x_debug")?,
         copy_draft: !matches!(body.get("x_copy_draft"), Some(Value::Bool(false))),
     })
@@ -428,12 +643,24 @@ fn parse_value(body: Value, ctx: &Ctx) -> Result<ChatReq, ApiError> {
 fn render(req: &ChatReq, ctx: &Ctx) -> Result<(String, crate::vision::Expanded), ApiError> {
     let enc = encode_messages(&req.messages, req.thinking, req.effort)
         .map_err(|e| ApiError::bad(format!("cannot encode messages: {e}"), Some("messages")))?;
-    let ids = ctx.text.encode(&enc.prompt).map_err(|e| ApiError { status: 500, message: format!("tokenizer: {e}"), param: None })?;
+    let ids = ctx.text.encode(&enc.prompt).map_err(|e| ApiError {
+        status: 500,
+        message: format!("tokenizer: {e}"),
+        param: None,
+    })?;
     let ex = match &ctx.vision {
-        Some(v) => crate::vision::expand(&ids, &enc.images, v)
-            .map_err(|e| ApiError::bad(format!("cannot process image inputs: {e}"), Some("messages")))?,
+        Some(v) => crate::vision::expand(&ids, &enc.images, v).map_err(|e| {
+            ApiError::bad(
+                format!("cannot process image inputs: {e}"),
+                Some("messages"),
+            )
+        })?,
         None if !enc.images.is_empty() => return Err(ApiError::bad(NO_VISION, Some("messages"))),
-        None => crate::vision::Expanded { ids, images: Vec::new(), key: None },
+        None => crate::vision::Expanded {
+            ids,
+            images: Vec::new(),
+            key: None,
+        },
     };
     Ok((enc.prompt, ex))
 }
@@ -444,8 +671,12 @@ pub fn debug_prompt(stream: &mut TcpStream, body: &[u8], ctx: &Ctx) -> Result<()
     }
     let req = parse(body, ctx)?;
     let (prompt, ex) = render(&req, ctx)?;
-    send_json(stream, 200, &json!({"prompt": prompt, "prompt_tokens": ex.ids.len(), "ids": ex.ids, "thinking": req.thinking,
-                                  "effort": req.effort, "images": ex.images.len()}))?;
+    send_json(
+        stream,
+        200,
+        &json!({"prompt": prompt, "prompt_tokens": ex.ids.len(), "ids": ex.ids, "thinking": req.thinking,
+                                  "effort": req.effort, "images": ex.images.len()}),
+    )?;
     Ok(())
 }
 
@@ -459,23 +690,54 @@ fn deltas(pieces: Vec<(Phase, String)>) -> Vec<Value> {
         }
     }
     runs.into_iter()
-        .map(|(ph, t)| if ph == Phase::Reasoning { json!({"reasoning_content": t}) } else { json!({"content": t}) })
+        .map(|(ph, t)| {
+            if ph == Phase::Reasoning {
+                json!({"reasoning_content": t})
+            } else {
+                json!({"content": t})
+            }
+        })
         .collect()
 }
 
 fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// /v1/messages on DeepSeek (server/app.py's _messages): the translated request as a chat
 /// body - its stop_sequences, max_tokens (or the default), temperature and top_p - under the
 /// server's thinking and effort, through this module's rules.
-pub fn anthropic_prepare(req: &Value, msgs: Vec<Value>, tools: Vec<Value>, ctx: &Ctx, count: bool) -> Result<Prep, ApiError> {
+pub fn anthropic_prepare(
+    req: &Value,
+    msgs: Vec<Value>,
+    tools: Vec<Value>,
+    ctx: &Ctx,
+    count: bool,
+) -> Result<Prep, ApiError> {
     let mut chat = Map::new();
     chat.insert("messages".into(), Value::Array(msgs));
-    chat.insert("tools".into(), if tools.is_empty() { Value::Null } else { Value::Array(tools) });
-    chat.insert("stop".into(), req.get("stop_sequences").cloned().unwrap_or(Value::Null));
-    chat.insert("max_tokens".into(), req.get("max_tokens").filter(|v| truthy(v)).cloned().unwrap_or(json!(DEFAULT_MAX_TOKENS)));
+    chat.insert(
+        "tools".into(),
+        if tools.is_empty() {
+            Value::Null
+        } else {
+            Value::Array(tools)
+        },
+    );
+    chat.insert(
+        "stop".into(),
+        req.get("stop_sequences").cloned().unwrap_or(Value::Null),
+    );
+    chat.insert(
+        "max_tokens".into(),
+        req.get("max_tokens")
+            .filter(|v| truthy(v))
+            .cloned()
+            .unwrap_or(json!(DEFAULT_MAX_TOKENS)),
+    );
     for k in ["temperature", "top_p"] {
         if let Some(v) = req.get(k).filter(|v| !v.is_null()) {
             chat.insert(k.into(), v.clone());
@@ -486,17 +748,36 @@ pub fn anthropic_prepare(req: &Value, msgs: Vec<Value>, tools: Vec<Value>, ctx: 
     if count {
         return Ok(Prep::Count(ex.ids.len()));
     }
-    Ok(Prep::Run(Prepared {
-        request: Request {
-            prompt: ex.ids,
-            images: ex.images,
-            key: ex.key,
-            max_tokens: r.max_tokens,
-            sampling: Sampling { temperature: r.temperature, top_p: r.top_p },
-            seed: r.seed.unwrap_or_else(time_seed),
-            stop: vec![ctx.eos],
-            copy_draft: r.copy_draft,
+    let mut request = Request {
+        prompt: ex.ids,
+        images: ex.images,
+        key: ex.key,
+        max_tokens: r.max_tokens,
+        sampling: Sampling {
+            temperature: r.temperature,
+            top_p: r.top_p,
         },
+        seed: r.seed.unwrap_or_else(time_seed),
+        stop: vec![ctx.eos],
+        copy_draft: r.copy_draft,
+        think_budget: 0,
+        think_close: Vec::new(),
+        think_end: None,
+        answer_max: 0,
+    };
+    let room = ctx.max_seq.saturating_sub(request.prompt.len() + 8);
+    let budget = parse_thinking_budget(req, ctx.thinking_budget)?;
+    apply_thinking(
+        &mut request,
+        r.thinking,
+        budget,
+        ctx.thinking_reserve,
+        &ctx.think_close,
+        ctx.think_end,
+        room,
+    )?;
+    Ok(Prep::Run(Prepared {
+        request,
         answer: Box::new(DsAnswer::new(r.thinking, r.stop, ctx.eos)),
         room: Room::Ds,
         tools: Value::Null,
@@ -514,25 +795,80 @@ pub fn chat(stream: &mut TcpStream, body: &[u8], ctx: &Ctx) -> Result<(), Failur
     // the drafter writes a block past the last position: keep its width of headroom
     let room = ctx.max_seq.saturating_sub(ids.len() + 8);
     if room == 0 {
-        return Err(ApiError::bad(format!("the prompt is {} tokens; the context holds {}", ids.len(), ctx.max_seq), Some("messages")).into());
+        return Err(ApiError::bad(
+            format!(
+                "the prompt is {} tokens; the context holds {}",
+                ids.len(),
+                ctx.max_seq
+            ),
+            Some("messages"),
+        )
+        .into());
     }
     let max_tokens = req.max_tokens.min(room);
     let id = ctx.next_id.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = mpsc::channel::<Event>();
-    let seed = req.seed.unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(id));
-    let job = Job {
-        id,
+    let seed = req.seed.unwrap_or_else(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(id)
+    });
+    let mut request = Request {
         prompt: ids.clone(),
-        max_tokens,
-        sampling: Sampling { temperature: req.temperature, top_p: req.top_p },
-        seed,
-        stop: if req.ignore_eos { Vec::new() } else { vec![ctx.eos] },
-        sink: sink(id, ids.len(), tx),
         images,
         key,
+        max_tokens,
+        sampling: Sampling {
+            temperature: req.temperature,
+            top_p: req.top_p,
+        },
+        seed,
+        stop: if req.ignore_eos {
+            Vec::new()
+        } else {
+            vec![ctx.eos]
+        },
         copy_draft: req.copy_draft,
+        think_budget: 0,
+        think_close: Vec::new(),
+        think_end: None,
+        answer_max: 0,
     };
-    ctx.engine.send(Cmd::Submit(job)).map_err(|_| ApiError { status: 503, message: "the engine is not running".into(), param: None })?;
+    let room = ctx.max_seq.saturating_sub(ids.len() + 8);
+    // body was already parsed; recover thinking_budget from the raw body
+    let raw: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let budget = parse_thinking_budget(&raw, ctx.thinking_budget)?;
+    apply_thinking(
+        &mut request,
+        req.thinking,
+        budget,
+        ctx.thinking_reserve,
+        &ctx.think_close,
+        ctx.think_end,
+        room,
+    )?;
+    let job = Job {
+        id,
+        prompt: request.prompt,
+        max_tokens: request.max_tokens,
+        sampling: request.sampling,
+        seed: request.seed,
+        stop: request.stop,
+        sink: sink(id, ids.len(), tx),
+        images: request.images,
+        key: request.key,
+        copy_draft: request.copy_draft,
+        think_budget: request.think_budget,
+        think_close: request.think_close,
+        think_end: request.think_end,
+        answer_max: request.answer_max,
+    };
+    ctx.engine.send(Cmd::Submit(job)).map_err(|_| ApiError {
+        status: 503,
+        message: "the engine is not running".into(),
+        param: None,
+    })?;
     let cid = format!("chatcmpl-{id:x}{:x}", seed & 0xffff_ffff);
     let created = now();
     let chunk = |delta: Value, finish: Value| {
@@ -541,7 +877,10 @@ pub fn chat(stream: &mut TcpStream, body: &[u8], ctx: &Ctx) -> Result<(), Failur
     };
     if req.stream {
         start_events(stream)?;
-        send_event(stream, &chunk(json!({"role": "assistant", "content": ""}), Value::Null).to_string())?;
+        send_event(
+            stream,
+            &chunk(json!({"role": "assistant", "content": ""}), Value::Null).to_string(),
+        )?;
     }
     let mut router = OutputRouter::new(req.thinking, req.stop.clone());
     let mut detok = Detok::default();
@@ -549,7 +888,14 @@ pub fn chat(stream: &mut TcpStream, body: &[u8], ctx: &Ctx) -> Result<(), Failur
     let (finish, gen) = loop {
         let ev = match rx.recv() {
             Ok(ev) => ev,
-            Err(_) => return Err(ApiError { status: 500, message: "the engine dropped the request".into(), param: None }.into()),
+            Err(_) => {
+                return Err(ApiError {
+                    status: 500,
+                    message: "the engine dropped the request".into(),
+                    param: None,
+                }
+                .into())
+            }
         };
         match ev {
             Event::Tokens(toks) => {
@@ -588,7 +934,12 @@ pub fn chat(stream: &mut TcpStream, body: &[u8], ctx: &Ctx) -> Result<(), Failur
                     send_event(stream, "[DONE]")?;
                     return Ok(());
                 }
-                return Err(ApiError { status: 500, message: format!("cannot process image inputs: {e}"), param: None }.into());
+                return Err(ApiError {
+                    status: 500,
+                    message: format!("cannot process image inputs: {e}"),
+                    param: None,
+                }
+                .into());
             }
             Event::Done(f, g) => break (f, g),
         }
@@ -610,15 +961,26 @@ pub fn chat(stream: &mut TcpStream, body: &[u8], ctx: &Ctx) -> Result<(), Failur
         // the body as the client sent it (Python's record), not the encoder's folded messages
         if let Ok(b) = serde_json::from_slice::<Value>(body) {
             log.record(&crate::convlog::Turn {
-                body: &b, model: &ctx.model, family: "ds", thinking: req.thinking, effort: json!(req.effort),
-                reasoning: &router.reasoning, content: &router.content, tool_calls: &calls, finish_reason,
-                prompt_ids: &ids, token_ids: &gen.tokens,
+                body: &b,
+                model: &ctx.model,
+                family: "ds",
+                thinking: req.thinking,
+                effort: json!(req.effort),
+                reasoning: &router.reasoning,
+                content: &router.content,
+                tool_calls: &calls,
+                finish_reason,
+                prompt_ids: &ids,
+                token_ids: &gen.tokens,
             });
         }
     }
     let n = gen.tokens.len();
     let reasoning_tokens = if req.thinking {
-        gen.tokens.iter().position(|&t| Some(t) == ctx.think_end).unwrap_or(n)
+        gen.tokens
+            .iter()
+            .position(|&t| Some(t) == ctx.think_end)
+            .unwrap_or(n)
     } else {
         0
     };
@@ -664,11 +1026,15 @@ pub fn chat(stream: &mut TcpStream, body: &[u8], ctx: &Ctx) -> Result<(), Failur
             last.push(json!({"content": unparsed}));
         }
         if !calls.is_empty() {
-            let indexed: Vec<Value> = calls.iter().enumerate().map(|(i, c)| {
-                let mut c = c.clone();
-                c["index"] = json!(i);
-                c
-            }).collect();
+            let indexed: Vec<Value> = calls
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let mut c = c.clone();
+                    c["index"] = json!(i);
+                    c
+                })
+                .collect();
             last.push(json!({"tool_calls": indexed}));
         }
         for d in last {
@@ -695,11 +1061,15 @@ pub fn chat(stream: &mut TcpStream, body: &[u8], ctx: &Ctx) -> Result<(), Failur
         }
         message["tool_calls"] = Value::Array(calls);
     }
-    send_json(stream, 200, &json!({
-        "id": cid, "object": "chat.completion", "created": created, "model": ctx.model,
-        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason, "logprobs": null}],
-        "usage": usage, "x_engine_stats": stats,
-    }))?;
+    send_json(
+        stream,
+        200,
+        &json!({
+            "id": cid, "object": "chat.completion", "created": created, "model": ctx.model,
+            "choices": [{"index": 0, "message": message, "finish_reason": finish_reason, "logprobs": null}],
+            "usage": usage, "x_engine_stats": stats,
+        }),
+    )?;
     Ok(())
 }
 
@@ -714,15 +1084,33 @@ mod tests {
         let at = |s: f64| t0 + Duration::from_secs_f64(s);
         // 1,000 prompt tokens, 200 from the prefix cache; admitted after 0.5 s in the queue, first
         // token 2 s later, 101 tokens over the next 5 s in 40 steps
-        let g = Generation { cached: 200, steps: 40, admitted: Some(at(0.5)), ..Default::default() };
+        let g = Generation {
+            cached: 200,
+            steps: 40,
+            admitted: Some(at(0.5)),
+            ..Default::default()
+        };
         assert_eq!(request_line(7, 1000, 101, [t0, at(2.5), at(7.5)], true, &Finish::Length, &g),
                    "request 7: prompt 1000 (200 cached), queued 0.50 s, prefill 800 in 2.00 s (400 tok/s), \
                     decode 101 in 5.00 s (20.00 tok/s, 2.50 a step), length");
         // admitted at once, nothing cached: no queue, no cache part
-        let g = Generation { admitted: Some(t0), ..Default::default() };
+        let g = Generation {
+            admitted: Some(t0),
+            ..Default::default()
+        };
         assert_eq!(request_line(8, 64, 1, [t0, at(0.25), at(0.25)], true, &Finish::Stop, &g),
                    "request 8: prompt 64, prefill 64 in 0.25 s (256 tok/s), decode 1 in 0.00 s (0.00 tok/s), stop");
-        assert_eq!(request_line(9, 64, 0, [t0, t0, at(1.0)], false, &Finish::Cancelled, &Generation::default()),
-                   "request 9: prompt 64, no tokens in 1.00 s, cancelled");
+        assert_eq!(
+            request_line(
+                9,
+                64,
+                0,
+                [t0, t0, at(1.0)],
+                false,
+                &Finish::Cancelled,
+                &Generation::default()
+            ),
+            "request 9: prompt 64, no tokens in 1.00 s, cancelled"
+        );
     }
 }

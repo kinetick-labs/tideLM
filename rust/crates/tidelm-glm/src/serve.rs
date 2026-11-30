@@ -1596,7 +1596,7 @@ impl Server {
             let sampling = if sampled { tidelm_engine::forward::Sampling { temperature: 0.6, top_p: 0.95 } }
                            else { tidelm_engine::forward::Sampling::GREEDY };
             Job { id: 0, prompt: p, max_tokens: 48, sampling, seed: 1, stop: stop.clone(), sink: Box::new(|_| {}), images: vec![],
-                  key: None, copy_draft: false }
+                  key: None, copy_draft: false, think_budget: 0, think_close: vec![], think_end: None, answer_max: 0 }
         };
         for (n, p) in prompts.iter().enumerate() {
             self.run(job(p.clone(), n == 2), &mut || false)?;

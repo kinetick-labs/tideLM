@@ -10,6 +10,7 @@
 //!                 [--bg-every 2] [--loop-break 12] [--two-pass 512] [--two-pass-miss 0.15] [--preload 512]
 //!                 [--lanes 1] [--lane-chunk 1024]
 //!                 [--state-db FILE] [--host 0.0.0.0] [--port 8000] [--served-model-name glm-5.3]
+//!                 [--thinking-budget N] [--thinking-reserve N]
 //!
 //! The routing history: --db is read at boot (the Python engine's torch.save .pt or this
 //! engine's .npz); adaptation writes its own .npz at --state-db (default ~/tidelm-rust-state/
@@ -28,18 +29,79 @@ use tidelm_text::Text;
 use crate::{anthropic, arg, http, Cmd, Ctx, Family};
 
 pub fn is_glm(model_dir: &std::path::Path) -> bool {
-    std::fs::read(model_dir.join("config.json")).ok()
+    std::fs::read(model_dir.join("config.json"))
+        .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .is_some_and(|c| matches!(c["model_type"].as_str(), Some("glm_moe_dsa") | Some("glm5_next") | Some("inkling2")))
+        .is_some_and(|c| {
+            matches!(
+                c["model_type"].as_str(),
+                Some("glm_moe_dsa") | Some("glm5_next") | Some("inkling2")
+            )
+        })
 }
 
 pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
-    const VALUED: [&str; 57] = ["--exlr8-round", "--kv-tokens", "--bench-nll-ab", "--bench-nll-adapt", "--hot-predict", "--hot-victim", "--hot-rescue", "--bench-prefill-ab", "--bench-ab", "--bench-ab-rounds", "--bench-nll-skip", "--bench-nll-rows", "--bench-nll-max", "--lanes", "--lane-chunk", "--bench-nll-out", "--bench-nll", "--bench-widths", "--copy", "--hot-async", "--bench-width", "--bench-ctx", "--model-dir", "--pack", "--db", "--state-db", "--world", "--rank", "--addr", "--slots",
-                                "--max-seq", "--chunk", "--hot", "--hot-keep", "--depth", "--cal", "--dyn", "--lookup",
-                                "--adapt", "--adapt-every", "--adapt-prefill", "--adapt-decode", "--bg-every", "--loop-break",
-                                "--two-pass", "--two-pass-miss", "--host", "--port", "--served-model-name", "--moe-rows",
-                                "--kv-split", "--reduce", "--warmup", "--prefix-disk", "--prefix-disk-gb",
-                                "--prefix-min", "--preload"];
+    const VALUED: [&str; 59] = [
+        "--exlr8-round",
+        "--kv-tokens",
+        "--bench-nll-ab",
+        "--bench-nll-adapt",
+        "--hot-predict",
+        "--hot-victim",
+        "--hot-rescue",
+        "--bench-prefill-ab",
+        "--bench-ab",
+        "--bench-ab-rounds",
+        "--bench-nll-skip",
+        "--bench-nll-rows",
+        "--bench-nll-max",
+        "--lanes",
+        "--lane-chunk",
+        "--bench-nll-out",
+        "--bench-nll",
+        "--bench-widths",
+        "--copy",
+        "--hot-async",
+        "--bench-width",
+        "--bench-ctx",
+        "--model-dir",
+        "--pack",
+        "--db",
+        "--state-db",
+        "--world",
+        "--rank",
+        "--addr",
+        "--slots",
+        "--max-seq",
+        "--chunk",
+        "--hot",
+        "--hot-keep",
+        "--depth",
+        "--cal",
+        "--dyn",
+        "--lookup",
+        "--adapt",
+        "--adapt-every",
+        "--adapt-prefill",
+        "--adapt-decode",
+        "--bg-every",
+        "--loop-break",
+        "--two-pass",
+        "--two-pass-miss",
+        "--host",
+        "--port",
+        "--served-model-name",
+        "--moe-rows",
+        "--kv-split",
+        "--reduce",
+        "--warmup",
+        "--prefix-disk",
+        "--prefix-disk-gb",
+        "--prefix-min",
+        "--preload",
+        "--thinking-budget",
+        "--thinking-reserve",
+    ];
     const FLAGS: [&str; 1] = ["--graphs"];
     let mut i = 1;
     while i < args.len() {
@@ -53,12 +115,18 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
         }
     }
     let num = |name: &str, d: f64| -> tidelm_engine::Result<f64> {
-        Ok(arg(args, name).map(|v| v.parse::<f64>()).transpose().map_err(|e| format!("{name}: {e}"))?.unwrap_or(d))
+        Ok(arg(args, name)
+            .map(|v| v.parse::<f64>())
+            .transpose()
+            .map_err(|e| format!("{name}: {e}"))?
+            .unwrap_or(d))
     };
     let t0 = Instant::now();
     let world = num("--world", 1.0)? as usize;
     let rank = num("--rank", 0.0)? as usize;
-    let pack = arg(args, "--pack").ok_or("--pack PACK_r{rank}of2.bin")?.replace("{rank}", &rank.to_string());
+    let pack = arg(args, "--pack")
+        .ok_or("--pack PACK_r{rank}of2.bin")?
+        .replace("{rank}", &rank.to_string());
     // --exlr8-round fast|exact (GLM_EXLR8_ROUND; an exlr8 pack or matrix only): its codebook's E4M3
     // rounding in two instructions (default: 1,078 of 65,536 states decode to a neighbouring value; a
     // pass 1.7-2.0% shorter, held-out NLL -0.0002 +- 0.0042) or the format's own. In the boot guard.
@@ -93,8 +161,11 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
         let p = tidelm_glm::arena::Pack::open(&opt.pack, cfg.hidden, cfg.moe_inter)?;
         let boot = opt.boot_config(&model_dir, &p)?;
         let addr = arg(args, "--addr").unwrap_or_else(|| "10.0.0.1:29711".into());
-        let (comm, mut ctl) = tidelm_comm::join(rank, &addr, &boot, std::time::Duration::from_secs(1800))?;
-        let hcas: Option<Vec<String>> = std::env::var("NCCL_IB_HCA").ok().map(|v| v.split(',').map(|s| s.to_string()).collect());
+        let (comm, mut ctl) =
+            tidelm_comm::join(rank, &addr, &boot, std::time::Duration::from_secs(1800))?;
+        let hcas: Option<Vec<String>> = std::env::var("NCCL_IB_HCA")
+            .ok()
+            .map(|v| v.split(',').map(|s| s.to_string()).collect());
         let roce = tidelm_comm::roce::Roce::setup(rank, &mut ctl, ROCE_BYTES, hcas.as_deref())?;
         pair = Some(Pair { comm, ctl, roce });
     } else if world != 1 {
@@ -102,29 +173,58 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
     }
     // the boot residents: rank 0 places them from the history (tp._db_resident), rank 1 takes them
     let swap: Vec<usize> = (0..cfg.layers).filter(|&l| !cfg.dense[l]).collect();
-    let state_db = arg(args, "--state-db").map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("tidelm-rust-state/glm-stats-rust.npz")
-    });
+    let state_db = arg(args, "--state-db")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var("HOME").unwrap_or_default())
+                .join("tidelm-rust-state/glm-stats-rust.npz")
+        });
     let mut mass = None;
     let residents: Vec<(usize, usize)> = if rank == 0 {
-        let db = if state_db.exists() { state_db.clone() } else { PathBuf::from(arg(args, "--db").ok_or("--db HISTORY")?) };
+        let db = if state_db.exists() {
+            state_db.clone()
+        } else {
+            PathBuf::from(arg(args, "--db").ok_or("--db HISTORY")?)
+        };
         let m = tidelm_glm::residency::read_mass(&db, cfg.n_layers(), e)?;
         eprintln!("boot: routing history {} ", db.display());
         // the expert memory is --slots 3-bit experts' worth: a pack of narrower experts holds more
         let pack = tidelm_glm::arena::Pack::open(&opt.pack, cfg.hidden, cfg.moe_inter)?;
-        let unit: usize = tidelm_glm::arena::record_sizes([3; 3], world, cfg.hidden, cfg.moe_inter).iter().sum();
-        let cost = |l: usize, x: usize| pack.records.get(&(l, x)).map(|r| r.nbytes).unwrap_or(usize::MAX);
-        let r = tidelm_glm::residency::placement_bytes(&m, e, &swap, opt.slots * unit, 2 * cfg.topk, &cost);
+        let unit: usize = tidelm_glm::arena::record_sizes([3; 3], world, cfg.hidden, cfg.moe_inter)
+            .iter()
+            .sum();
+        let cost = |l: usize, x: usize| {
+            pack.records
+                .get(&(l, x))
+                .map(|r| r.nbytes)
+                .unwrap_or(usize::MAX)
+        };
+        let r = tidelm_glm::residency::placement_bytes(
+            &m,
+            e,
+            &swap,
+            opt.slots * unit,
+            2 * cfg.topk,
+            &cost,
+        );
         if let Some(p) = pair.as_mut() {
             let mut msg = tidelm_comm::Msg::default();
-            msg.u32s(&r.iter().map(|&(l, x)| (l * e + x) as u32).collect::<Vec<_>>());
+            msg.u32s(
+                &r.iter()
+                    .map(|&(l, x)| (l * e + x) as u32)
+                    .collect::<Vec<_>>(),
+            );
             p.ctl.send(&msg.0)?;
         }
         mass = Some(m);
         r
     } else {
         let msg = pair.as_mut().ok_or("rank 1 needs the pair")?.ctl.recv()?;
-        tidelm_comm::Reader::new(&msg).u32s()?.into_iter().map(|v| (v as usize / e, v as usize % e)).collect()
+        tidelm_comm::Reader::new(&msg)
+            .u32s()?
+            .into_iter()
+            .map(|v| (v as usize / e, v as usize % e))
+            .collect()
     };
     let log = move |s: &str| {
         if rank == 0 {
@@ -137,13 +237,20 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
     // async hot reads (GLM_HOT_ASYNC) go into the background period's victims, and have none
     // without it (tp.py's rule)
     let hot_async = num("--hot-async", 0.0)? > 0.0;
-    if hot_async && (num("--hot", 1.0)? == 0.0 || num("--bg-every", 2.0)? == 0.0 || num("--hot-keep", 32.0)? == 0.0
-                     || num("--adapt", 1.0)? == 0.0) {
+    if hot_async
+        && (num("--hot", 1.0)? == 0.0
+            || num("--bg-every", 2.0)? == 0.0
+            || num("--hot-keep", 32.0)? == 0.0
+            || num("--adapt", 1.0)? == 0.0)
+    {
         return Err("--hot-async 1 needs --hot 1, --adapt 1 and the background period's victims (--bg-every, --hot-keep)".into());
     }
     if num("--hot", 1.0)? > 0.0 {
-        eng.enable_hot(hot_async, &arg(args, "--hot-predict").unwrap_or_default(),
-                       &arg(args, "--hot-rescue").unwrap_or_default())?;
+        eng.enable_hot(
+            hot_async,
+            &arg(args, "--hot-predict").unwrap_or_default(),
+            &arg(args, "--hot-rescue").unwrap_or_default(),
+        )?;
         // --hot-victim slow (GLM_HOT_VICTIM): kept hot reads' cold victims ranked by slowly
         // decayed demand first (adapt.rs BG_SLOW), else by the long-run score
         eng.res.victim_slow = match arg(args, "--hot-victim").as_deref() {
@@ -154,12 +261,18 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
     }
     // GLM-5.3-Flash's image input (GLM_VISION=1): the tower and a request's features on demand
     if eng.cfg.is_flash() && std::env::var("GLM_VISION").as_deref() == Ok("1") {
-        let max: usize = std::env::var("GLM_VISION_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(8000);
+        let max: usize = std::env::var("GLM_VISION_MAX_TOKENS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8000);
         eng.enable_vision(&model_dir, max)?;
         log(&format!("[vision] image input on: up to {max} tokens an image, the tower loaded on demand into lent expert slots"));
     }
     // Inkling 2's drafter (--depth > 0; GLM_INK_DRAFT=0 keeps decoding plain): on the pair's last rank
-    if eng.cfg.is_inkling() && num("--depth", 7.0)? > 0.0 && std::env::var("GLM_INK_DRAFT").as_deref() != Ok("0") {
+    if eng.cfg.is_inkling()
+        && num("--depth", 7.0)? > 0.0
+        && std::env::var("GLM_INK_DRAFT").as_deref() != Ok("0")
+    {
         let bytes = eng.enable_drafter(&model_dir, tidelm_glm::inkling::dense_fp8()?)?;
         if rank + 1 == world {
             eprintln!("[draft] DSpark drafter on rank {rank}: {:.2} GB (7 drafts a round, a block pass each)", bytes as f64 / 1e9);
@@ -168,7 +281,10 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
     // Inkling 2's (GLM_VISION=1): its tower resident on the pair's last rank, the features gathered
     // to the others (both ranks: rank 1 holds the tower or the spans)
     if eng.cfg.is_inkling() && std::env::var("GLM_VISION").as_deref() == Ok("1") {
-        let max: usize = std::env::var("GLM_VISION_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(4096);
+        let max: usize = std::env::var("GLM_VISION_MAX_TOKENS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4096);
         eng.enable_vision(&model_dir, max)?;
         if rank + 1 == world {
             eprintln!("[vision] image input on: up to {max} tokens an image (40 x 40 px each), the tower resident on rank {rank} ({:.2} GB)",
@@ -184,10 +300,17 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
     }
     let sopt = ServeOptions {
         depth: num("--depth", 7.0)? as usize,
-        cal: arg(args, "--cal").map(|v| v.parse()).transpose().map_err(|e| format!("--cal: {e}"))?,
+        cal: arg(args, "--cal")
+            .map(|v| v.parse())
+            .transpose()
+            .map_err(|e| format!("--cal: {e}"))?,
         dyn_gate: num("--dyn", 0.9)?,
         lookup: num("--lookup", 8.0)? as usize,
-        copy: if num("--copy", 1.0)? > 0.0 { Some(tidelm_glm::serve::glm_copy_config()?) } else { None },
+        copy: if num("--copy", 1.0)? > 0.0 {
+            Some(tidelm_glm::serve::glm_copy_config()?)
+        } else {
+            None
+        },
         adapt: num("--adapt", 1.0)? > 0.0,
         adapt_every: num("--adapt-every", 200.0)? as usize,
         adapt_prefill: num("--adapt-prefill", 512.0)? as usize,
@@ -199,7 +322,10 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
         two_pass_miss: num("--two-pass-miss", 0.15)?,
         preload: num("--preload", 0.0)? as usize,
         lane_chunk: num("--lane-chunk", 1024.0)? as usize,
-        prefill_share: std::env::var("GLM_PREFILL_SHARE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5),
+        prefill_share: std::env::var("GLM_PREFILL_SHARE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.5),
     };
     // the disk prefix store: its namespace is everything that changes what a cached row means
     let mut store = None;
@@ -216,34 +342,69 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
     if let Some(root) = prefix_disk.filter(|_| positional) {
         use sha2::Digest;
         let cfg_bytes = std::fs::read(model_dir.join("config.json"))?;
-        let key = format!("glm-rust-kv v1 {:x} {} {} {} {}", sha2::Sha256::digest(&cfg_bytes), eng.pack.source_sha256,
-                          eng.opt.max_seq, eng.opt.kv_split, world);
+        let key = format!(
+            "glm-rust-kv v1 {:x} {} {} {} {}",
+            sha2::Sha256::digest(&cfg_bytes),
+            eng.pack.source_sha256,
+            eng.opt.max_seq,
+            eng.opt.kv_split,
+            world
+        );
         // an exlr8 pack is served with one of several dense checkpoints (the EXL3 one, or exlr8's trellis
         // matrices in it: tools/glm_exlr8_dense.py - the same config.json) and one of two roundings: each
         // changes the rows. (An EXL3 pack's key stays as it was: its stores keep their namespaces.)
         let key = if eng.pack.is_exlr8() {
             let index = std::fs::read(model_dir.join("model.safetensors.index.json"))?;
-            format!("{key} dense {:x} round {}", sha2::Sha256::digest(&index), if exlr8_exact { "exact" } else { "fast" })
+            format!(
+                "{key} dense {:x} round {}",
+                sha2::Sha256::digest(&index),
+                if exlr8_exact { "exact" } else { "fast" }
+            )
         } else {
             key
         };
         // Inkling 2's dense format changes every row
         let key = if eng.cfg.is_inkling() {
-            format!("{key} ink dense {} kv {}", if tidelm_glm::inkling::dense_fp8()? { "fp8" } else { "bf16" },
-                    if tidelm_glm::inkling::kv_fp8()? { "fp8" } else { "bf16" })
+            format!(
+                "{key} ink dense {} kv {}",
+                if tidelm_glm::inkling::dense_fp8()? {
+                    "fp8"
+                } else {
+                    "bf16"
+                },
+                if tidelm_glm::inkling::kv_fp8()? {
+                    "fp8"
+                } else {
+                    "bf16"
+                }
+            )
         } else {
             key
         };
         // GLM_ABLIT changes every row past its first edited layer: its own namespace (stock: unchanged)
         let ablit = tidelm_glm::ablit::digest()?;
-        let key = if ablit.is_empty() { key } else { format!("{key} ablit {ablit}") };
+        let key = if ablit.is_empty() {
+            key
+        } else {
+            format!("{key} ablit {ablit}")
+        };
         let ns = format!("{:x}", sha2::Sha256::digest(key.as_bytes()))[..16].to_string();
         let gb = num("--prefix-disk-gb", 20.0)?;
-        let mut st = tidelm_glm::prefix::Store::open(&root, &ns, rank, (gb * 1e9) as u64, num("--prefix-min", 256.0)? as usize)?;
+        let mut st = tidelm_glm::prefix::Store::open(
+            &root,
+            &ns,
+            rank,
+            (gb * 1e9) as u64,
+            num("--prefix-min", 256.0)? as usize,
+        )?;
         st.whole_only = eng.cfg.is_inkling();
         eng.prefix_dir = Some(st.dir.clone());
         if rank == 0 {
-            eprintln!("boot: prefix store {} ({} segments, {gb} GB)", st.dir.display(), st.index.segs.len());
+            eprintln!(
+                "boot: prefix store {} ({} segments, {gb} GB)",
+                st.dir.display(),
+                st.index.segs.len()
+            );
             store = Some(st);
         }
     }
@@ -265,8 +426,16 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
         } else {
             p.with_file_name("glm-ds-history.npz")
         };
-        let h = tidelm_glm::residency::DsHistory::open(&path, srv.eng.cfg.n_layers(), srv.eng.cfg.experts);
-        eprintln!("boot: DS-rule routing history {} ({} folds)", path.display(), h.folds);
+        let h = tidelm_glm::residency::DsHistory::open(
+            &path,
+            srv.eng.cfg.n_layers(),
+            srv.eng.cfg.experts,
+        );
+        eprintln!(
+            "boot: DS-rule routing history {} ({} folds)",
+            path.display(),
+            h.folds
+        );
         srv.ds_history = Some(h);
     }
     if num("--warmup", 1.0)? > 0.0 {
@@ -283,9 +452,17 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
         // --bench-nll-skip N: prefill each text's first N tokens (default 32) before scoring;
         // --bench-nll-rows A,B,..: the passes' rows, cycled (default 8; 17-33 take the wide decode
         // path past its position); --bench-nll-max: tokens a text is cut at (default 4096)
-        let rows: Vec<usize> = arg(args, "--bench-nll-rows").unwrap_or_else(|| "8".into()).split(',')
-            .map(|v| v.trim().parse()).collect::<std::result::Result<_, _>>().map_err(|e| format!("--bench-nll-rows: {e}"))?;
-        let shape = (num("--bench-nll-skip", 32.0)? as usize, rows, num("--bench-nll-max", 4096.0)? as usize);
+        let rows: Vec<usize> = arg(args, "--bench-nll-rows")
+            .unwrap_or_else(|| "8".into())
+            .split(',')
+            .map(|v| v.trim().parse())
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| format!("--bench-nll-rows: {e}"))?;
+        let shape = (
+            num("--bench-nll-skip", 32.0)? as usize,
+            rows,
+            num("--bench-nll-max", 4096.0)? as usize,
+        );
         // with --bench-width too, the width bench follows in the same boot
         let last = arg(args, "--bench-width").is_none();
         // --bench-nll-ab KNOB: the NLL twice in this boot, the knob off then on, the dumps to
@@ -299,10 +476,21 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
                 for on in [false, true] {
                     srv.eng.bench_knob(knob, on)?;
                     eprintln!("bench-nll-ab: {knob} {}", if on { "on" } else { "off" });
-                    let o = out.as_ref().map(|p| format!("{p}.{knob}.{}", if on { "on" } else { "off" }));
+                    let o = out
+                        .as_ref()
+                        .map(|p| format!("{p}.{knob}.{}", if on { "on" } else { "off" }));
                     // no adaptation inside the A/B: it moved residents between arms (each run of one
                     // setting differed from the last, the second of a boot 0.027 NLL better)
-                    bench_nll(&mut srv.eng, &path, &text, keep, o, &shape, last && on && i + 1 == knobs.len(), false)?;
+                    bench_nll(
+                        &mut srv.eng,
+                        &path,
+                        &text,
+                        keep,
+                        o,
+                        &shape,
+                        last && on && i + 1 == knobs.len(),
+                        false,
+                    )?;
                 }
                 srv.eng.bench_knob_reset(knob)?;
             }
@@ -311,7 +499,16 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
             // which a TIDELM_GLM_HOT_TRACE replay can follow; with GLM_HOT=0 they are the boot's, and
             // two packs of one history are scored over the same experts.
             let adapt = num("--bench-nll-adapt", 1.0)? > 0.0;
-            bench_nll(&mut srv.eng, &path, &text, keep, arg(args, "--bench-nll-out"), &shape, last, adapt)?;
+            bench_nll(
+                &mut srv.eng,
+                &path,
+                &text,
+                keep,
+                arg(args, "--bench-nll-out"),
+                &shape,
+                last,
+                adapt,
+            )?;
         }
         if last {
             return Ok(());
@@ -320,21 +517,34 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
     if let Some(path) = arg(args, "--bench-width") {
         let text = Text::load(&model_dir)?;
         let list = |k: &str, d: &str| -> tidelm_engine::Result<Vec<usize>> {
-            Ok(arg(args, k).unwrap_or_else(|| d.into()).split(',').map(|v| v.trim().parse()).collect::<std::result::Result<_, _>>()
+            Ok(arg(args, k)
+                .unwrap_or_else(|| d.into())
+                .split(',')
+                .map(|v| v.trim().parse())
+                .collect::<std::result::Result<_, _>>()
                 .map_err(|e| format!("{k}: {e}"))?)
         };
         // --bench-ab KNOB[,KNOB..] (forward::BENCH_KNOBS): each context's widths with each knob off and
         // on in turn, --bench-ab-rounds times (ABBA order), one knob after another, in this one boot
-        let ab = arg(args, "--bench-ab").map(|k| (k, num("--bench-ab-rounds", 3.0).map(|v| v as usize)));
+        let ab =
+            arg(args, "--bench-ab").map(|k| (k, num("--bench-ab-rounds", 3.0).map(|v| v as usize)));
         let ab = match ab {
             Some((k, r)) => Some((k, r?)),
             None => None,
         };
         // --bench-prefill-ab KNOB[,KNOB..]: the first context's prefill timed with each knob off and on
         // (ABBA, --bench-ab-rounds), before its widths
-        let pab = arg(args, "--bench-prefill-ab").map(|k| (k, num("--bench-ab-rounds", 3.0).unwrap_or(3.0) as usize));
-        return bench_width(&mut srv.eng, &path, &list("--bench-ctx", "2500")?, &list("--bench-widths", "1,2,4,6,8,9,12,16,17,24,32,33")?,
-                           &text, ab, pab);
+        let pab = arg(args, "--bench-prefill-ab")
+            .map(|k| (k, num("--bench-ab-rounds", 3.0).unwrap_or(3.0) as usize));
+        return bench_width(
+            &mut srv.eng,
+            &path,
+            &list("--bench-ctx", "2500")?,
+            &list("--bench-widths", "1,2,4,6,8,9,12,16,17,24,32,33")?,
+            &text,
+            ab,
+            pab,
+        );
     }
     let text = Text::load(&model_dir)?;
     let family = Family::load(&model_dir, &text)?;
@@ -344,6 +554,11 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
     };
     let max_seq = srv.eng.opt.max_seq;
     let (tx, rx) = mpsc::channel::<Cmd>();
+    let thinking_budget = crate::arg_usize(args, "--thinking-budget")?;
+    let thinking_reserve = crate::arg_usize(args, "--thinking-reserve")?;
+    let think_close = think_end
+        .map(|t| crate::api::think_close_tokens(&text, t))
+        .unwrap_or_default();
     let ctx = Arc::new(Ctx {
         text,
         model: arg(args, "--served-model-name").unwrap_or_else(|| "glm-5.3".into()),
@@ -352,6 +567,9 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
         default_effort: 75,
         eos,
         think_end,
+        thinking_budget,
+        thinking_reserve,
+        think_close,
         vision: None,
         engine: tx,
         next_id: AtomicU64::new(1),
@@ -361,15 +579,30 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
         convlog: crate::convlog::Log::from_env(),
         map_last: Default::default(),
     });
-    let addr = format!("{}:{}", arg(args, "--host").unwrap_or_else(|| "0.0.0.0".into()),
-                       arg(args, "--port").unwrap_or_else(|| "8000".into()));
+    let addr = format!(
+        "{}:{}",
+        arg(args, "--host").unwrap_or_else(|| "0.0.0.0".into()),
+        arg(args, "--port").unwrap_or_else(|| "8000".into())
+    );
     let listener = TcpListener::bind(&addr)?;
-    eprintln!("engine up in {:.1}s; serving {} on {addr} ({}, depth {}, {})", t0.elapsed().as_secs_f64(), ctx.model, srv.eng.cfg.arch.name(),
-              srv.opt.depth, match srv.opt.cal { Some(t) => format!("calibrated gate {t}"), None => format!("flat gate {}", srv.opt.dyn_gate) });
-    eprintln!("api keys: {}", match ctx.api_keys.len() {
-        0 => "none (TIDELM_API_KEY unset: every client is answered)".to_string(),
-        n => format!("{n} (Authorization: Bearer or x-api-key; /health open)"),
-    });
+    eprintln!(
+        "engine up in {:.1}s; serving {} on {addr} ({}, depth {}, {})",
+        t0.elapsed().as_secs_f64(),
+        ctx.model,
+        srv.eng.cfg.arch.name(),
+        srv.opt.depth,
+        match srv.opt.cal {
+            Some(t) => format!("calibrated gate {t}"),
+            None => format!("flat gate {}", srv.opt.dyn_gate),
+        }
+    );
+    eprintln!(
+        "api keys: {}",
+        match ctx.api_keys.len() {
+            0 => "none (TIDELM_API_KEY unset: every client is answered)".to_string(),
+            n => format!("{n} (Authorization: Bearer or x-api-key; /health open)"),
+        }
+    );
     tidelm_cuda::mem::mark_up();
     eprintln!("memory at boot: {}", tidelm_cuda::mem::report());
     {
@@ -434,34 +667,59 @@ fn engine_loop(mut srv: Server, rx: mpsc::Receiver<Cmd>) -> tidelm_engine::Resul
 /// then passes of --bench-widths rows of its continuation, each rolled back (20 timed after 5
 /// warm; past 16 rows the path wide_decode_from() picks), and the MTP draft pass a copy round
 /// skips.
-fn bench_width(eng: &mut Engine, path: &str, ctxs: &[usize], widths: &[usize], text: &Text, ab: Option<(String, usize)>,
-               pab: Option<(String, usize)>) -> tidelm_engine::Result<()> {
-    let ids = text.encode(&std::fs::read_to_string(path)?).map_err(|e| format!("{path}: {e:?}"))?;
+fn bench_width(
+    eng: &mut Engine,
+    path: &str,
+    ctxs: &[usize],
+    widths: &[usize],
+    text: &Text,
+    ab: Option<(String, usize)>,
+    pab: Option<(String, usize)>,
+) -> tidelm_engine::Result<()> {
+    let ids = text
+        .encode(&std::fs::read_to_string(path)?)
+        .map_err(|e| format!("{path}: {e:?}"))?;
     let wmax = widths.iter().copied().max().unwrap_or(1);
     eng.set_sampling(None)?;
     eng.set_pos(0)?;
     for &ctx in ctxs {
         if ids.len() < ctx + wmax || ctx <= eng.pos {
-            return Err(format!("{path}: {} tokens; contexts must ascend and leave {wmax}", ids.len()).into());
+            return Err(format!(
+                "{path}: {} tokens; contexts must ascend and leave {wmax}",
+                ids.len()
+            )
+            .into());
         }
         if let (Some((knobs, rounds)), true) = (&pab, ctx == ctxs[0]) {
             // the whole context prefilled from position 0 each time, lane 0's rows rewritten
             for knob in knobs.split(',').map(str::trim) {
                 let mut by: [Vec<f64>; 2] = [vec![], vec![]];
                 for r in 0..*rounds {
-                    for on in if r % 2 == 0 { [false, true] } else { [true, false] } {
+                    for on in if r % 2 == 0 {
+                        [false, true]
+                    } else {
+                        [true, false]
+                    } {
                         eng.bench_knob(knob, on)?;
                         eng.set_pos(0)?;
                         let t = Instant::now();
                         eng.forward(&ids[..ctx], false)?;
                         let dt = t.elapsed().as_secs_f64();
-                        eprintln!("bench-prefill-ab: {knob} {}: {ctx} tokens in {dt:.3} s", if on { "on" } else { "off" });
+                        eprintln!(
+                            "bench-prefill-ab: {knob} {}: {ctx} tokens in {dt:.3} s",
+                            if on { "on" } else { "off" }
+                        );
                         by[on as usize].push(dt);
                     }
                 }
                 eng.bench_knob_reset(knob)?;
                 let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
-                let f = |v: &[f64]| v.iter().map(|x| format!("{x:.3}")).collect::<Vec<_>>().join(" / ");
+                let f = |v: &[f64]| {
+                    v.iter()
+                        .map(|x| format!("{x:.3}"))
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                };
                 let (a, b) = (mean(&by[0]), mean(&by[1]));
                 eprintln!("bench-prefill-ab: {knob} context {ctx}: off {a:.3} s ({}), on {b:.3} s ({}), {:+.1}%", f(&by[0]), f(&by[1]),
                           100.0 * (b - a) / a);
@@ -470,7 +728,10 @@ fn bench_width(eng: &mut Engine, path: &str, ctxs: &[usize], widths: &[usize], t
         }
         let t = Instant::now();
         eng.forward(&ids[eng.pos..ctx], false)?;
-        eprintln!("bench-width: context to {ctx} tokens prefilled in {:.3} s", t.elapsed().as_secs_f64());
+        eprintln!(
+            "bench-width: context to {ctx} tokens prefilled in {:.3} s",
+            t.elapsed().as_secs_f64()
+        );
         eng.keep_hidden(eng.last_rows - 1)?;
         let Some((knobs, rounds)) = &ab else {
             bench_widths(eng, &ids, ctx, widths)?;
@@ -478,12 +739,26 @@ fn bench_width(eng: &mut Engine, path: &str, ctxs: &[usize], widths: &[usize], t
         };
         for knob in knobs.split(',').map(str::trim) {
             // [arm][width (the MTP pass last)] -> each round's median
-            let mut by: [Vec<Vec<f64>>; 2] = [vec![vec![]; widths.len() + 1], vec![vec![]; widths.len() + 1]];
+            let mut by: [Vec<Vec<f64>>; 2] = [
+                vec![vec![]; widths.len() + 1],
+                vec![vec![]; widths.len() + 1],
+            ];
             for r in 0..*rounds {
-                for on in if r % 2 == 0 { [false, true] } else { [true, false] } {
+                for on in if r % 2 == 0 {
+                    [false, true]
+                } else {
+                    [true, false]
+                } {
                     eng.bench_knob(knob, on)?;
-                    eprintln!("bench-ab: {knob} {}, round {}", if on { "on" } else { "off" }, r + 1);
-                    for (i, m) in bench_widths(eng, &ids, ctx, widths)?.into_iter().enumerate() {
+                    eprintln!(
+                        "bench-ab: {knob} {}, round {}",
+                        if on { "on" } else { "off" },
+                        r + 1
+                    );
+                    for (i, m) in bench_widths(eng, &ids, ctx, widths)?
+                        .into_iter()
+                        .enumerate()
+                    {
                         by[on as usize][i].push(m);
                     }
                 }
@@ -491,9 +766,19 @@ fn bench_width(eng: &mut Engine, path: &str, ctxs: &[usize], widths: &[usize], t
             // the next knob is measured against the boot's own setting of this one
             eng.bench_knob_reset(knob)?;
             let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
-            for (i, name) in widths.iter().map(|w| format!("{w:2} rows")).chain(eng.cfg.mtp.then(|| "MTP pass".to_string())).enumerate() {
+            for (i, name) in widths
+                .iter()
+                .map(|w| format!("{w:2} rows"))
+                .chain(eng.cfg.mtp.then(|| "MTP pass".to_string()))
+                .enumerate()
+            {
                 let (a, b) = (mean(&by[0][i]), mean(&by[1][i]));
-                let f = |v: &[f64]| v.iter().map(|x| format!("{x:.2}")).collect::<Vec<_>>().join(" / ");
+                let f = |v: &[f64]| {
+                    v.iter()
+                        .map(|x| format!("{x:.2}"))
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                };
                 eprintln!("bench-ab: {knob} context {ctx}: {name}: off {a:.2} ms ({}), on {b:.2} ms ({}), {:+.1}%", f(&by[0][i]),
                           f(&by[1][i]), 100.0 * (b - a) / a);
             }
@@ -504,7 +789,12 @@ fn bench_width(eng: &mut Engine, path: &str, ctxs: &[usize], widths: &[usize], t
 }
 
 /// Each width's verify median, then the MTP pass's (ms), as printed.
-fn bench_widths(eng: &mut Engine, ids: &[u32], ctx: usize, widths: &[usize]) -> tidelm_engine::Result<Vec<f64>> {
+fn bench_widths(
+    eng: &mut Engine,
+    ids: &[u32],
+    ctx: usize,
+    widths: &[usize],
+) -> tidelm_engine::Result<Vec<f64>> {
     let base = eng.pos;
     let median = |mut ts: Vec<f64>| -> (f64, f64, f64) {
         ts.sort_by(f64::total_cmp);
@@ -536,13 +826,21 @@ fn bench_widths(eng: &mut Engine, ids: &[u32], ctx: usize, widths: &[usize]) -> 
     let mut draft = None;
     for i in 0..25 {
         let t = Instant::now();
-        draft = eng.mtp(&[ids[ctx]], tidelm_glm::forward::Hidden::Last, base - 1, true)?;
+        draft = eng.mtp(
+            &[ids[ctx]],
+            tidelm_glm::forward::Hidden::Last,
+            base - 1,
+            true,
+        )?;
         if i >= 5 {
             ts.push(t.elapsed().as_secs_f64() * 1e3);
         }
     }
     let (m, lo, hi) = median(ts);
-    eprintln!("bench-width: MTP draft pass {m:.2} ms (min {lo:.2}, max {hi:.2}), its draft {:?}", draft.unwrap_or_default());
+    eprintln!(
+        "bench-width: MTP draft pass {m:.2} ms (min {lo:.2}, max {hi:.2}), its draft {:?}",
+        draft.unwrap_or_default()
+    );
     out.push(m);
     Ok(out)
 }
@@ -556,18 +854,33 @@ fn bench_widths(eng: &mut Engine, ids: &[u32], ctx: usize, widths: &[usize]) -> 
 fn row_nll(eng: &mut Engine, r: usize, t: u32) -> tidelm_engine::Result<(f64, u32)> {
     let rc = eng.candidates(r);
     let m = rc.lse.iter().map(|x| x.0).fold(f32::NEG_INFINITY, f32::max);
-    let z: f64 = rc.lse.iter().map(|&(mr, s)| s as f64 * ((mr - m) as f64).exp()).sum();
+    let z: f64 = rc
+        .lse
+        .iter()
+        .map(|&(mr, s)| s as f64 * ((mr - m) as f64).exp())
+        .sum();
     let zt = match rc.ids.iter().position(|&x| x == t) {
         Some(j) => rc.vals[j] as f64,
         None => eng.full_row(r)?[t as usize] as f64,
     };
-    let top = rc.vals.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).map(|(j, _)| rc.ids[j]).unwrap_or(0);
+    let top = rc
+        .vals
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+        .map(|(j, _)| rc.ids[j])
+        .unwrap_or(0);
     Ok((m as f64 + z.ln() - zt, top))
 }
 
 /// TIDELM_GLM_PREFILL_CHECK: the prefill just made (its last row's candidates) against the same
 /// tokens again as decode passes of up to 8 rows, hot reads held; the decode passes' KV stays.
-fn prefill_check(eng: &mut Engine, ids: &[u32], skip: usize, n: usize) -> tidelm_engine::Result<()> {
+fn prefill_check(
+    eng: &mut Engine,
+    ids: &[u32],
+    skip: usize,
+    n: usize,
+) -> tidelm_engine::Result<()> {
     let (a, ta) = row_nll(eng, 0, ids[skip])?;
     eng.bench_knob("hot_plan", false)?;
     eng.set_pos(0)?;
@@ -585,8 +898,16 @@ fn prefill_check(eng: &mut Engine, ids: &[u32], skip: usize, n: usize) -> tidelm
     Ok(())
 }
 
-fn bench_nll(eng: &mut Engine, path: &str, text: &Text, keep: usize, out: Option<String>,
-             (skip, rows, max): &(usize, Vec<usize>, usize), last: bool, adapt: bool) -> tidelm_engine::Result<()> {
+fn bench_nll(
+    eng: &mut Engine,
+    path: &str,
+    text: &Text,
+    keep: usize,
+    out: Option<String>,
+    (skip, rows, max): &(usize, Vec<usize>, usize),
+    last: bool,
+    adapt: bool,
+) -> tidelm_engine::Result<()> {
     eng.set_sampling(Some(1.0))?;
     // --bench-nll-out: each scored token's "category nll top1" a line, for paired comparisons
     let mut dump = out.map(std::fs::File::create).transpose()?;
@@ -594,16 +915,31 @@ fn bench_nll(eng: &mut Engine, path: &str, text: &Text, keep: usize, out: Option
     let t0 = Instant::now();
     let mut nans = 0usize;
     // the scored passes' miss counters [picks, missed, mass, missed mass], hot reads, and passes
-    let (mut miss, s0, mut npass) = ([0f64; 4], (eng.res.stats.hot_reads, eng.res.stats.hot_unkept, eng.res.stats.hot_wait_s,
-                                                  eng.res.stats.hot_rescue), 0usize);
+    let (mut miss, s0, mut npass) = (
+        [0f64; 4],
+        (
+            eng.res.stats.hot_reads,
+            eng.res.stats.hot_unkept,
+            eng.res.stats.hot_wait_s,
+            eng.res.stats.hot_rescue,
+        ),
+        0usize,
+    );
     // TIDELM_GLM_PREFILL_CHECK=N (debug): text N's prefill computed twice, through the prefill
     // path and as decode passes of 8 rows (no hot reads planned between), the last row compared
-    let check: Option<usize> = std::env::var("TIDELM_GLM_PREFILL_CHECK").ok().and_then(|v| v.parse().ok());
+    let check: Option<usize> = std::env::var("TIDELM_GLM_PREFILL_CHECK")
+        .ok()
+        .and_then(|v| v.parse().ok());
     let mut ntext = 0usize;
-    for line in std::fs::read_to_string(path)?.lines().filter(|l| !l.trim().is_empty()) {
+    for line in std::fs::read_to_string(path)?
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+    {
         let v: serde_json::Value = serde_json::from_str(line)?;
         let cat = v["category"].as_str().unwrap_or("all").to_string();
-        let ids = text.encode(v["text"].as_str().unwrap_or("")).map_err(|e| format!("{path}: {e:?}"))?;
+        let ids = text
+            .encode(v["text"].as_str().unwrap_or(""))
+            .map_err(|e| format!("{path}: {e:?}"))?;
         if ids.len() < skip + 16 {
             continue;
         }
@@ -626,12 +962,21 @@ fn bench_nll(eng: &mut Engine, path: &str, text: &Text, keep: usize, out: Option
             for r in 0..n {
                 let t = ids[i + r + 1];
                 let rc = eng.candidates(r);
-                if rc.vals.iter().chain(rc.lse.iter().map(|x| &x.0)).any(|v| v.is_nan()) {
+                if rc
+                    .vals
+                    .iter()
+                    .chain(rc.lse.iter().map(|x| &x.0))
+                    .any(|v| v.is_nan())
+                {
                     nans += 1;
                     eprintln!("bench-nll: NaN in the candidates of row {r} of a {n}-row pass at position {i}");
                 }
                 let m = rc.lse.iter().map(|x| x.0).fold(f32::NEG_INFINITY, f32::max);
-                let z: f64 = rc.lse.iter().map(|&(mr, s)| s as f64 * ((mr - m) as f64).exp()).sum();
+                let z: f64 = rc
+                    .lse
+                    .iter()
+                    .map(|&(mr, s)| s as f64 * ((mr - m) as f64).exp())
+                    .sum();
                 let zt = match rc.ids.iter().position(|&x| x == t) {
                     Some(j) => rc.vals[j] as f64,
                     None => eng.full_row(r)?[t as usize] as f64,
@@ -639,7 +984,12 @@ fn bench_nll(eng: &mut Engine, path: &str, text: &Text, keep: usize, out: Option
                 let nll = m as f64 + z.ln() - zt;
                 if let Some(f) = dump.as_mut() {
                     use std::io::Write;
-                    writeln!(f, "{} {nll:.6} {}", v["category"].as_str().unwrap_or("all"), (am[r] == t) as u8)?;
+                    writeln!(
+                        f,
+                        "{} {nll:.6} {}",
+                        v["category"].as_str().unwrap_or("all"),
+                        (am[r] == t) as u8
+                    )?;
                 }
                 a.0 += nll;
                 a.1 += nll * nll;
@@ -669,12 +1019,18 @@ fn bench_nll(eng: &mut Engine, path: &str, text: &Text, keep: usize, out: Option
     for (cat, (s, s2, top, n)) in &acc {
         let mean = s / *n as f64;
         let sd = (s2 / *n as f64 - mean * mean).max(0.0).sqrt();
-        eprintln!("bench-nll: {cat}: {n} tokens, NLL {mean:.4} (sd {sd:.3}), top-1 {:.2}%", 100.0 * top / *n as f64);
+        eprintln!(
+            "bench-nll: {cat}: {n} tokens, NLL {mean:.4} (sd {sd:.3}), top-1 {:.2}%",
+            100.0 * top / *n as f64
+        );
         tn += n;
         tsum += s;
     }
-    eprintln!("bench-nll: all: {tn} tokens, NLL {:.4}, {:.0} s, {nans} rows with NaN", tsum / tn.max(1) as f64,
-              t0.elapsed().as_secs_f64());
+    eprintln!(
+        "bench-nll: all: {tn} tokens, NLL {:.4}, {:.0} s, {nans} rows with NaN",
+        tsum / tn.max(1) as f64,
+        t0.elapsed().as_secs_f64()
+    );
     let st = &eng.res.stats;
     let reads = st.hot_reads - s0.0;
     eprintln!("bench-nll: scored passes {npass}: miss {:.2}% (by score {:.2}%), hot reads {reads} ({:.2} a pass, {:.3} a token; \

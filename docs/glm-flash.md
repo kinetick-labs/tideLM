@@ -595,6 +595,28 @@ The answers were not scored. The generation gate passed 5/6 outright; the sixth 
 complete 895-token page and stopped 5 tokens under the gate's 900-token floor
 (`gate-exl3-native4.json`, the boot above). The floor test catches collapse, not quality.
 
+### INT8 dense prefill, opt-in (2026-11-30)
+
+`TIDELM_INT8_DENSE=1` (default off) runs the native EXL3 dense matrices' prefill GEMMs in int8 (W8A8)
+from `TIDELM_INT8_DENSE_MIN` rows (default 256; shorter calls keep fp16). The rotated rows are
+quantised at one symmetric scale a row (`dense_rot8w`), the trellis is unpacked straight to int8
+`Wt [N][K]` at one scale a codebook (`exl3_unpack_i8t`; mul1's values are bounded by 3.4531), one
+cublasLt IMMA GEMM (int8 x int8 -> int32, TN, no workspace, the heuristic's first algorithm: it was
+the fastest at every Flash shape) and `dense_out8w` applies both scales before the usual rotation out.
+It reuses the fp16 path's scratch (`Exl3Scratch` xh / wq / z): no device memory is added and the
+weights stay packed. Off, the fp16 path is unchanged (NLL dumps byte-identical). Test:
+`int8_dense_prefill_matches_the_fp16_path` (glm_gpu.rs).
+
+Measured on one Spark (2.48 bpw profile, frozen routing state, ABAB, two boots an arm):
+
+| | off | on |
+|---|---|---|
+| TTFT 8k / 27k | 8.31 / 27.46 s | 7.79 / 25.72 s (-6.2% / -6.3%) |
+| NLL skip-128 (`_MIN=17`) / long8k / long27k | 1.8294 / 1.3958 / 0.7929 | 1.8264 / 1.3996 / 0.7995 |
+| decode prose / code | 26.90 / 36.53 tok/s | 26.78 / 36.23 (noise: decode never takes it) |
+| MemAvailable min | 8.85-8.95 GiB | 8.90 GiB |
+
+The generation gate passed 6/6. It changes outputs, so it stays opt-in.
 
 ## Thinking budget and reserve (opt-in)
 

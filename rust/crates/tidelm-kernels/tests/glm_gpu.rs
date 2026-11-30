@@ -299,6 +299,106 @@ fn mixed_width_prefill_matches_the_grouped_gemv() {
     assert!(rel_err(&s, &want) < 1e-5);
 }
 
+/// TIDELM_INT8_DENSE's prefill path (exl3m_dense_rot8, glm_exl3_unpack_i8t, glm_gemm_i8i32, exl3m_dense_out8)
+/// against the fp16 one (exl3m_dense_rot, glm_exl3_unpack_cb, cuBLAS, exl3m_dense_out) on random trellis words,
+/// prefill-sized rows and a few outlier input columns, both through one scratch as Exl3Mat::prefill shares it:
+/// the int8 weights are exactly rint(w * 127 / amax) of the fp16 unpack (transposed), the int8 rows dequantize
+/// to the fp16 rotated rows within half a step, the IMMA GEMM is exact against the host on its int8 operands, the
+/// outputs agree within the quantization error, and the fp16 path run again after the int8 one is bit-identical.
+#[test]
+fn int8_dense_prefill_matches_the_fp16_path() {
+    let Some(st) = setup() else { return };
+    let (k, n, t, bits) = (2048usize, 1024usize, 512usize, 3usize);
+    let amax = 3.453125f32; // CB_MUL1's |v| bound (weights.rs cb_amax)
+    let mut rng = Rng(23);
+    let d_tr = dev(&(0..(k / 16) * (n / 16) * 16 * bits).map(|_| rng.next() as u16).collect::<Vec<_>>());
+    let sgn = |r: &mut Rng| if r.next() & 1 == 0 { 1.0f32 } else { -1.0 };
+    let suh: Vec<u16> = (0..k).map(|_| f32_to_f16(sgn(&mut rng) * (0.5 + 0.5 * rng.unif()))).collect();
+    let svh: Vec<u16> = (0..n).map(|_| f32_to_f16(sgn(&mut rng) * 0.01 * (0.5 + rng.unif()))).collect();
+    let xb: Vec<u16> = (0..t * k).map(|i| {
+        let v = rng.normal() * (0.3 + (i / k % 7) as f32 * 0.3);
+        bf16_from_f32(if i % k % 509 == 3 { 20.0 * v } else { v })
+    }).collect();
+    let (d_x, d_suh, d_svh) = (dev(&xb), dev(&suh), dev(&svh));
+    // one scratch, as Exl3Scratch: xh (fp16 rows, or int8 rows + f32 scales), wq (fp16 W or int8 Wt), z
+    let d_xh = DeviceBuffer::<u16>::zeroed(t * k).unwrap();
+    let d_wq = DeviceBuffer::<u16>::zeroed(k * n).unwrap();
+    let d_z = DeviceBuffer::<f32>::zeroed(t * n).unwrap();
+    let blas = Blas::new(st.raw()).unwrap();
+    let fp16 = |y: &DeviceBuffer<f32>| -> (Vec<u16>, Vec<u16>) {
+        unsafe { exl3m_dense_rot(p(&d_x), k as i32, p(&d_suh), p(&d_xh), t as i32, k as i32, 1, 1, st.raw()) };
+        ok(unsafe { glm_exl3_unpack_cb(st.raw(), p(&d_tr), k as i32, n as i32, bits as i32, CB_MUL1, p(&d_wq)) });
+        blas.gemm_rm(t, n, k, Mat { ptr: d_xh.raw(), ty: R_16F, ld: k as i64 }, Mat { ptr: d_wq.raw(), ty: R_16F, ld: n as i64 },
+                     false, d_z.raw(), R_32F, n as i64).unwrap();
+        unsafe { exl3m_dense_out(p(&d_z), p(&d_svh), p(y), t as i32, n as i32, 1, 1, 0, 0, st.raw()) };
+        last_ok();
+        (d_xh.download().unwrap(), d_wq.download().unwrap())
+    };
+    let d_y16 = DeviceBuffer::<f32>::new(t * n).unwrap();
+    let (xh, w) = fp16(&d_y16);
+    let y16 = d_y16.download().unwrap();
+
+    let rs_off = (t * k).div_ceil(256) * 256;
+    let x8 = d_xh.raw();
+    let rs = unsafe { (x8 as *mut u8).add(rs_off) } as *mut c_void;
+    let d_y8 = DeviceBuffer::<f32>::new(t * n).unwrap();
+    unsafe {
+        assert_eq!(exl3m_dense_rot8(p(&d_x), k as i32, p(&d_suh), x8, rs, t as i32, k as i32, 1, 1, st.raw()), 0);
+        assert_eq!(glm_exl3_unpack_i8t(st.raw(), p(&d_tr), k as i32, n as i32, bits as i32, CB_MUL1, 127.0 / amax, p(&d_wq)), 0);
+    }
+    last_ok();
+    let raw = d_xh.download().unwrap();
+    let bytes: Vec<u8> = raw.iter().flat_map(|h| h.to_le_bytes()).collect();
+    let q: Vec<i8> = bytes[..t * k].iter().map(|&b| b as i8).collect();
+    let scales: Vec<f32> = bytes[rs_off..rs_off + 4 * t].chunks(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let wt: Vec<i8> = d_wq.download().unwrap().iter().flat_map(|h| h.to_le_bytes()).take(k * n).map(|b| b as i8).collect();
+    // weights: exactly the fp16 unpack's values quantized, transposed [N][K]
+    let mut wbad = 0;
+    for kk in 0..k {
+        for j in 0..n {
+            let want = (f16_to_f32(w[kk * n + j]) * (127.0 / amax)).clamp(-127.0, 127.0).round_ties_even() as i8;
+            wbad += (wt[j * k + kk] != want) as usize;
+        }
+    }
+    assert_eq!(wbad, 0, "int8 Wt differs from the quantized fp16 unpack at {wbad} of {}", k * n);
+    // rows: q * scale within half a step (plus the fp16 rounding of the reference) of the fp16 rotated rows
+    let mut worst = 0f32;
+    for r in 0..t {
+        assert!(scales[r] > 0.0, "row {r} scale {}", scales[r]);
+        for i in 0..k {
+            let h = f16_to_f32(xh[r * k + i]);
+            let e = (q[r * k + i] as f32 * scales[r] - h).abs() - (0.5 * scales[r] + h.abs() / 1024.0);
+            worst = worst.max(e);
+        }
+    }
+    assert!(worst <= 1e-6, "int8 rows off the fp16 rotation by {worst} beyond half a step");
+    // the GEMM: exact int32 against the host on the int8 operands (a few rows, every column)
+    unsafe {
+        assert_eq!(glm_gemm_i8i32(blas.raw(), t as i32, n as i32, k as i32, x8, p(&d_wq), p(&d_z)), 0);
+    }
+    last_ok();
+    let zi: Vec<i32> = d_z.download().unwrap().iter().map(|f| f.to_bits() as i32).collect();
+    for r in [0usize, 1, 255, t - 1] {
+        for j in 0..n {
+            let s: i64 = (0..k).map(|kk| q[r * k + kk] as i64 * wt[j * k + kk] as i64).sum();
+            assert_eq!(zi[r * n + j] as i64, s, "int8 GEMM row {r} col {j}");
+        }
+    }
+    unsafe {
+        assert_eq!(exl3m_dense_out8(p(&d_z), rs, amax / 127.0, p(&d_svh), p(&d_y8), t as i32, n as i32, 1, 0, 0, st.raw()), 0);
+    }
+    last_ok();
+    let y8 = d_y8.download().unwrap();
+    let want: Vec<f64> = y16.iter().map(|&v| v as f64).collect();
+    let e = rel_err(&y8, &want);
+    eprintln!("int8 dense prefill: rel {e:.2e} against the fp16 path ({t} x {k} x {n}, {bits}-bit mul1)");
+    assert!(e < 3e-2 && e > 1e-4, "int8 vs fp16 rel {e}");
+    // the fp16 path again through the same scratch: unchanged, bit for bit
+    let d_y16b = DeviceBuffer::<f32>::new(t * n).unwrap();
+    fp16(&d_y16b);
+    assert_eq!(d_y16b.download().unwrap(), y16, "the fp16 path after the int8 one");
+}
+
 // ------------------------------------------------------------------ elementwise
 #[test]
 fn rmsnorm_rope_kv_fp8_and_index_key() {

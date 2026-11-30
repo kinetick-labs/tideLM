@@ -41,7 +41,7 @@ pub fn is_glm(model_dir: &std::path::Path) -> bool {
 }
 
 pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
-    const VALUED: [&str; 57] = [
+    const VALUED: [&str; 59] = [
         "--exlr8-round",
         "--kv-tokens",
         "--bench-nll-ab",
@@ -99,6 +99,8 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
         "--prefix-disk-gb",
         "--prefix-min",
         "--preload",
+        "--thinking-budget",
+        "--thinking-reserve",
     ];
     const FLAGS: [&str; 1] = ["--graphs"];
     let mut i = 1;

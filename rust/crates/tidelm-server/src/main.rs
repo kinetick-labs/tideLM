@@ -249,7 +249,7 @@ fn main() -> tidelm_engine::Result<()> {
     }
     // an unknown flag is an error: a test flag the server ignores (--keep-first once) loaded
     // every expert and ran the box out of memory
-    const VALUED: [&str; 33] = [
+    const VALUED: [&str; 35] = [
         "--swa-replay",
         "--copy-draft",
         "--bench-width",
@@ -283,6 +283,8 @@ fn main() -> tidelm_engine::Result<()> {
         "--prefix-disk-interval",
         "--prefix-disk-dedup",
         "--kv-tokens",
+        "--thinking-budget",
+        "--thinking-reserve",
     ];
     const FLAGS: [&str; 3] = ["--resident", "--graphs", "--thinking"];
     let mut i = 1;

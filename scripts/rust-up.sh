@@ -176,6 +176,11 @@ if [[ -n "${GLM_MODEL_DIR:-}" ]]; then
                --prefix-disk-gb "${GLM_PREFIX_DISK_GB:-20}" --prefix-min "${GLM_PREFIX_DISK_MIN:-256}")
         rw+=("${RUST_GLM_PREFIX_DIR:-$STATE/glm-prefix}")
     fi
+    # TIDELM_THINKING_BUDGET / TIDELM_THINKING_RESERVE (off unless set): TensorFold-style
+    # reasoning cap and answer reserve. A request's thinking_budget overrides the budget
+    # (0 or absent keeps the server's).
+    [[ -n "${TIDELM_THINKING_BUDGET:-}" ]] && args+=(--thinking-budget "$TIDELM_THINKING_BUDGET")
+    [[ -n "${TIDELM_THINKING_RESERVE:-}" ]] && args+=(--thinking-reserve "$TIDELM_THINKING_RESERVE")
     envs=(NCCL_PROTO=Simple GLM_REASONING_EFFORT="${GLM_REASONING_EFFORT:-medium}"
           GLM_DEFAULT_MAX_TOKENS="${GLM_DEFAULT_MAX_TOKENS:-4096}")
     # GLM-5.3-Flash's non-expert weights: GLM_FLASH_DENSE=fp8 (32 x 32 block scales, the default),
@@ -269,6 +274,9 @@ args=(--resident --graphs --model-dir "$MODEL_DIR" --served-model-name "${SERVED
       --prefix-cache "${DSV41_PREFIX_CACHE:-1}" --prefix-snapshots "${DSV41_PREFIX_SNAPSHOTS:-16}"
       --copy-draft "${RUST_COPY_DRAFT:-1}" --swa-replay "${DSV41_SWA_REPLAY:-1}")
 [[ -n "${RUST_KV_TOKENS:-}" ]] && args+=(--kv-tokens "$RUST_KV_TOKENS")
+# TIDELM_THINKING_BUDGET / TIDELM_THINKING_RESERVE (off unless set): same flags as GLM
+[[ -n "${TIDELM_THINKING_BUDGET:-}" ]] && args+=(--thinking-budget "$TIDELM_THINKING_BUDGET")
+[[ -n "${TIDELM_THINKING_RESERVE:-}" ]] && args+=(--thinking-reserve "$TIDELM_THINKING_RESERVE")
 if [[ "${SPEC:-1}" == 0 ]]; then args+=(--depth plain); else args+=(--depth "${RUST_DEPTH:-confidence}"); fi
 if [[ "${DSV41_HOT_READS:-1}" == 1 && "${DSV41_HOT_ASYNC:-1}" == 1 ]]; then
     args+=(--hot-ring "${DSV41_HOT_RING:-128}")

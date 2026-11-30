@@ -594,3 +594,21 @@ verifier still scores every id, so it costs draft speed, not correctness.
 The answers were not scored. The generation gate passed 5/6 outright; the sixth (HTML) wrote a
 complete 895-token page and stopped 5 tokens under the gate's 900-token floor
 (`gate-exl3-native4.json`, the boot above). The floor test catches collapse, not quality.
+
+
+## Thinking budget and reserve (opt-in)
+
+Off by default, so a boot without the flags is unchanged. TensorFold's semantics:
+
+- `--thinking-budget N` (or `TIDELM_THINKING_BUDGET` in `scripts/rust-up.sh`) caps reasoning
+  at N tokens. The Nth token is replaced by a newline, `</think>` and a blank line, then the
+  answer continues. A model that closes the block earlier is left alone. A request may send
+  `thinking_budget`; absent or 0 keeps the server's value.
+- `--thinking-reserve N` (or `TIDELM_THINKING_RESERVE`) keeps the client's `max_tokens` for the
+  answer when thinking is on. The server adds N to the reply limit, capped by the context
+  window. Reasoning shorter than N leaves the answer its full `max_tokens`; longer reasoning
+  counts against the total.
+- Usage includes `completion_tokens_details.reasoning_tokens`, through the closing think marker.
+
+A TensorFold-compatible prod profile is `TIDELM_THINKING_BUDGET=1024 TIDELM_THINKING_RESERVE=1024`.
+Inkling 2 has no think-end token: a positive budget is refused, the reserve is not applied.

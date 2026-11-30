@@ -9,7 +9,9 @@
 //! (tidelm_text::glm::GlmParser, server/glm_app.py).
 
 use serde_json::{json, Value};
-use tidelm_text::chat::{parse_completion, parse_tool_calls_tolerant, EOS, THINK_END, TOOL_CALLS_START};
+use tidelm_text::chat::{
+    parse_completion, parse_tool_calls_tolerant, EOS, THINK_END, TOOL_CALLS_START,
+};
 use tidelm_text::glm::{Channel, GlmIds, GlmParser};
 use tidelm_text::inkling::{InklingIds, InklingParser};
 use tidelm_text::Text;
@@ -37,7 +39,12 @@ fn held_suffix_len(text: &str, markers: &[&str]) -> usize {
     let mut best = 0;
     for m in markers {
         // proper prefixes of m, longest first, at its character boundaries
-        let ends: Vec<usize> = m.char_indices().map(|(i, _)| i).skip(1).filter(|&k| k <= text.len()).collect();
+        let ends: Vec<usize> = m
+            .char_indices()
+            .map(|(i, _)| i)
+            .skip(1)
+            .filter(|&k| k <= text.len())
+            .collect();
         if let Some(&k) = ends.iter().rev().find(|&&k| text.ends_with(&m[..k])) {
             best = best.max(k);
         }
@@ -48,7 +55,11 @@ fn held_suffix_len(text: &str, markers: &[&str]) -> usize {
 impl OutputRouter {
     pub fn new(thinking: bool, stops: Vec<String>) -> Self {
         OutputRouter {
-            phase: if thinking { Phase::Reasoning } else { Phase::Content },
+            phase: if thinking {
+                Phase::Reasoning
+            } else {
+                Phase::Content
+            },
             pending: String::new(),
             stops,
             reasoning: String::new(),
@@ -64,7 +75,9 @@ impl OutputRouter {
             Phase::Content => TOOL_CALLS_START,
             Phase::Tool => return Vec::new(),
         };
-        std::iter::once(first).chain(self.stops.iter().map(|s| s.as_str())).collect()
+        std::iter::once(first)
+            .chain(self.stops.iter().map(|s| s.as_str()))
+            .collect()
     }
 
     fn emit(&mut self, text: &str, out: &mut Vec<(Phase, String)>) {
@@ -147,7 +160,11 @@ impl OutputRouter {
             text.push_str(EOS);
         }
         let calls: Vec<(String, String)> = match parse_completion(&text, thinking) {
-            Ok(p) => p.tool_calls.iter().map(|c| (c.full_name(), c.arguments.clone())).collect(),
+            Ok(p) => p
+                .tool_calls
+                .iter()
+                .map(|c| (c.full_name(), c.arguments.clone()))
+                .collect(),
             Err(e) => {
                 let recovered = parse_tool_calls_tolerant(&text);
                 if recovered.is_empty() {
@@ -156,14 +173,19 @@ impl OutputRouter {
                     self.content.push_str(&raw);
                     return (Vec::new(), raw);
                 }
-                eprintln!("tool-call strict parse failed ({e}); recovered {} call(s) tolerantly", recovered.len());
+                eprintln!(
+                    "tool-call strict parse failed ({e}); recovered {} call(s) tolerantly",
+                    recovered.len()
+                );
                 recovered
             }
         };
         let calls = calls
             .into_iter()
-            .map(|(name, arguments)| json!({"id": format!("call_{}", hex24()), "type": "function",
-                                            "function": {"name": name, "arguments": arguments}}))
+            .map(|(name, arguments)| {
+                json!({"id": format!("call_{}", hex24()), "type": "function",
+                                            "function": {"name": name, "arguments": arguments}})
+            })
             .collect();
         (calls, String::new())
     }
@@ -181,7 +203,9 @@ pub struct Detok {
 impl Detok {
     pub fn push(&mut self, text: &Text, t: u32) -> String {
         self.ids.push(t);
-        let prev = text.decode(&self.ids[self.prefix..self.read]).unwrap_or_default();
+        let prev = text
+            .decode(&self.ids[self.prefix..self.read])
+            .unwrap_or_default();
         let full = text.decode(&self.ids[self.prefix..]).unwrap_or_default();
         if full.len() > prev.len() && !full.ends_with('\u{FFFD}') && full.starts_with(&prev) {
             let delta = full[prev.len()..].to_string();
@@ -196,9 +220,15 @@ impl Detok {
     /// The rest, even a partial character (the answer is over).
     pub fn flush(&mut self, text: &Text) -> String {
         let full = text.decode(&self.ids[self.prefix..]).unwrap_or_default();
-        let prev = text.decode(&self.ids[self.prefix..self.read]).unwrap_or_default();
+        let prev = text
+            .decode(&self.ids[self.prefix..self.read])
+            .unwrap_or_default();
         (self.prefix, self.read) = (self.ids.len(), self.ids.len());
-        if full.len() > prev.len() { full.get(prev.len()..).unwrap_or("").to_string() } else { String::new() }
+        if full.len() > prev.len() {
+            full.get(prev.len()..).unwrap_or("").to_string()
+        } else {
+            String::new()
+        }
     }
 }
 
@@ -232,7 +262,11 @@ pub struct GlmAnswer {
 
 impl GlmAnswer {
     pub fn new(ids: &GlmIds) -> Self {
-        GlmAnswer { parser: GlmParser::new(ids), stop: ids.stop.clone(), ended: false, n: 0 }
+        Self::with_stop(ids, ids.stop.clone())
+    }
+
+    pub fn with_stop(ids: &GlmIds, stop: Vec<u32>) -> Self {
+        GlmAnswer { parser: GlmParser::new(ids), stop, ended: false, n: 0 }
     }
 }
 
@@ -247,7 +281,11 @@ pub struct InklingAnswer {
 
 impl InklingAnswer {
     pub fn new(ids: &InklingIds) -> Self {
-        InklingAnswer { parser: InklingParser::new(ids), stop: ids.stop.clone(), ended: false, n: 0 }
+        Self::with_stop(ids, ids.stop.clone())
+    }
+
+    pub fn with_stop(ids: &InklingIds, stop: Vec<u32>) -> Self {
+        InklingAnswer { parser: InklingParser::new(ids), stop, ended: false, n: 0 }
     }
 }
 
@@ -259,14 +297,23 @@ impl Answer for InklingAnswer {
                 break;
             }
             self.n += 1;
-            out.extend(self.parser.feed(text, t).into_iter().map(|(c, s)| (phase(c), s)));
+            out.extend(
+                self.parser
+                    .feed(text, t)
+                    .into_iter()
+                    .map(|(c, s)| (phase(c), s)),
+            );
             self.ended = self.stop.contains(&t);
         }
         out
     }
 
     fn finish(&mut self, text: &Text) -> Vec<(Phase, String)> {
-        self.parser.finish(text).into_iter().map(|(c, s)| (phase(c), s)).collect()
+        self.parser
+            .finish(text)
+            .into_iter()
+            .map(|(c, s)| (phase(c), s))
+            .collect()
     }
 
     fn ended(&self) -> bool {
@@ -286,9 +333,14 @@ impl Answer for InklingAnswer {
     }
 
     fn tool_calls(&mut self, text: &Text, tools: Option<&Value>) -> (Vec<Value>, String) {
-        let calls = self.parser.tool_calls(text, tools).into_iter()
-            .map(|(name, arguments)| json!({"id": format!("call_{}", hex24()), "type": "function",
-                                            "function": {"name": name, "arguments": arguments}}))
+        let calls = self
+            .parser
+            .tool_calls(text, tools)
+            .into_iter()
+            .map(|(name, arguments)| {
+                json!({"id": format!("call_{}", hex24()), "type": "function",
+                                            "function": {"name": name, "arguments": arguments}})
+            })
             .collect();
         (calls, String::new())
     }
@@ -309,14 +361,23 @@ impl Answer for GlmAnswer {
                 break;
             }
             self.n += 1;
-            out.extend(self.parser.feed(text, t).into_iter().map(|(c, s)| (phase(c), s)));
+            out.extend(
+                self.parser
+                    .feed(text, t)
+                    .into_iter()
+                    .map(|(c, s)| (phase(c), s)),
+            );
             self.ended = self.stop.contains(&t);
         }
         out
     }
 
     fn finish(&mut self, text: &Text) -> Vec<(Phase, String)> {
-        self.parser.finish(text).into_iter().map(|(c, s)| (phase(c), s)).collect()
+        self.parser
+            .finish(text)
+            .into_iter()
+            .map(|(c, s)| (phase(c), s))
+            .collect()
     }
 
     fn ended(&self) -> bool {
@@ -336,9 +397,14 @@ impl Answer for GlmAnswer {
     }
 
     fn tool_calls(&mut self, text: &Text, tools: Option<&Value>) -> (Vec<Value>, String) {
-        let calls = self.parser.tool_calls(text, tools).into_iter()
-            .map(|(name, arguments)| json!({"id": format!("call_{}", hex24()), "type": "function",
-                                            "function": {"name": name, "arguments": arguments}}))
+        let calls = self
+            .parser
+            .tool_calls(text, tools)
+            .into_iter()
+            .map(|(name, arguments)| {
+                json!({"id": format!("call_{}", hex24()), "type": "function",
+                                            "function": {"name": name, "arguments": arguments}})
+            })
             .collect();
         (calls, String::new())
     }
@@ -357,7 +423,14 @@ pub struct DsAnswer {
 
 impl DsAnswer {
     pub fn new(thinking: bool, stops: Vec<String>, eos: u32) -> Self {
-        DsAnswer { router: OutputRouter::new(thinking, stops), detok: Detok::default(), eos, thinking, hit_eos: false, n: 0 }
+        DsAnswer {
+            router: OutputRouter::new(thinking, stops),
+            detok: Detok::default(),
+            eos,
+            thinking,
+            hit_eos: false,
+            n: 0,
+        }
     }
 }
 
@@ -411,7 +484,12 @@ pub fn hex24() -> String {
     use std::hash::{BuildHasher, Hasher};
     let word = || {
         let mut h = RandomState::new().build_hasher();
-        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        h.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+        );
         h.finish()
     };
     format!("{:016x}{:016x}", word(), word())[..24].to_string()
@@ -432,25 +510,46 @@ mod tests {
         let mut r = OutputRouter::new(false, vec![]);
         let call = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"x\" string=\"true\">1</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
         let out = run(&mut r, &["Let me look", " that up.\n", "\n", call]);
-        assert_eq!(out, vec![(Phase::Content, "Let me look".into()), (Phase::Content, " that up.".into())]);
+        assert_eq!(
+            out,
+            vec![
+                (Phase::Content, "Let me look".into()),
+                (Phase::Content, " that up.".into())
+            ]
+        );
         assert_eq!(r.content, "Let me look that up.");
         assert_eq!(r.tool_text, format!("\n\n{call}"));
         let (calls, raw) = r.tool_calls(false);
         assert!(raw.is_empty());
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0]["function"], json!({"name": "f", "arguments": "{\"x\": \"1\"}"}));
-        assert!(calls[0]["id"].as_str().unwrap().starts_with("call_") && calls[0]["id"].as_str().unwrap().len() == 29);
+        assert_eq!(
+            calls[0]["function"],
+            json!({"name": "f", "arguments": "{\"x\": \"1\"}"})
+        );
+        assert!(
+            calls[0]["id"].as_str().unwrap().starts_with("call_")
+                && calls[0]["id"].as_str().unwrap().len() == 29
+        );
     }
 
     #[test]
     fn reasoning_ends_at_think_end_and_stops_cut_both_phases() {
         let mut r = OutputRouter::new(true, vec!["STOP".into()]);
         let out = run(&mut r, &["thinking </th", "ink>answer ST", "OP never"]);
-        assert_eq!(out, vec![(Phase::Reasoning, "thinking ".into()), (Phase::Content, "answer ".into())]);
+        assert_eq!(
+            out,
+            vec![
+                (Phase::Reasoning, "thinking ".into()),
+                (Phase::Content, "answer ".into())
+            ]
+        );
         assert!(r.stopped);
         let mut r = OutputRouter::new(true, vec!["halt".into()]);
         run(&mut r, &["a hal", "t b"]);
-        assert_eq!((r.reasoning.as_str(), r.content.as_str(), r.stopped), ("a ", "", true));
+        assert_eq!(
+            (r.reasoning.as_str(), r.content.as_str(), r.stopped),
+            ("a ", "", true)
+        );
     }
 
     #[test]
@@ -459,7 +558,10 @@ mod tests {
         assert_eq!(r.feed("x\n\n<｜DS"), vec![(Phase::Content, "x".into())]);
         assert_eq!(r.feed("ok"), vec![(Phase::Content, "\n\n<｜DSok".into())]);
         // a multi-byte character split across the held part
-        assert_eq!(held_suffix_len("ab\n\n<｜", &[TOOL_CALLS_START]), "\n\n<｜".len());
+        assert_eq!(
+            held_suffix_len("ab\n\n<｜", &[TOOL_CALLS_START]),
+            "\n\n<｜".len()
+        );
     }
 
     #[test]

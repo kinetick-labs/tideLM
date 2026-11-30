@@ -124,6 +124,13 @@ extern "C" {
                            k: c_int, g: c_int, x_bf16: c_int, s: CudaStream);
     pub fn exl3m_dense_out(z: *const c_void, svh: *const c_void, out: *mut c_void, rows: c_int, n: c_int, sk: c_int,
                            g: c_int, out_bf16: c_int, out_stride: c_int, s: CudaStream);
+    /// int8 dense prefill (TIDELM_INT8_DENSE): exl3m_dense_rot to int8 rows + a scale a row (0 launched, 1 not
+    /// applicable)
+    pub fn exl3m_dense_rot8(x: *const c_void, x_stride: c_int, suh: *const c_void, out8: *mut c_void, rs: *mut c_void,
+                            rows: c_int, k: c_int, g: c_int, x_bf16: c_int, s: CudaStream) -> c_int;
+    /// int8 dense prefill: exl3m_dense_out over the int32 GEMM output scaled by rs[row] * ws
+    pub fn exl3m_dense_out8(z: *const c_void, rs: *const c_void, ws: f32, svh: *const c_void, out: *mut c_void,
+                            rows: c_int, n: c_int, g: c_int, out_bf16: c_int, out_stride: c_int, s: CudaStream) -> c_int;
     pub fn exl3m_down_combine_bf(z: *const c_void, pick: *const c_void, svh_d: *const c_void, wts: *const c_void,
                                  sh: *const c_void, y: *mut c_void, rows: c_int, p: c_int, d: c_int, sk: c_int, slots: c_int,
                                  e: c_int, s: CudaStream);

@@ -1928,6 +1928,53 @@ __global__ void __launch_bounds__(256) exl3_unpack8_kernel(const uint32_t* __res
     *reinterpret_cast<uint4*>(W + ((int64_t)kt * 16 + r) * N + c0 + cg * 8) = o;
 }
 
+// int8 dense prefill (TIDELM_INT8_DENSE): exl3_unpack8_kernel's values quantized to int8 at one scale a
+// codebook (q = rint(v * inv), |v| bounded by the codebook) and stored transposed, Wt [N][K] (K-major, the
+// int8 GEMM's TN operand). A block: 4 k tiles (64 k) x 128 columns; the int8 tile goes through shared
+// memory so each column's 64 k are one 64-byte run.
+__global__ void __launch_bounds__(256) exl3_unpack_i8t_kernel(const uint32_t* __restrict__ tr, int NT, int K, int bits,
+                                                              int cb, float inv, int8_t* __restrict__ Wt) {
+    pdl_enter();
+    __shared__ uint32_t sw[4][8 * 8 * 16];
+    __shared__ __align__(16) int8_t tq[128][80];
+    const int kt0 = blockIdx.x * 4, c0 = blockIdx.y * 128;
+    const int nw = 8 * bits;
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const uint32_t* src = tr + ((int64_t)(kt0 + t) * NT + c0 / 16) * nw;
+        for (int i = threadIdx.x; i < 8 * nw; i += blockDim.x) sw[t][i] = src[i];
+    }
+    __syncthreads();
+    const int r = threadIdx.x >> 4, cg = threadIdx.x & 15;
+    const int tl = cg >> 1, cb0 = (cg & 1) * 8;
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const uint32_t* base = sw[t] + tl * nw;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int col = cb0 + e;
+            const int j = (r & 1) | (((r >> 3) & 1) << 1) | ((col >> 3) << 2);
+            const int lane = ((col & 7) << 2) | ((r >> 1) & 3);
+            const int p = lane * 8 + j;
+            const int first = (p + 1) * bits - 16 + 32 * nw;
+            const int i0 = (first / 32) % nw, i1 = (i0 + 1) % nw;
+            const uint32_t off = (uint32_t)(first % 32);
+            const uint32_t w0 = base[i0], w1 = base[i1];
+            const uint32_t hi = off >= 16 ? w0 << (off - 16) : w0 >> (16 - off);
+            const uint32_t lo = off > 16 ? w1 >> (48 - off) : 0u;
+            const float v = __half2float(exl3_unpack_value((hi | lo) & 0xffffu, cb));
+            tq[cg * 8 + e][t * 16 + r] = (int8_t)__float2int_rn(fminf(fmaxf(v * inv, -127.f), 127.f));
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int i = threadIdx.x; i < 512; i += 256) {
+        const int n = i >> 2, part = i & 3;
+        *reinterpret_cast<uint4*>(Wt + (int64_t)(c0 + n) * K + kt0 * 16 + part * 16) =
+            *reinterpret_cast<const uint4*>(&tq[n][part * 16]);
+    }
+}
+
 // fp4_moe.build_routing's member codes for the EXL3 kernels: a block's pair p -> (p / K) * 32 +
 // p % K (row, pick), -1 kept; and the used blocks' count (block_slot >= 0 is a prefix).
 __global__ void member_codes_kernel(const int* __restrict__ pair, int n, int K, int* __restrict__ out) {
@@ -2501,6 +2548,14 @@ int glm_exl3_unpack_cb(void* stream, const void* trellis, int K, int N, int bits
     GRET;
 }
 
+// int8 dense prefill: the trellis to int8 Wt [N][K] at q = rint(v * inv); 1: not applicable
+int glm_exl3_unpack_i8t(void* stream, const void* trellis, int K, int N, int bits, int cb, float inv, void* wt) {
+    if (K % 64 || N % 128 || cb < 2 || cb > 6 || bits > 16 || ((uintptr_t)wt & 15)) return 1;
+    pdl_launch(exl3_unpack_i8t_kernel, dim3(K / 64, N / 128), 256, 0, GST, static_cast<const uint32_t*>(trellis), N / 16, K,
+               bits, cb, inv, static_cast<int8_t*>(wt));
+    GRET;
+}
+
 int glm_exl3_unpack(void* stream, const void* trellis, int K, int N, int bits, void* w) {
     return glm_exl3_unpack_cb(stream, trellis, K, N, bits, 2, w);
 }
@@ -2698,6 +2753,65 @@ extern "C" int glm_gemm_f16f32_tuned(void* handle, int m, int n, int k, const vo
     const LtPick& p = it->second;
     if (!p.lt) return 1;
     return cublasLtMatmul(g_lt, p.op, &one, w, p.A, x, p.B, &zero, y, p.C, y, p.C, &p.algo, nullptr, 0, st) ==
+                   CUBLAS_STATUS_SUCCESS
+               ? 0
+               : 1;
+}
+
+// ------------------------------------------------------------------ int8 dense prefill GEMM (TIDELM_INT8_DENSE)
+// z[m][n] int32 = x8[m][k] int8 . Wt[n][k]^T int8 (both K-major: cuBLASLt's TN int8 layout), IMMA through
+// cublasLt with no workspace, the heuristic's first algorithm, cached a shape. Returns 0 on success, else
+// nonzero (the caller then runs the fp16 path from the start).
+namespace {
+struct LtI8 {
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatrixLayout_t A = nullptr, B = nullptr, C = nullptr;
+    cublasLtMatmulAlgo_t algo{};
+    bool ok = false;
+};
+std::mutex g_i8_mu;
+std::map<std::tuple<int, int, int>, LtI8> g_i8;
+}  // namespace
+
+extern "C" int glm_gemm_i8i32(void* handle, int m, int n, int k, const void* x8, const void* wt, void* z) {
+    cublasHandle_t h = static_cast<cublasHandle_t>(handle);
+    cudaStream_t st = nullptr;
+    if (cublasGetStream(h, &st) != CUBLAS_STATUS_SUCCESS) return 1;
+    std::lock_guard<std::mutex> lock(g_i8_mu);
+    auto key = std::make_tuple(m, n, k);
+    auto it = g_i8.find(key);
+    if (it == g_i8.end()) {
+        LtI8 p;
+        bool ok = g_lt || cublasLtCreate(&g_lt) == CUBLAS_STATUS_SUCCESS;
+        ok = ok && cublasLtMatmulDescCreate(&p.op, CUBLAS_COMPUTE_32I, CUDA_R_32I) == CUBLAS_STATUS_SUCCESS;
+        const cublasOperation_t T = CUBLAS_OP_T;
+        ok = ok && cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSA, &T, sizeof(T)) == CUBLAS_STATUS_SUCCESS;
+        ok = ok && cublasLtMatrixLayoutCreate(&p.A, CUDA_R_8I, k, n, k) == CUBLAS_STATUS_SUCCESS;
+        ok = ok && cublasLtMatrixLayoutCreate(&p.B, CUDA_R_8I, k, m, k) == CUBLAS_STATUS_SUCCESS;
+        ok = ok && cublasLtMatrixLayoutCreate(&p.C, CUDA_R_32I, n, m, n) == CUBLAS_STATUS_SUCCESS;
+        if (ok) {
+            cublasLtMatmulPreference_t pr = nullptr;
+            size_t wss = 0;
+            cublasLtMatmulHeuristicResult_t res[1];
+            int nres = 0;
+            ok = cublasLtMatmulPreferenceCreate(&pr) == CUBLAS_STATUS_SUCCESS &&
+                 cublasLtMatmulPreferenceSetAttribute(pr, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wss, sizeof(wss)) ==
+                     CUBLAS_STATUS_SUCCESS &&
+                 cublasLtMatmulAlgoGetHeuristic(g_lt, p.op, p.A, p.B, p.C, p.C, pr, 1, res, &nres) == CUBLAS_STATUS_SUCCESS &&
+                 nres > 0;
+            if (ok) p.algo = res[0].algo;
+            if (pr) cublasLtMatmulPreferenceDestroy(pr);
+        }
+        p.ok = ok;
+        static int log = -1;
+        if (log < 0) { const char* v = getenv("TIDELM_GEMM_TUNE_LOG"); log = v && v[0] == '1'; }
+        if (log || !ok) fprintf(stderr, "int8 gemm m %d n %d k %d: %s\n", m, n, k, ok ? "cublasLt IMMA" : "UNSUPPORTED (fp16 kept)");
+        it = g_i8.emplace(key, p).first;
+    }
+    if (!it->second.ok) return 1;
+    const int32_t one = 1, zero = 0;
+    const LtI8& p = it->second;
+    return cublasLtMatmul(g_lt, p.op, &one, wt, p.A, x8, p.B, &zero, z, p.C, z, p.C, &p.algo, nullptr, 0, st) ==
                    CUBLAS_STATUS_SUCCESS
                ? 0
                : 1;

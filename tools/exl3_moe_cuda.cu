@@ -15,6 +15,7 @@
 //   down    : Zd = Xd @ W_q(down) then rotate * svh_d and the top-k weighted combine
 // Every shape is static and data-independent: no host sync, so this is CUDA-graph capturable.
 
+#include <type_traits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -1182,16 +1183,19 @@ __device__ __forceinline__ void rot128_xs(float (&v)[4], const float (&x)[4], co
 // [x_stride]) and the expert's input sides S0 / S1: rot_in4w's arithmetic per element (x * suh,
 // fwht128, * HAD_SCALE, fp16), so the same fp16 A operands; the rot_in pass and its P x K x 2 fp16
 // writes go away.
-template <int CB, int K2, int NS, int AX, int NB_STRIDE, bool F8 = false, bool ROT = false>
+// NMB (1..FAT_MB): the live 16-row m-blocks, a compile-time count (MiaAI-Lab 0053 / 0066's NB_ tails): the
+// tail blocks' A rows are not staged and their ldmatrix / mma slots are not emitted, nor branched over.
+template <int CB, int K2, int NS, int AX, int NB_STRIDE, int NMB, bool F8 = false, bool ROT = false>
 __device__ __forceinline__ void fat_tiles(const uint32_t* __restrict__ T0, const uint32_t* __restrict__ T1,
                                           int NTILES, int KT, int nb0, const half* __restrict__ X0,
-                                          const half* __restrict__ X1, int K, const int* rows_sh, int nmb, int warp,
-                                          int lane, unsigned char* smem, float (&acc)[NS][FAT_MB][2][4],
+                                          const half* __restrict__ X1, int K, const int* rows_sh, int warp,
+                                          int lane, unsigned char* smem, float (&acc)[NS][NMB][2][4],
                                           const __nv_bfloat16* __restrict__ XR = nullptr, int x_stride = 0,
                                           const half* __restrict__ S0 = nullptr, const half* __restrict__ S1 = nullptr,
                                           int slots = 1) {
     constexpr int TW = Fmt<K2>::TW, LW = Fmt<K2>::LW;
-    constexpr int A_ROWS = FAT_MB * 16;
+    constexpr int A_ROWS = FAT_MB * 16;                         // the stage layout's rows (all of them, live or not)
+    static_assert(NMB >= 1 && NMB <= FAT_MB, "1..FAT_MB live m-blocks");
     if constexpr (F8) {
         // e4m3 A rows: a stage is one k32 step, AX x A_ROWS rows of 32 bytes at stride FAT8_RS
         constexpr int A_STAGE8 = AX * A_ROWS * FAT8_RS;         // bytes a stage
@@ -1209,10 +1213,12 @@ __device__ __forceinline__ void fat_tiles(const uint32_t* __restrict__ T0, const
         const int ktiles = KT / 2;
         auto load_stage = [&](int stage, int kt) {
             unsigned char* sa = sh_a + stage * A_STAGE8;
+            constexpr int LIVE8 = AX * NMB * 16 * 2;            // the live m-blocks' chunks
 #pragma unroll
-            for (int i = 0; i < A_CHUNKS8 / FAT_THREADS; ++i) {
+            for (int i = 0; i < (LIVE8 + FAT_THREADS - 1) / FAT_THREADS; ++i) {
                 const int c = i * FAT_THREADS + tid;
-                const int x = c / (A_ROWS * 2), rc = c % (A_ROWS * 2);
+                if ((LIVE8 % FAT_THREADS) != 0 && c >= LIVE8) break;
+                const int x = c / (NMB * 16 * 2), rc = c % (NMB * 16 * 2);
                 const int row = rc >> 1, chunk = rc & 1;
                 const int r = rows_sh[row];
                 const uint8_t* src = (x ? Y1 : Y0) + (size_t)(r < 0 ? 0 : r) * K + kt * 32 + chunk * 16;
@@ -1267,17 +1273,15 @@ __device__ __forceinline__ void fat_tiles(const uint32_t* __restrict__ T0, const
                     b8[s][nb][1] = pk_e4m3(fb[1][s][nb][0], fb[1][s][nb][1]);
                 }
 #pragma unroll
-            for (int mb = 0; mb < FAT_MB; ++mb) {
-                if (mb < nmb) {
-                    const int row = mb * 16 + a_row;
-                    uint32_t a[AX][4];
+            for (int mb = 0; mb < NMB; ++mb) {
+                const int row = mb * 16 + a_row;
+                uint32_t a[AX][4];
 #pragma unroll
-                    for (int x = 0; x < AX; ++x) ldsm_x4_a(a[x], sa + (x * A_ROWS + row) * FAT8_RS + a_hi * 16);
+                for (int x = 0; x < AX; ++x) ldsm_x4_a(a[x], sa + (x * A_ROWS + row) * FAT8_RS + a_hi * 16);
 #pragma unroll
-                    for (int s = 0; s < NS; ++s) {
-                        mma_e4m3(acc[s][mb][0], a[AX == 1 ? 0 : s], b8[s][0]);
-                        mma_e4m3(acc[s][mb][1], a[AX == 1 ? 0 : s], b8[s][1]);
-                    }
+                for (int s = 0; s < NS; ++s) {
+                    mma_e4m3(acc[s][mb][0], a[AX == 1 ? 0 : s], b8[s][0]);
+                    mma_e4m3(acc[s][mb][1], a[AX == 1 ? 0 : s], b8[s][1]);
                 }
             }
         }
@@ -1299,10 +1303,12 @@ __device__ __forceinline__ void fat_tiles(const uint32_t* __restrict__ T0, const
     static_assert(!ROT || (AX == 2 && NS == 2 && NB_STRIDE == 0 && FAT_STAGES * FAT_TILE_K == 128), "ROT: gate / up, a 128-block = the ring");
     auto load_stage = [&](int stage, int kt) {
         half* sa = sh_a + stage * A_STAGE;
+        constexpr int A_LIVE = AX * NMB * 16 * 4;               // the live m-blocks' chunks: dead blocks are not staged
 #pragma unroll
-        for (int i = 0; i < (ROT ? 0 : A_CHUNKS / FAT_THREADS); ++i) {
+        for (int i = 0; i < (ROT ? 0 : (A_LIVE + FAT_THREADS - 1) / FAT_THREADS); ++i) {
             const int c = i * FAT_THREADS + tid;
-            const int x = c / (A_ROWS * 4), rc = c % (A_ROWS * 4);
+            if ((A_LIVE % FAT_THREADS) != 0 && c >= A_LIVE) break;
+            const int x = c / (NMB * 16 * 4), rc = c % (NMB * 16 * 4);
             const int row = rc >> 2, chunk = rc & 3;
             const int r = rows_sh[row];                         // a dead row stages row 0: not stored
             const half* src = (x ? X1 : X0) + (size_t)(r < 0 ? 0 : r) * K + kt * FAT_TILE_K + chunk * 8;
@@ -1339,7 +1345,7 @@ __device__ __forceinline__ void fat_tiles(const uint32_t* __restrict__ T0, const
                 ld4f<half>(S1 + kb + 4 * lane, s1v);
                 const int stg = lane >> 3, c = 4 * (lane & 7), ch = c >> 3, off = c & 7;
 #pragma unroll 2
-                for (int row = warp; row < nmb * 16; row += FAT_WARPS) {
+                for (int row = warp; row < NMB * 16; row += FAT_WARPS) {
                     const int r = rows_sh[row];
                     half* d0 = sh_a + stg * A_STAGE + row * FAT_TILE_K + fat_swz(row, ch) * 8 + off;
                     half* d1 = d0 + A_ROWS * FAT_TILE_K;
@@ -1379,17 +1385,15 @@ __device__ __forceinline__ void fat_tiles(const uint32_t* __restrict__ T0, const
             }
             const int chunk = j * 2 + a_hi;
 #pragma unroll
-            for (int mb = 0; mb < FAT_MB; ++mb) {
-                if (mb < nmb) {
-                    const int row = mb * 16 + a_row;
-                    uint32_t a[AX][4];
+            for (int mb = 0; mb < NMB; ++mb) {
+                const int row = mb * 16 + a_row;
+                uint32_t a[AX][4];
 #pragma unroll
-                    for (int x = 0; x < AX; ++x) ldsm_x4_a(a[x], sa + (x * A_ROWS + row) * FAT_TILE_K + fat_swz(row, chunk) * 8);
+                for (int x = 0; x < AX; ++x) ldsm_x4_a(a[x], sa + (x * A_ROWS + row) * FAT_TILE_K + fat_swz(row, chunk) * 8);
 #pragma unroll
-                    for (int s = 0; s < NS; ++s) {
-                        mma16816(acc[s][mb][0], a[AX == 1 ? 0 : s], fb[s][0]);
-                        mma16816(acc[s][mb][1], a[AX == 1 ? 0 : s], fb[s][1]);
-                    }
+                for (int s = 0; s < NS; ++s) {
+                    mma16816(acc[s][mb][0], a[AX == 1 ? 0 : s], fb[s][0]);
+                    mma16816(acc[s][mb][1], a[AX == 1 ? 0 : s], fb[s][1]);
                 }
             }
         }
@@ -1441,24 +1445,118 @@ __global__ void __launch_bounds__(FAT_THREADS, 2) prefill_fat_kernel(
     const int k2 = K2_0[e];
     if (NB_STRIDE == 0 && K2_1[e] != k2) __trap();              // gate and up of one expert share a width
 
-    float acc[NS][FAT_MB][2][4];
+    // One straight-line program per (width K2_, live m-blocks NMB): the block-uniform switches below pick it,
+    // so neither the k loop nor the epilogue branches on the live block count, and a tail block's
+    // accumulators are not allocated. The operands and each accumulation's k order are unchanged: same bits.
+    static_assert(FAT_MB == 4, "the live m-block switch below is FAT_MB's");
+    auto program = [&](auto k2c, auto nmbc) {
+        constexpr int K2_ = decltype(k2c)::value, NMB = decltype(nmbc)::value;
+        float acc[NS][NMB][2][4];
 #pragma unroll
-    for (int s = 0; s < NS; ++s)
+        for (int s = 0; s < NS; ++s)
 #pragma unroll
-        for (int m = 0; m < FAT_MB; ++m)
+            for (int m = 0; m < NMB; ++m)
 #pragma unroll
-            for (int h = 0; h < 2; ++h)
+                for (int h = 0; h < 2; ++h)
 #pragma unroll
-                for (int c = 0; c < 4; ++c) acc[s][m][h][c] = 0.f;
+                    for (int c = 0; c < 4; ++c) acc[s][m][h][c] = 0.f;
+        fat_tiles<CB, K2_, NS, AX, NB_STRIDE, NMB, F8, ROT>(T0, T1, NTILES, KT, nb0, X0, X1, K, rows_sh, warp, lane, fat_smem,
+                                                            acc, XR, x_stride, ROT ? SUH0 + (size_t)e * K : nullptr,
+                                                            ROT ? SUH1 + (size_t)e * K : nullptr, slots);
 
+        if constexpr (F8) {
+            // the e4m3 rows' scales (gate rows' in xs0, up rows' in xs1)
+#pragma unroll
+            for (int m = 0; m < NMB; ++m) {
+                const int r0 = rows_sh[m * 16 + g], r1 = rows_sh[m * 16 + g + 8];
+#pragma unroll
+                for (int s = 0; s < NS; ++s) {
+                    const float* xs = s ? xs1 : xs0;
+                    const float c0 = r0 >= 0 ? xs[r0] : 0.f, c1 = r1 >= 0 ? xs[r1] : 0.f;
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        acc[s][m][h][0] *= c0;
+                        acc[s][m][h][1] *= c0;
+                        acc[s][m][h][2] *= c1;
+                        acc[s][m][h][3] *= c1;
+                    }
+                }
+            }
+        }
+        if constexpr (EPI) {
+            static_assert(!EPI || (NS == 2 && NB_STRIDE == 0), "the fused epilogue is gate / up's");
+            __syncthreads();                                        // the pipeline's smem is reused
+            float* sh_c = reinterpret_cast<float*>(fat_smem);       // [16][2 * 128]
+            const int n0 = nb0 * 16;                                // the block's first column
+#pragma unroll
+            for (int m = 0; m < NMB; ++m) {
+#pragma unroll
+                for (int s = 0; s < NS; ++s)
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const int col = s * 128 + warp * 16 + h * 8 + 2 * t;
+                        *reinterpret_cast<float2*>(sh_c + g * 256 + col) = make_float2(acc[s][m][h][0], acc[s][m][h][1]);
+                        *reinterpret_cast<float2*>(sh_c + (g + 8) * 256 + col) = make_float2(acc[s][m][h][2], acc[s][m][h][3]);
+                    }
+                __syncthreads();
+#pragma unroll
+                for (int rr = 0; rr < 2; ++rr) {
+                    const int r = warp + rr * FAT_WARPS;            // row of the m-block
+                    const int p = rows_sh[m * 16 + r];
+                    if (p >= 0) {
+                        const int n = n0 + 4 * lane;
+                        const float4 gq = *reinterpret_cast<const float4*>(sh_c + r * 256 + 4 * lane);
+                        const float4 uq = *reinterpret_cast<const float4*>(sh_c + r * 256 + 128 + 4 * lane);
+                        float gv[4] = {gq.x, gq.y, gq.z, gq.w}, uv[4] = {uq.x, uq.y, uq.z, uq.w};
+                        fwht128(gv, lane);
+                        fwht128(uv, lane);
+                        float v[4];
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const float act = swiglu_act(gv[j], uv[j], __half2float(svh_g[(size_t)e * N + n + j]),
+                                                         __half2float(svh_u[(size_t)e * N + n + j]), limit);
+                            v[j] = __fmul_rn(act, __half2float(suh_d[(size_t)e * suh_d_stride + n + j]));
+                        }
+                        fwht128(v, lane);
+                        half* o = xd + (size_t)p * N + n;
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) o[j] = __float2half_rn(__fmul_rn(v[j], HAD_SCALE));
+                    }
+                }
+                __syncthreads();
+            }
+            return;
+        }
+#pragma unroll
+        for (int s = 0; s < NS; ++s) {
+            float* Zs = Z + (NB_STRIDE ? 0 : (size_t)s * P * N);
+#pragma unroll
+            for (int m = 0; m < NMB; ++m) {
+                const int r0 = rows_sh[m * 16 + g], r1 = rows_sh[m * 16 + g + 8];
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int col = (nb0 + s * NB_STRIDE + warp) * 16 + h * 8 + 2 * t;
+                    if (r0 >= 0)
+                        *reinterpret_cast<float2*>(Zs + (size_t)r0 * N + col) = make_float2(acc[s][m][h][0], acc[s][m][h][1]);
+                    if (r1 >= 0)
+                        *reinterpret_cast<float2*>(Zs + (size_t)r1 * N + col) = make_float2(acc[s][m][h][2], acc[s][m][h][3]);
+                }
+            }
+        }
+    };
+    auto by_rows = [&](auto k2c) {
+        switch (nmb) {
+            case 1: program(k2c, std::integral_constant<int, 1>{}); break;
+            case 2: program(k2c, std::integral_constant<int, 2>{}); break;
+            case 3: program(k2c, std::integral_constant<int, 3>{}); break;
+            default: program(k2c, std::integral_constant<int, 4>{}); break;
+        }
+    };
     switch (k2) {
 #define EXL3_FCASE(K2_)                                                                                         \
     case K2_:                                                                                                   \
         if constexpr (K2_ >= LO && K2_ <= HI)                                                                   \
-            fat_tiles<CB, K2_, NS, AX, NB_STRIDE, F8, ROT>(T0, T1, NTILES, KT, nb0, X0, X1, K, rows_sh, nmb, warp, \
-                                                      lane, fat_smem, acc, XR, x_stride,                        \
-                                                      ROT ? SUH0 + (size_t)e * K : nullptr,                     \
-                                                      ROT ? SUH1 + (size_t)e * K : nullptr, slots);             \
+            by_rows(std::integral_constant<int, K2_>{});                                                        \
         else                                                                                                    \
             __trap();                                                                                           \
         break;
@@ -1466,89 +1564,6 @@ __global__ void __launch_bounds__(FAT_THREADS, 2) prefill_fat_kernel(
 #undef EXL3_FCASE
         default:
             __trap();
-    }
-
-    if constexpr (F8) {
-        // the e4m3 rows' scales (gate rows' in xs0, up rows' in xs1)
-#pragma unroll
-        for (int m = 0; m < FAT_MB; ++m) {
-            if (m >= nmb) break;
-            const int r0 = rows_sh[m * 16 + g], r1 = rows_sh[m * 16 + g + 8];
-#pragma unroll
-            for (int s = 0; s < NS; ++s) {
-                const float* xs = s ? xs1 : xs0;
-                const float c0 = r0 >= 0 ? xs[r0] : 0.f, c1 = r1 >= 0 ? xs[r1] : 0.f;
-#pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                    acc[s][m][h][0] *= c0;
-                    acc[s][m][h][1] *= c0;
-                    acc[s][m][h][2] *= c1;
-                    acc[s][m][h][3] *= c1;
-                }
-            }
-        }
-    }
-    if constexpr (EPI) {
-        static_assert(!EPI || (NS == 2 && NB_STRIDE == 0), "the fused epilogue is gate / up's");
-        __syncthreads();                                        // the pipeline's smem is reused
-        float* sh_c = reinterpret_cast<float*>(fat_smem);       // [16][2 * 128]
-        const int n0 = nb0 * 16;                                // the block's first column
-#pragma unroll
-        for (int m = 0; m < FAT_MB; ++m) {
-            if (m >= nmb) break;
-#pragma unroll
-            for (int s = 0; s < NS; ++s)
-#pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                    const int col = s * 128 + warp * 16 + h * 8 + 2 * t;
-                    *reinterpret_cast<float2*>(sh_c + g * 256 + col) = make_float2(acc[s][m][h][0], acc[s][m][h][1]);
-                    *reinterpret_cast<float2*>(sh_c + (g + 8) * 256 + col) = make_float2(acc[s][m][h][2], acc[s][m][h][3]);
-                }
-            __syncthreads();
-#pragma unroll
-            for (int rr = 0; rr < 2; ++rr) {
-                const int r = warp + rr * FAT_WARPS;            // row of the m-block
-                const int p = rows_sh[m * 16 + r];
-                if (p >= 0) {
-                    const int n = n0 + 4 * lane;
-                    const float4 gq = *reinterpret_cast<const float4*>(sh_c + r * 256 + 4 * lane);
-                    const float4 uq = *reinterpret_cast<const float4*>(sh_c + r * 256 + 128 + 4 * lane);
-                    float gv[4] = {gq.x, gq.y, gq.z, gq.w}, uv[4] = {uq.x, uq.y, uq.z, uq.w};
-                    fwht128(gv, lane);
-                    fwht128(uv, lane);
-                    float v[4];
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const float act = swiglu_act(gv[j], uv[j], __half2float(svh_g[(size_t)e * N + n + j]),
-                                                     __half2float(svh_u[(size_t)e * N + n + j]), limit);
-                        v[j] = __fmul_rn(act, __half2float(suh_d[(size_t)e * suh_d_stride + n + j]));
-                    }
-                    fwht128(v, lane);
-                    half* o = xd + (size_t)p * N + n;
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) o[j] = __float2half_rn(__fmul_rn(v[j], HAD_SCALE));
-                }
-            }
-            __syncthreads();
-        }
-        return;
-    }
-#pragma unroll
-    for (int s = 0; s < NS; ++s) {
-        float* Zs = Z + (NB_STRIDE ? 0 : (size_t)s * P * N);
-#pragma unroll
-        for (int m = 0; m < FAT_MB; ++m) {
-            if (m >= nmb) break;
-            const int r0 = rows_sh[m * 16 + g], r1 = rows_sh[m * 16 + g + 8];
-#pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const int col = (nb0 + s * NB_STRIDE + warp) * 16 + h * 8 + 2 * t;
-                if (r0 >= 0)
-                    *reinterpret_cast<float2*>(Zs + (size_t)r0 * N + col) = make_float2(acc[s][m][h][0], acc[s][m][h][1]);
-                if (r1 >= 0)
-                    *reinterpret_cast<float2*>(Zs + (size_t)r1 * N + col) = make_float2(acc[s][m][h][2], acc[s][m][h][3]);
-            }
-        }
     }
 }
 

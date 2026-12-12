@@ -291,6 +291,15 @@ pub struct ServeOptions {
     /// the share of the engine's time a prefill takes beside decoding lanes (GLM_PREFILL_SHARE,
     /// 0.5: a part, then as long in decode rounds; 1: a round a part, the old turn)
     pub prefill_share: f64,
+    /// TIDELM_ADAPT_ASYNC_TTFT: the prefill->decode adaptation (adapt_prefill) leaves the time to the
+    /// first token. 0 off (the adaptation runs inline before begin_decode, as always). 1: it runs right
+    /// after the request's first token is out, before the first verify pass, the same engine calls in
+    /// the same order against the same state, so the stream is bit-exact. 2: after the first token too,
+    /// but with its newcomers loading in the background (adapt_background): no stall at all, the
+    /// newcomers routable a few passes later (the later tokens may differ).
+    pub adapt_async: u8,
+    /// TIDELM_ADAPT_LOG=1: a log line a prefill adaptation (swaps, host seconds, inline or deferred)
+    pub adapt_log: bool,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -495,6 +504,8 @@ pub struct Server {
     /// lanes by last use, oldest first: a prompt that matches none better takes the oldest
     lru: Vec<usize>,
     done: Vec<Finished>,
+    /// TIDELM_ADAPT_ASYNC_TTFT: a prefill's adaptation not yet run (see flush_prefill_adapt)
+    adapt_owed: bool,
 }
 
 impl Server {
@@ -504,7 +515,7 @@ impl Server {
             .and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
         let lanes = eng.lanes();
         Server { eng, opt, cal, stats: Stats::default(), store: None, ds_history: None, conv_votes: HashMap::new(), conv_seq: 0, sampling: vec![None; lanes], log, round_log,
-                 runs: (0..lanes).map(|_| None).collect(), queue: VecDeque::new(), held: None, decode_owed: 0.0, saved_for: None, lru: (0..lanes).collect(), done: vec![] }
+                 runs: (0..lanes).map(|_| None).collect(), queue: VecDeque::new(), held: None, decode_owed: 0.0, saved_for: None, lru: (0..lanes).collect(), done: vec![], adapt_owed: false }
     }
 
     fn log_json(&mut self, v: serde_json::Value) {
@@ -734,6 +745,7 @@ impl Server {
     /// generate's start for a request in `lane`: the prompt's reuse of the lane's sequence or the
     /// disk store, then its prefill (whole, or in parts beside decoding lanes), the first anchor.
     fn start(&mut self, lane: usize, mut job: Job) -> Result<()> {
+        self.flush_prefill_adapt(false)?;
         let g = Generation { admitted: Some(Instant::now()), ..Default::default() };
         self.log_json(serde_json::json!({"prompt": job.prompt}));
         let prompt = job.prompt.clone();
@@ -898,14 +910,53 @@ impl Server {
         }
         self.eng.res.demand_tokens += suffix.len() as u64;
         if opt.adapt && !adapted {
-            self.eng.adapt(opt.adapt_prefill)?;
+            self.prefill_adapt()?;
         }
         self.begin_decode(run, &first)
+    }
+
+    /// A prefill's adaptation: inline (adapt_async 0), or owed until the request's first token is out
+    /// (flush_prefill_adapt, called by the round and before any other engine work).
+    fn prefill_adapt(&mut self) -> Result<()> {
+        if self.opt.adapt_async == 0 {
+            let t0 = Instant::now();
+            let n = self.eng.adapt(self.opt.adapt_prefill)?;
+            if self.opt.adapt_log {
+                (self.log)(&format!("[adapt] prefill: {n} swaps, {:.3} s, inline (in the time to first token)", t0.elapsed().as_secs_f64()));
+            }
+        } else {
+            self.adapt_owed = true;
+        }
+        Ok(())
+    }
+
+    /// The owed prefill adaptation (TIDELM_ADAPT_ASYNC_TTFT), run now: `first_out` once the first
+    /// token of the request it belongs to has been sent. Anything else that touches the engine first
+    /// (another start, a part, a decode adaptation) flushes it with `false`: the engine calls then
+    /// keep the order they have inline, and mode 1's stream stays bit-exact.
+    fn flush_prefill_adapt(&mut self, first_out: bool) -> Result<()> {
+        if !self.adapt_owed {
+            return Ok(());
+        }
+        self.adapt_owed = false;
+        let t0 = Instant::now();
+        let n = if self.opt.adapt_async >= 2 {
+            self.eng.adapt_background(self.opt.adapt_prefill)?
+        } else {
+            self.eng.adapt(self.opt.adapt_prefill)?
+        };
+        if self.opt.adapt_log {
+            (self.log)(&format!("[adapt] prefill: {n} swaps, {:.3} s, deferred{} ({})", t0.elapsed().as_secs_f64(),
+                                if self.opt.adapt_async >= 2 { " background" } else { "" },
+                                if first_out { "after the first token" } else { "before other engine work" }));
+        }
+        Ok(())
     }
 
     /// The next part of a prompt prefilling beside decoding lanes (its last through forward,
     /// which ends its prefill as start's would), when the pool can take it.
     fn prefill_part(&mut self, lane: usize) -> Result<()> {
+        self.flush_prefill_adapt(false)?;
         if self.runs[lane].as_ref().unwrap().cancelled {
             // its rows so far stay the lane's prefix; a prompt not all there is not saved
             let run = self.runs[lane].take().unwrap();
@@ -929,7 +980,7 @@ impl Server {
         let first = self.eng.forward(&suffix[c0..], depth > 0)?;
         self.eng.res.demand_tokens += suffix.len() as u64;
         if self.opt.adapt {
-            self.eng.adapt(self.opt.adapt_prefill)?;
+            self.prefill_adapt()?;
         }
         let mut run = self.runs[lane].take().unwrap();
         run.part = None;
@@ -1156,6 +1207,7 @@ impl Server {
                 }
             }
             if opt.adapt && opt.adapt_every > 0 && r.out.len() >= r.next_adapt {
+                self.flush_prefill_adapt(false)?;
                 // the newcomers load while the pair decodes (in line this stopped the GPU ~166 ms)
                 self.eng.adapt_background(opt.adapt_decode)?;
                 r.next_adapt += opt.adapt_every;
@@ -1195,6 +1247,8 @@ impl Server {
             }
             runs.push(r);
         }
+        // the first tokens are out: the prefill's adaptation (TIDELM_ADAPT_ASYNC_TTFT), before the verify pass
+        self.flush_prefill_adapt(true)?;
         if runs.is_empty() {
             return Ok(());
         }

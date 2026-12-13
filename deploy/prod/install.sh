@@ -21,5 +21,7 @@ systemctl --user daemon-reload
  [[ -x "$TIDELM_PROD_REPO/scripts/tide.sh" ]] || echo "WARNING: TIDELM_PROD_REPO=$TIDELM_PROD_REPO has no scripts/tide.sh"
  grep -q TIDELM_THINKING_BUDGET "$TIDELM_PROD_REPO/scripts/rust-up.sh" 2>/dev/null || echo "WARNING: $TIDELM_PROD_REPO/scripts/rust-up.sh does not forward the thinking budget"
  grep -q TIDELM_ADAPT_ASYNC_TTFT "$TIDELM_PROD_REPO/scripts/rust-up.sh" 2>/dev/null || echo "WARNING: $TIDELM_PROD_REPO/scripts/rust-up.sh does not forward TIDELM_ADAPT_ASYNC_TTFT (PR #14)"
- grep -q GLM_DRAFT_VOCAB_EXL3 "$TIDELM_PROD_REPO/scripts/rust-up.sh" 2>/dev/null || echo "WARNING: $TIDELM_PROD_REPO/scripts/rust-up.sh does not forward GLM_DRAFT_VOCAB_EXL3 (PR #17)")
+ grep -q GLM_DRAFT_VOCAB_EXL3 "$TIDELM_PROD_REPO/scripts/rust-up.sh" 2>/dev/null || echo "WARNING: $TIDELM_PROD_REPO/scripts/rust-up.sh does not forward GLM_DRAFT_VOCAB_EXL3 (PR #17)"
+ grep -q TIDELM_SHARED_PREFIX_KDA "$TIDELM_PROD_REPO/scripts/rust-up.sh" 2>/dev/null || echo "WARNING: $TIDELM_PROD_REPO/scripts/rust-up.sh does not forward TIDELM_SHARED_PREFIX_KDA (PR #19)"
+ [[ "${TIDELM_SHARED_PREFIX_KDA:-0}" != 1 || -z "${TIDELM_PREFIX_CACHE_DIR:-}" ]] || mkdir -p "$TIDELM_PREFIX_CACHE_DIR")
 echo "installed (not started, not enabled). Switch: $here/switch-to-tidelm.sh"

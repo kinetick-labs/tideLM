@@ -401,6 +401,9 @@ struct Run {
     cancelled: bool,
     /// prefilling beside decoding lanes: the suffix and the rows of it done
     part: Option<(Vec<u32>, usize)>,
+    /// TIDELM_SHARED_PREFIX_KDA: the positions the prefill still stops at to save the prefix to the
+    /// disk store (prefix::cut_points), ascending; empty off
+    cuts: Vec<usize>,
     stats: Stats,
     /// at admission: the engine's residency counters (the request line), and its lane's routing
     /// counts at admission and at the prefill's end (Engine::lane_miss: DS's prune_miss_request)
@@ -506,6 +509,11 @@ pub struct Server {
     done: Vec<Finished>,
     /// TIDELM_ADAPT_ASYNC_TTFT: a prefill's adaptation not yet run (see flush_prefill_adapt)
     adapt_owed: bool,
+    /// TIDELM_SHARED_PREFIX_KDA's message-boundary cuts (prefix::cut_points): the <|user|> id, every
+    /// message's first id, and the cuts a prompt takes at most (TIDELM_PREFIX_CUTS; 0 or no store: none)
+    pub cut_user: Option<u32>,
+    pub cut_ids: Vec<u32>,
+    pub max_cuts: usize,
 }
 
 impl Server {
@@ -515,7 +523,8 @@ impl Server {
             .and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
         let lanes = eng.lanes();
         Server { eng, opt, cal, stats: Stats::default(), store: None, ds_history: None, conv_votes: HashMap::new(), conv_seq: 0, sampling: vec![None; lanes], log, round_log,
-                 runs: (0..lanes).map(|_| None).collect(), queue: VecDeque::new(), held: None, decode_owed: 0.0, saved_for: None, lru: (0..lanes).collect(), done: vec![], adapt_owed: false }
+                 runs: (0..lanes).map(|_| None).collect(), queue: VecDeque::new(), held: None, decode_owed: 0.0, saved_for: None, lru: (0..lanes).collect(), done: vec![], adapt_owed: false,
+                 cut_user: None, cut_ids: vec![], max_cuts: 0 }
     }
 
     fn log_json(&mut self, v: serde_json::Value) {
@@ -780,17 +789,26 @@ impl Server {
         // sequence do not share (position, grid, patches)
         let keys: Vec<u128> = job.images.iter().map(crate::flash_image::image_key).collect();
         common = common.min(self.eng.image_floor(lane, &job.images, &keys));
-        // the disk store's deepest saved prefix, when it gains enough over the lane's (not with KDA:
-        // the store holds KV rows, not the linear-attention state)
+        // the disk store's deepest saved prefix, when it gains enough over the lane's
         // Inkling 2: a restore ends at a saved segment's end with the rings as they were there, so the
-        // prefill goes on from exactly that position
+        // prefill goes on from exactly that position. GLM-5.3-Flash likewise, its segments ending with
+        // the KDA state (the store is on for it only with TIDELM_SHARED_PREFIX_KDA=1: glm_main): any
+        // lane's request restores a prefix another lane, or another conversation, saved
         let mut restored = false;
-        if let Some(store) = self.store.as_mut().filter(|_| !self.eng.cfg.is_flash()) {
+        if let Some(store) = self.store.as_mut() {
             // images count by their keys (store_tokens); a restore never ends inside one (a segment
             // ends where a saved prompt's did, past its images, so this does not happen in practice)
             let skey = store_tokens(&prompt, &job.images, &keys);
             let inside = |end: usize| job.images.iter().any(|im| im.start < end && im.start + crate::flash_image::image_rows(im) > end);
-            if let Some((chain, end)) = store.plan_restore(&skey, common).filter(|&(_, end)| !inside(end)) {
+            // GLM-5.3-Flash: what the lane itself reaches is where its KDA state can go back to (its last
+            // pass, its prompt-end snapshot), not its token match; the store's prefix must beat that
+            let have = if self.eng.cfg.is_flash() {
+                let k = common.saturating_sub(1);
+                if self.eng.can_rewind(k) { k } else { self.eng.restore_point(lane, k) }
+            } else {
+                common
+            };
+            if let Some((chain, end)) = store.plan_restore(&skey, have).filter(|&(_, end)| !inside(end)) {
                 let c: Vec<(u64, usize, usize, String)> = chain.iter().map(|s| (s.id, s.start, s.end, s.hash.clone())).collect();
                 let ids: Vec<u64> = chain.iter().map(|s| s.id).collect();
                 let bad = chain.last().unwrap().id;
@@ -801,10 +819,10 @@ impl Server {
                     let store = self.store.as_mut().unwrap();
                     store.touch(&ids);
                     store.save_index()?;
-                    (self.log)(&format!("[prefix] restored [{common}, {end}) from {} segment(s) in {:.2} s", ids.len(),
+                    (self.log)(&format!("[prefix] restored [{have}, {end}) from {} segment(s) in {:.2} s", ids.len(),
                                         t0.elapsed().as_secs_f64()));
                     common = end;
-                    restored = self.eng.cfg.is_inkling();
+                    restored = self.eng.cfg.is_inkling() || self.eng.cfg.is_flash();
                     // the lane's sequence is the restored one now, its images those wholly before end
                     let seq = job.images.iter().zip(&keys).filter(|(im, _)| im.start + crate::flash_image::image_rows(im) <= end)
                         .map(|(im, &k)| (im.start, crate::flash_image::image_rows(im), k)).collect();
@@ -851,10 +869,14 @@ impl Server {
         // the conversation's key (its opening): its votes accumulate at each of its requests' ends,
         // its continuations preload from them (GLM_PRELOAD)
         let conv = crate::prefix::conv_key(&prompt);
+        let cuts = self.cuts_for(&prompt, &job.images, &keys, keep);
+        if !cuts.is_empty() {
+            (self.log)(&format!("[prefix] request {}: prefill cuts at {cuts:?} (saved for other lanes and requests)", job.id));
+        }
         let mut run = Run {
             job, g, lane, rng: Pcg64::from_seed(0), greedy, temp, top_p, depth, anchor: 0, z_anchor: None, anchor_cands: None,
             lookup: None, copier: None, copied: 0, synced: 0, out: vec![], unlisted: 0.0, folded: 0, next_adapt: self.opt.adapt_every, rounds: 0,
-            cancelled: false, part: None, conv, prompt_vote: None, stats: Stats::default(), res0: self.eng.res.stats.clone(),
+            cancelled: false, part: None, cuts, conv, prompt_vote: None, stats: Stats::default(), res0: self.eng.res.stats.clone(),
             lane0: self.eng.lane_miss(lane)?, lane1: None, think: ThinkCtrl::inactive(),
         };
         run.think = ThinkCtrl::new(run.job.think_budget, run.job.think_close.clone(), run.job.think_end, run.job.answer_max);
@@ -885,7 +907,8 @@ impl Server {
         // at the next part instead of after the whole prompt: a whole 86K-token prefill (96 s) kept a
         // 28-token chat queued 93.5 s (2026-11-16). Alone, a part is the engine's chunk (one pass, as
         // the whole prefill took it); beside other requests, lane_chunk (prefill_part).
-        if suffix.len() > self.opt.lane_chunk.max(self.opt.two_pass) {
+        // a prompt with cuts prefills in parts too: prefill_part stops at each and saves it
+        if !run.cuts.is_empty() || suffix.len() > self.opt.lane_chunk.max(self.opt.two_pass) {
             run.part = Some((suffix, 0));
             self.runs[lane] = Some(run);
             return Ok(());
@@ -966,7 +989,13 @@ impl Server {
         let depth = self.runs[lane].as_ref().unwrap().depth;
         let others = !self.queue.is_empty() || self.runs.iter().enumerate().any(|(l, r)| l != lane && r.is_some());
         let size = if others { self.opt.lane_chunk } else { self.eng.opt.chunk.max(self.opt.lane_chunk) };
-        let n = size.max(HEAD_ROWS + 1).min(suffix.len() - c0);
+        let mut n = size.max(HEAD_ROWS + 1).min(suffix.len() - c0);
+        // a cut ends the part (cut_points keeps them more than HEAD_ROWS apart and from the end)
+        let here = self.eng.lane_pos(lane);
+        let cut = self.runs[lane].as_ref().unwrap().cuts.first().copied().filter(|&c| c > here + HEAD_ROWS && c < here + n);
+        if let Some(c) = cut {
+            n = c - here;
+        }
         let end = self.eng.lane_pos(lane) + n;
         if !self.make_room(lane, end, 0)? {
             return Ok(()); // waits for the decoding lanes to give chunks back
@@ -975,6 +1004,7 @@ impl Server {
         if c0 + n < suffix.len() && n > HEAD_ROWS {
             self.eng.forward_part(&suffix[c0..c0 + n], depth > 0, suffix[c0 + n])?;
             self.runs[lane].as_mut().unwrap().part = Some((suffix, c0 + n));
+            self.cut_save(lane)?;
             return Ok(());
         }
         let first = self.eng.forward(&suffix[c0..], depth > 0)?;
@@ -985,6 +1015,39 @@ impl Server {
         let mut run = self.runs[lane].take().unwrap();
         run.part = None;
         self.begin_decode(run, &first)
+    }
+
+    /// TIDELM_SHARED_PREFIX_KDA: the cuts a prompt's prefill stops at to save its prefix, past keep
+    /// (prefix::cut_points), those the store does not hold already and none inside an image.
+    fn cuts_for(&self, prompt: &[u32], images: &[tidelm_engine::vision::ImageIn], keys: &[u128], keep: usize) -> Vec<usize> {
+        let Some(store) = self.store.as_ref().filter(|_| self.eng.cfg.is_flash() && self.max_cuts > 0 && !self.cut_ids.is_empty()) else {
+            return vec![];
+        };
+        if crate::prefix::free_bytes(&store.dir) < 10_000_000_000 {
+            return vec![];
+        }
+        let skey = store_tokens(prompt, images, keys);
+        let gain = store.min_gain.max(HEAD_ROWS + 1);
+        let inside = |c: usize| images.iter().any(|im| im.start < c && im.start + crate::flash_image::image_rows(im) > c);
+        crate::prefix::cut_points(prompt, self.cut_user, &self.cut_ids, keep, gain, self.max_cuts).into_iter()
+            .filter(|&c| !inside(c) && !store.has_end(&skey, c)).collect()
+    }
+
+    /// After a prefill part of the selected lane: when it stopped at the run's next cut, the prompt's
+    /// prefix there (rows, KDA state, rings: the lane's working state) to the disk store.
+    fn cut_save(&mut self, lane: usize) -> Result<()> {
+        let here = self.eng.lane_pos(lane);
+        let run = self.runs[lane].as_mut().unwrap();
+        let at_cut = run.cuts.first() == Some(&here);
+        run.cuts.retain(|&c| c > here);
+        if !at_cut {
+            return Ok(());
+        }
+        let run = self.runs[lane].as_ref().unwrap();
+        let rkeys: Vec<u128> = run.job.images.iter().map(crate::flash_image::image_key).collect();
+        let key = store_tokens(&run.job.prompt, &run.job.images, &rkeys);
+        let prompt = run.job.prompt[..here].to_vec();
+        self.store_segment(&prompt, &key[..here])
     }
 
     /// After a prefill (the selected lane's, its argmaxes `first`): the first anchor, the kept
@@ -1130,20 +1193,37 @@ impl Server {
     /// selected lane's), when they are new enough to keep and the disks have room. `key`: the
     /// prompt as the store keys it (store_tokens: its images by their keys).
     fn disk_save(&mut self, prompt: &[u32], key: &[u32]) -> Result<()> {
+        if self.store.is_none() {
+            return Ok(());
+        }
+        if self.eng.tokens.len() < prompt.len() || self.eng.tokens[..prompt.len()] != *prompt || key.len() != prompt.len() {
+            return Ok(());
+        }
+        // Inkling 2 and GLM-5.3-Flash: a segment ends where the lane's snapshot is (near the prompt's
+        // end: its tail is that snapshot); no snapshot inside the prompt, nothing to save
+        let snap = if self.eng.cfg.is_inkling() {
+            Some(self.eng.ink_snapshot_pos(self.eng.lane))
+        } else if self.eng.cfg.is_flash() {
+            Some(self.eng.flash_snapshot_pos(self.eng.lane))
+        } else {
+            None
+        };
+        let key = match snap {
+            Some(Some(p)) if p <= prompt.len() => key[..p].to_vec(),
+            Some(_) => return Ok(()),
+            None => key.to_vec(),
+        };
+        self.store_segment(&prompt[..key.len()], &key)
+    }
+
+    /// A prefix the selected lane holds (prompt, and key: as the store keys it) saved past its
+    /// deepest saved prefix, when it is new enough to keep and the disks have room.
+    fn store_segment(&mut self, prompt: &[u32], key: &[u32]) -> Result<()> {
         let Some(store) = self.store.as_mut() else { return Ok(()) };
         if self.eng.tokens.len() < prompt.len() || self.eng.tokens[..prompt.len()] != *prompt || key.len() != prompt.len() {
             return Ok(());
         }
-        // Inkling 2: a segment ends where the lane's snapshot is (near the prompt's end: its tail is
-        // that snapshot); no snapshot inside the prompt, nothing to save
-        let prompt = if self.eng.cfg.is_inkling() {
-            match self.eng.ink_snapshot_pos(self.eng.lane).filter(|&p| p <= prompt.len()) {
-                Some(p) => &key[..p],
-                None => return Ok(()),
-            }
-        } else {
-            key
-        };
+        let prompt = key;
         if crate::prefix::free_bytes(&store.dir) < 10_000_000_000 {
             return Ok(());
         }

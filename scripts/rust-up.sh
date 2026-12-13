@@ -183,6 +183,19 @@ if [[ -n "${GLM_MODEL_DIR:-}" ]]; then
     [[ -n "${TIDELM_THINKING_RESERVE:-}" ]] && args+=(--thinking-reserve "$TIDELM_THINKING_RESERVE")
     envs=(NCCL_PROTO=Simple GLM_REASONING_EFFORT="${GLM_REASONING_EFFORT:-medium}"
           GLM_DEFAULT_MAX_TOKENS="${GLM_DEFAULT_MAX_TOKENS:-4096}")
+    # TIDELM_SHARED_PREFIX_KDA=1 (GLM-5.3-Flash, off unless set): the disk prefix store with the KDA
+    # state in each segment, shared by every lane and request; message-boundary cuts save the system /
+    # tools prefix mid-prefill (docs/shared-prefix-kda.md). Segments on disk only (O_DIRECT).
+    if [[ "${TIDELM_SHARED_PREFIX_KDA:-0}" == 1 ]]; then
+        pdir=${TIDELM_PREFIX_CACHE_DIR:-$STATE/glm-flash-prefix}
+        envs+=(TIDELM_SHARED_PREFIX_KDA=1 TIDELM_PREFIX_CACHE_DIR="$pdir"
+               TIDELM_PREFIX_CACHE_MAX_ENTRIES="${TIDELM_PREFIX_CACHE_MAX_ENTRIES:-8}"
+               TIDELM_PREFIX_CACHE_GB="${TIDELM_PREFIX_CACHE_GB:-16}"
+               TIDELM_PREFIX_CACHE_MIN="${TIDELM_PREFIX_CACHE_MIN:-512}"
+               TIDELM_PREFIX_CUTS="${TIDELM_PREFIX_CUTS:-2}"
+               TIDELM_PREFIX_STAGE_MB="${TIDELM_PREFIX_STAGE_MB:-16}")
+        rw+=("$pdir")
+    fi
     # GLM-5.3-Flash's non-expert weights: GLM_FLASH_DENSE=fp8 (32 x 32 block scales, the default),
     # bf16 (the checkpoint's) or exl3 (a checkpoint that quantises its own non-expert weights,
     # docs/glm-flash.md); it moves values, so the boot guard hashes it

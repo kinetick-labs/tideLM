@@ -23,6 +23,46 @@ use crate::Result;
 pub const ALIGN: usize = 4096;
 /// Staging for a segment's rows on their way to or from the file.
 pub const STAGE: usize = 64 << 20;
+
+/// The staging buffer's size: STAGE, or TIDELM_PREFIX_STAGE_MB (4..=64) MB. It is pinned host
+/// memory, which on GB10's unified memory comes out of MemAvailable like the GPU's own: the
+/// GLM-5.3-Flash shared prefix store (TIDELM_SHARED_PREFIX_KDA) can keep it small.
+pub fn stage_bytes() -> usize {
+    std::env::var("TIDELM_PREFIX_STAGE_MB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(STAGE, |mb| mb.clamp(4, 64) << 20)
+}
+
+/// TIDELM_SHARED_PREFIX_KDA's message-boundary cuts (TensorFold #2176): the positions inside a
+/// prompt where its prefill stops to save the prefix [0, cut) - rows and KDA state - so another
+/// request (another lane, another conversation) that shares it restores it instead of prefilling.
+/// A cut is at a message's first token (boundary: <|system|>, <|user|>, <|assistant|>,
+/// <|observation|>), so the prefix ends where a message did: the request-start cut, before the
+/// first user message (the system prompt and tool list every request of an agent repeats), then
+/// the last boundary before the prompt's end (the history a regenerate, an edit of the last
+/// message or a fork of the conversation shares). Each gains at least min_gain over have (the
+/// positions the lane already holds) and over the cut before it, and leaves min_gain to the
+/// prompt's end (where the prompt-end snapshot is saved anyway); at most max_cuts, ascending.
+pub fn cut_points(prompt: &[u32], user: Option<u32>, boundary: &[u32], have: usize, min_gain: usize, max_cuts: usize) -> Vec<usize> {
+    let n = prompt.len();
+    let ok = |c: usize| c >= have + min_gain && c + min_gain <= n;
+    let mut want = vec![];
+    if let Some(u) = user {
+        if let Some(c) = prompt.iter().position(|&t| t == u).filter(|&c| ok(c)) {
+            want.push(c);
+        }
+    }
+    if let Some(c) = (1..n).rev().find(|&i| boundary.contains(&prompt[i]) && ok(i)) {
+        want.push(c);
+    }
+    // preference order (the request-start cut first), then spaced and ascending
+    let mut out: Vec<usize> = vec![];
+    for c in want {
+        if out.len() < max_cuts && out.iter().all(|&o| o.abs_diff(c) >= min_gain) {
+            out.push(c);
+        }
+    }
+    out.sort_unstable();
+    out
+}
 const MAGIC: &[u8; 8] = b"GLMSEG01";
 
 /// sha256 of a token prefix (little-endian u32s): a segment's identity.
@@ -70,6 +110,9 @@ pub struct Store {
     /// this rank's directory: <root>/<namespace>/rank-<r>
     pub dir: PathBuf,
     pub budget: u64,
+    /// at most this many segments (TIDELM_PREFIX_CACHE_MAX_ENTRIES for GLM-5.3-Flash; else no cap):
+    /// a save evicts least recently used leaves past it as past the byte budget
+    pub max_entries: usize,
     pub min_gain: usize,
     pub index: Index,
 }
@@ -86,7 +129,7 @@ impl Store {
         mkdir_private(&root.join(ns))?;
         let dir = root.join(ns).join(format!("rank-{rank}"));
         mkdir_private(&dir)?;
-        let mut s = Store { whole_only: false, dir, budget, min_gain, index: Index::default() };
+        let mut s = Store { whole_only: false, dir, budget, max_entries: usize::MAX, min_gain, index: Index::default() };
         if rank == 0 {
             s.load_index();
         }
@@ -244,7 +287,7 @@ impl Store {
         let mut evict = vec![];
         let mut total: u64 = self.index.segs.values().map(|s| s.bytes).sum();
         let mut segs: Vec<Segment> = self.index.segs.values().cloned().collect();
-        while total + bytes > self.budget {
+        while total + bytes > self.budget || segs.len() + 1 > self.max_entries {
             let leaves: Vec<&Segment> = segs.iter().filter(|s| !keep.contains(&s.id) && !segs.iter().any(|c| c.parent == Some(s.id))).collect();
             let Some(v) = leaves.into_iter().min_by_key(|s| s.used) else { return None };
             let vid = v.id;
@@ -272,6 +315,11 @@ impl Store {
             let _ = std::fs::remove_file(self.dir.join(format!("{id}.tok")));
             self.index.segs.remove(id);
         }
+    }
+
+    /// Whether a segment ends at end with prompt's prefix there (a cut already saved).
+    pub fn has_end(&self, prompt: &[u32], end: usize) -> bool {
+        end <= prompt.len() && self.index.segs.values().any(|s| s.end == end && s.hash == prefix_hash(&prompt[..end]))
     }
 
     pub fn path(&self, id: u64) -> PathBuf {
@@ -309,6 +357,16 @@ pub fn open_direct_write(p: &Path) -> Result<std::fs::File> {
 
 pub fn open_direct_read(p: &Path) -> Result<std::fs::File> {
     Ok(std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(p)?)
+}
+
+/// posix_fadvise(DONTNEED) on a whole file: O_DIRECT already keeps a segment's bytes out of the
+/// page cache; this drops anything the filesystem cached anyway (one that ignores O_DIRECT's
+/// hint) so a saved prefix never sits in MemAvailable.
+pub fn drop_cache(f: &std::fs::File) {
+    use std::os::fd::AsRawFd;
+    unsafe {
+        libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+    }
 }
 
 #[cfg(test)]
@@ -363,6 +421,130 @@ mod tests {
         assert_eq!(ev, vec![s2.id]);
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn prefix_hash_is_exact_and_order_sensitive() {
+        assert_eq!(prefix_hash(&[1, 2, 3]), prefix_hash(&[1, 2, 3]));
+        assert_ne!(prefix_hash(&[1, 2, 3]), prefix_hash(&[3, 2, 1]));
+        assert_ne!(prefix_hash(&[1, 2]), prefix_hash(&[1, 2, 0]));
+        // u32 ids, not bytes: 256 is not [0, 1]
+        assert_ne!(prefix_hash(&[256]), prefix_hash(&[0, 1]));
+        assert_eq!(prefix_hash(&[]).len(), 64);
+    }
+
+    #[test]
+    fn cuts_at_the_request_start_and_the_last_message() {
+        const SYS: u32 = 900;
+        const USER: u32 = 901;
+        const ASSIST: u32 = 902;
+        let b = [SYS, USER, ASSIST];
+        // [sys 0..300) [user 300..700) [assistant 700..1100) [user 1100..1400)
+        let mut p: Vec<u32> = (0..1400).map(|i| i % 500).collect();
+        p[0] = SYS;
+        p[300] = USER;
+        p[700] = ASSIST;
+        p[1100] = USER;
+        assert_eq!(cut_points(&p, Some(USER), &b, 0, 256, 2), vec![300, 1100]);
+        // one cut: the request-start one (what other conversations share)
+        assert_eq!(cut_points(&p, Some(USER), &b, 0, 256, 1), vec![300]);
+        // a lane already holding 200 positions: 300 gains 100 < 256, the last message still counts
+        assert_eq!(cut_points(&p, Some(USER), &b, 200, 256, 2), vec![1100]);
+        // too near the prompt's end (the prompt-end snapshot covers it): the boundary before it
+        assert_eq!(cut_points(&p[..1200], Some(USER), &b, 0, 256, 2), vec![300, 700]);
+        // no boundary, no cut; no cuts allowed, none
+        assert!(cut_points(&(0..2000).map(|i| i % 500).collect::<Vec<u32>>(), Some(USER), &b, 0, 256, 2).is_empty());
+        assert!(cut_points(&p, Some(USER), &b, 0, 256, 0).is_empty());
+        // two candidates closer than min_gain: the first preferred
+        let mut q = p.clone();
+        q[1100] = 5;
+        q[700] = 5;
+        q[400] = ASSIST;
+        assert_eq!(cut_points(&q, Some(USER), &b, 0, 256, 2), vec![300]);
+    }
+
+    #[test]
+    fn the_entry_cap_evicts_lru_leaves_and_has_end_finds_a_cut() {
+        let root = std::env::temp_dir().join(format!("glm-prefix-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = Store::open(&root, "ns", 0, u64::MAX, 4).unwrap();
+        st.max_entries = 2;
+        st.whole_only = true;
+        let mut ids = vec![];
+        for k in 0..2u32 {
+            let p: Vec<u32> = (0..10).map(|i| i + 1000 * k).collect();
+            let (s, ev) = st.plan_save(&p, 1).unwrap();
+            assert!(ev.is_empty());
+            std::fs::write(st.path(s.id), b"x").unwrap();
+            ids.push(s.id);
+            st.commit(s).unwrap();
+        }
+        // the first one used again: the second is the LRU leaf
+        st.touch(&[ids[0]]);
+        let p3: Vec<u32> = (0..10).map(|i| i + 5000).collect();
+        let (s3, ev) = st.plan_save(&p3, 1).unwrap();
+        assert_eq!(ev, vec![ids[1]]);
+        st.drop_segments(&ev);
+        std::fs::write(st.path(s3.id), b"x").unwrap();
+        st.commit(s3).unwrap();
+        assert_eq!(st.index.segs.len(), 2);
+        // a child of a saved prefix never evicts its ancestor
+        let a: Vec<u32> = (0..10).collect();
+        let mut child = a.clone();
+        child.extend(100..120);
+        let (s4, ev) = st.plan_save(&child, 1).unwrap();
+        assert_eq!(s4.parent, Some(ids[0]));
+        assert!(!ev.contains(&ids[0]));
+        assert!(st.has_end(&child, 10) && !st.has_end(&child, 11));
+        // whole_only: a prompt diverging inside the child restores the parent alone, ending there
+        std::fs::write(st.path(s4.id), b"x").unwrap();
+        st.write_tokens(s4.id, &child[10..]).unwrap();
+        st.commit(s4).unwrap();
+        let mut d = child.clone();
+        d[15] = 7777;
+        let (plan, n) = st.plan_restore(&d, 0).unwrap();
+        assert_eq!((plan.len(), n), (1, 10));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_segment_header_roundtrips_and_rejects_others() {
+        let h = header(10, 4096, 0, &[1 << 20, 4096, 3], &prefix_hash(&[7, 8, 9]));
+        assert_eq!(h.len(), ALIGN);
+        let (s, e, r, sizes, hash) = parse_header(&h).unwrap();
+        assert_eq!((s, e, r, sizes, hash), (10, 4096, 0, vec![1 << 20, 4096, 3], prefix_hash(&[7, 8, 9])));
+        let mut bad = h.clone();
+        bad[0] ^= 1;
+        assert!(parse_header(&bad).is_none());
+    }
+
+    #[test]
+    fn a_segment_file_roundtrips_through_o_direct() {
+        use std::io::{Read, Write};
+        // the payload path seg_write / seg_read take, minus the device: header + ranges padded to
+        // the block, written and read back with O_DIRECT (skipped where the filesystem refuses it)
+        let dir = std::env::temp_dir().join(format!("glm-prefix-odirect-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("0.seg");
+        let payload: Vec<u8> = (0..3 * ALIGN + 123).map(|i| (i * 31 % 251) as u8).collect();
+        let total = (ALIGN + payload.len()).div_ceil(ALIGN) * ALIGN;
+        let layout = std::alloc::Layout::from_size_align(total, ALIGN).unwrap();
+        let buf = unsafe { std::slice::from_raw_parts_mut(std::alloc::alloc_zeroed(layout), total) };
+        buf[..ALIGN].copy_from_slice(&header(0, 5, 0, &[payload.len()], "h"));
+        buf[ALIGN..ALIGN + payload.len()].copy_from_slice(&payload);
+        if let Ok(mut f) = open_direct_write(&p) {
+            if f.write_all(buf).is_ok() {
+                f.sync_all().unwrap();
+                drop_cache(&f);
+                buf.iter_mut().for_each(|b| *b = 0);
+                let mut g = open_direct_read(&p).unwrap();
+                g.read_exact(buf).unwrap();
+                let (_, _, _, sizes, _) = parse_header(&buf[..ALIGN]).unwrap();
+                assert_eq!(&buf[ALIGN..ALIGN + sizes[0]], &payload[..]);
+            }
+        }
+        unsafe { std::alloc::dealloc(buf.as_mut_ptr(), layout) };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 // ------------------------------------------------------------------ the engine's side
@@ -383,7 +565,13 @@ impl Engine {
         for (l, kv) in self.kv.iter().enumerate() {
             let Some(kv) = kv else { continue };
             let mtp = self.cfg.mtp && l == self.cfg.mtp_layer();
-            let (r0, r1) = if mtp {
+            let (r0, r1) = if mtp && self.cfg.is_flash() {
+                // GLM-5.3-Flash: a segment ends at a KDA cut whose prefill already filled the MTP row
+                // before it (made with the token at the cut: forward_part's next, or the prompt-end
+                // snapshot two rows back), and a restore prefills on from the cut itself, so the
+                // segment carries MTP rows [start, end): no row is left to an older sequence
+                (start, end)
+            } else if mtp {
                 (start.saturating_sub(1), end.saturating_sub(1))
             } else if kv.split {
                 let first = |p: usize| if p <= rank { 0 } else { (p - rank).div_ceil(world) };
@@ -410,7 +598,7 @@ impl Engine {
 
     fn ensure_stage(&mut self) -> Result<()> {
         if self.stage.is_none() {
-            self.stage = Some(tidelm_cuda::PinnedBuffer::<u8>::uninit(STAGE)?);
+            self.stage = Some(tidelm_cuda::PinnedBuffer::<u8>::uninit(stage_bytes())?);
         }
         Ok(())
     }
@@ -424,9 +612,15 @@ impl Engine {
             // convolutions' inputs as they were at `end` follow them (the lane's snapshot there)
             ranges.extend(self.ink_tail_save(end)?);
         }
+        if self.cfg.is_flash() {
+            // GLM-5.3-Flash (TIDELM_SHARED_PREFIX_KDA): the KDA layers' state and convolution rows and
+            // the sparse layers' rings at end follow the rows (flash_fwd flash_tail_save)
+            ranges.extend(self.flash_tail_save(end)?);
+        }
         let sizes: Vec<usize> = ranges.iter().map(|r| r.1).collect();
         let mut f = open_direct_write(path)?;
         let stage = self.stage.as_mut().unwrap();
+        let stage_n = stage.len();
         stage[..ALIGN].copy_from_slice(&header(start, end, self.rank, &sizes, hash));
         let mut fill = ALIGN;
         let st = &self.st;
@@ -445,20 +639,21 @@ impl Engine {
         for &(src, n) in &ranges {
             let mut off = 0;
             while off < n {
-                let take = (STAGE - fill).min(n - off);
+                let take = (stage_n - fill).min(n - off);
                 unsafe {
                     tidelm_cuda::memcpy_async(stage[fill..].as_mut_ptr() as *mut c_void, src.add(off) as *const c_void, take,
                                               tidelm_cuda::ffi::MEMCPY_DEVICE_TO_HOST, st)?;
                 }
                 fill += take;
                 off += take;
-                if fill == STAGE {
+                if fill == stage_n {
                     flush(stage, &mut fill, &mut f, false)?;
                 }
             }
         }
         flush(stage, &mut fill, &mut f, true)?;
         f.sync_all()?;
+        drop_cache(&f);
         Ok(())
     }
 
@@ -471,8 +666,12 @@ impl Engine {
             // every segment of a chain brings its tail; the last one read is the chain's end's
             ranges.extend(self.ink_tail_load());
         }
+        if self.cfg.is_flash() {
+            ranges.extend(self.flash_tail_load());
+        }
         let Ok(mut f) = open_direct_read(path) else { return Ok(false) };
         let stage = self.stage.as_mut().unwrap();
+        let stage_n = stage.len();
         if f.read_exact(&mut stage[..ALIGN]).is_err() {
             return Ok(false);
         }
@@ -487,7 +686,7 @@ impl Engine {
         let st = &self.st;
         while pos < total {
             // refill: the unread tail moved to the front, then whole blocks read after it
-            let want = ((total - pos).min(STAGE / 2)).div_ceil(ALIGN) * ALIGN;
+            let want = ((total - pos).min(stage_n / 2)).div_ceil(ALIGN) * ALIGN;
             let mut got = 0;
             while got < want {
                 let r = f.read(&mut stage[got..want])?;
@@ -519,6 +718,7 @@ impl Engine {
             }
         }
         let _ = have;
+        drop_cache(&f);
         Ok(true)
     }
 
@@ -605,6 +805,9 @@ impl Engine {
             self.pos = n;
             if self.cfg.is_inkling() {
                 self.ink_after_disk_load(n)?;
+            }
+            if self.cfg.is_flash() {
+                self.flash_after_disk_load(n)?;
             }
         }
         Ok(ok)

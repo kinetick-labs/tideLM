@@ -28,6 +28,8 @@ Both scripts log to `~/tidelm-prod-switch.log`.
 | expert slots | `GLM_SLOTS=9300` | what fits beside the 2 × 524288 KV with ≥ 7 GiB MemAvailable |
 | expert skip | `TIDELM_EXPERT_SKIP_DECODE=0.07` | PR #6: decode +4 % prose / +8 % code, gate 6/6, NLL +0.045 |
 | INT8 dense prefill | `TIDELM_INT8_DENSE=1`, `_MIN=256` | PR #8: TTFT −6 % |
+| prefill_fat_kernel specialization | compiled in (no flag) | PR #13: live m-block count (1..4) specialized at compile time; bit-exact, TTFT 8k −3.5 % / 27k −3.0 % |
+| adapt out of the TTFT | `TIDELM_ADAPT_ASYNC_TTFT=1` | PR #14: `eng.adapt(512)` after the first token; mode 1 bit-exact, cold 8k TTFT −0.8 s (−10 %), domain shift −0.45 s; the 2nd token waits for the cold adapt |
 | c4s75 | `GLM_LANE_CHUNK=4096`, `GLM_PREFILL_SHARE=0.75` | 2nd-request TTFT beside a decoding lane |
 | thinking | `TIDELM_THINKING_BUDGET=1024`, `TIDELM_THINKING_RESERVE=1024` | TensorFold's `--thinking-budget 1024 --thinking-reserve 1024` (PR #9 + #10) |
 | reasoning effort | `GLM_REASONING_EFFORT=max` | the chat template's default (`low`/`high` honoured, anything else → Max): what TensorFold renders when a request sends no effort. `low` makes the model close `</think>` at once |
@@ -36,17 +38,24 @@ Both scripts log to `~/tidelm-prod-switch.log`.
 | routing state | `RUST_GLM_STATE_DB=…/prod.npz` | prod's own file, never the bench's `pg-work.npz` |
 
 Requires: PR #10 (the GLM decode loop applying the budget and answer limit). Without it the budget
-never fires on GLM and the answer is not limited after an early `</think>`.
+never fires on GLM and the answer is not limited after an early `</think>`. `TIDELM_ADAPT_ASYNC_TTFT`
+needs PR #14 (`scripts/rust-up.sh` forwards it; without it the variable is silently dropped).
 
 ## Build
 
 ```bash
 git clone https://github.com/kinetick-labs/tideLM.git ~/tidelm-prod   # or a worktree
-cd ~/tidelm-prod && git checkout glm-flash-exl3-dense                 # with #10 merged
+cd ~/tidelm-prod && git checkout main                                 # with #13 + #14 merged
+# the build cache keeps old object files when the checkout's mtimes are older than the cached ones:
+# touch the sources so tidelm-kernels / tidelm-glm really recompile (~7 min, not seconds)
+find . -path ./.git -prune -o -type f -exec touch {} +
 DOCKER_BUILDKIT=1 docker build --target rust -t tidelm-rust:prod .
 cid=$(docker create tidelm-rust:prod)
 docker cp "$cid:/usr/local/bin/tidelm-server" ~/tidelm-rust-bin/tidelm-server-prod; docker rm -f "$cid"
 ```
+
+Check the binary is the new one before swapping it in: `strings tidelm-server-prod | grep -c
+TIDELM_ADAPT_ASYNC_TTFT` above 0 and ~102.3 MB (the #13 specializations add ~4.3 MB; nvcc 108 s → 384 s).
 
 `IMAGE=tidelm:pg` is the serving image (CUDA libs, NCCL); the binary is mounted from `RUST_BIN`.
 
@@ -113,6 +122,20 @@ Prod profile on :8000 before the switch (`~/pg-logs/prodw.sh`):
 Then `switch-to-tidelm.sh`: health/models 200, chat, budget (rt 1025), Hermes 262144 → 524288,
 restarted, request through Hermes `OK`, boot default switched. On :8083 after: check.sh, vision and
 Hermes all pass, MemAvailable 7.6 GiB.
+
+## opt1 + opt4 (2026-12-13)
+
+Spark E2E on `:8000`, prod profile, ABAB, before the prod rebuild:
+
+| | off | on | |
+|---|---|---|---|
+| #13 TTFT 8k (median of 3) | 7762 ms | 7494 ms | −3.5 % |
+| #13 TTFT 27k | 25717 ms | 24941 ms | −3.0 % |
+| #13 NLL s128 / long8k / long27k | 1.8294 / 1.3958 / 0.7929 | byte-identical | gate 6/6 |
+| #14 mode 1, cold 8k TTFT | | −0.8 s (−10 %) | bit-exact 9/9 + 6/6, gate 6/6 |
+| #14 mode 1, domain-shift 8k TTFT | | −0.45 s | no decode regression |
+
+Neither adds memory (MemAvailable min within ±0.2 GiB of the reference).
 
 ## Open
 

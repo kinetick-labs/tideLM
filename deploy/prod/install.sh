@@ -19,5 +19,6 @@ systemctl --user daemon-reload
 (set -a; source "$cfgd/glm53-tidelm.env"; set +a
  [[ -x "$RUST_BIN" ]] || echo "WARNING: RUST_BIN=$RUST_BIN missing (docs/deploy-prod.md, Build)"
  [[ -x "$TIDELM_PROD_REPO/scripts/tide.sh" ]] || echo "WARNING: TIDELM_PROD_REPO=$TIDELM_PROD_REPO has no scripts/tide.sh"
- grep -q TIDELM_THINKING_BUDGET "$TIDELM_PROD_REPO/scripts/rust-up.sh" 2>/dev/null || echo "WARNING: $TIDELM_PROD_REPO/scripts/rust-up.sh does not forward the thinking budget")
+ grep -q TIDELM_THINKING_BUDGET "$TIDELM_PROD_REPO/scripts/rust-up.sh" 2>/dev/null || echo "WARNING: $TIDELM_PROD_REPO/scripts/rust-up.sh does not forward the thinking budget"
+ grep -q TIDELM_ADAPT_ASYNC_TTFT "$TIDELM_PROD_REPO/scripts/rust-up.sh" 2>/dev/null || echo "WARNING: $TIDELM_PROD_REPO/scripts/rust-up.sh does not forward TIDELM_ADAPT_ASYNC_TTFT (PR #14)")
 echo "installed (not started, not enabled). Switch: $here/switch-to-tidelm.sh"

@@ -326,6 +326,11 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(0.5),
+        adapt_async: std::env::var("TIDELM_ADAPT_ASYNC_TTFT")
+            .ok()
+            .and_then(|v| v.parse::<u8>().ok())
+            .unwrap_or(0),
+        adapt_log: std::env::var("TIDELM_ADAPT_LOG").as_deref() == Ok("1"),
     };
     // the disk prefix store: its namespace is everything that changes what a cached row means
     let mut store = None;

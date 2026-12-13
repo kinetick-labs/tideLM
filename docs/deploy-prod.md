@@ -30,22 +30,25 @@ Both scripts log to `~/tidelm-prod-switch.log`.
 | INT8 dense prefill | `TIDELM_INT8_DENSE=1`, `_MIN=256` | PR #8: TTFT −6 % |
 | prefill_fat_kernel specialization | compiled in (no flag) | PR #13: live m-block count (1..4) specialized at compile time; bit-exact, TTFT 8k −3.5 % / 27k −3.0 % |
 | adapt out of the TTFT | `TIDELM_ADAPT_ASYNC_TTFT=1` | PR #14: `eng.adapt(512)` after the first token; mode 1 bit-exact, cold 8k TTFT −0.8 s (−10 %), domain shift −0.45 s; the 2nd token waits for the cold adapt |
+| copier + lookup drafts | `GLM_COPY=1`, `GLM_LOOKUP=8` | rounds copying a span of the prompt (file rewrite / JSON replay) 47 → 78 tok/s (+66 %), short n=1 −2.9 %, n=2 +0.8 %, gate 6/6, MemAvailable min −0.19 GiB |
+| listed draft head (EXL3) | `GLM_DRAFT_VOCAB_EXL3=1` | PR #17: 57,344-id FP8 draft head built from the EXL3 `lm_head` at load (verifier unchanged, greedy same tokens); short n=1 +10.1 %, n=2 +2.3 %, gate 6/6, +0.22 GiB |
 | c4s75 | `GLM_LANE_CHUNK=4096`, `GLM_PREFILL_SHARE=0.75` | 2nd-request TTFT beside a decoding lane |
 | thinking | `TIDELM_THINKING_BUDGET=1024`, `TIDELM_THINKING_RESERVE=1024` | TensorFold's `--thinking-budget 1024 --thinking-reserve 1024` (PR #9 + #10) |
 | reasoning effort | `GLM_REASONING_EFFORT=max` | the chat template's default (`low`/`high` honoured, anything else → Max): what TensorFold renders when a request sends no effort. `low` makes the model close `</think>` at once |
-| drafting | MTP depth 7, cal 0.36 | DFlash2 stays **off** (open question, below) |
+| drafting | MTP depth 7, cal 0.36 (+ copier/lookup and the listed EXL3 draft head above) | DFlash2 stays **off** (open question, below) |
 | vision | `GLM_VISION=1` | image input as TensorFold (`--vision`) |
 | routing state | `RUST_GLM_STATE_DB=…/prod.npz` | prod's own file, never the bench's `pg-work.npz` |
 
 Requires: PR #10 (the GLM decode loop applying the budget and answer limit). Without it the budget
 never fires on GLM and the answer is not limited after an early `</think>`. `TIDELM_ADAPT_ASYNC_TTFT`
-needs PR #14 (`scripts/rust-up.sh` forwards it; without it the variable is silently dropped).
+needs PR #14 (`scripts/rust-up.sh` forwards it; without it the variable is silently dropped). `GLM_DRAFT_VOCAB_EXL3`
+needs PR #17 (the engine and `scripts/rust-up.sh`'s forwarding; with an older binary or checkout it is a no-op).
 
 ## Build
 
 ```bash
 git clone https://github.com/kinetick-labs/tideLM.git ~/tidelm-prod   # or a worktree
-cd ~/tidelm-prod && git checkout main                                 # with #13 + #14 merged
+cd ~/tidelm-prod && git checkout main                                 # with #13 + #14 + #17 merged
 # the build cache keeps old object files when the checkout's mtimes are older than the cached ones:
 # touch the sources so tidelm-kernels / tidelm-glm really recompile (~7 min, not seconds)
 find . -path ./.git -prune -o -type f -exec touch {} +
@@ -55,7 +58,7 @@ docker cp "$cid:/usr/local/bin/tidelm-server" ~/tidelm-rust-bin/tidelm-server-pr
 ```
 
 Check the binary is the new one before swapping it in: `strings tidelm-server-prod | grep -c
-TIDELM_ADAPT_ASYNC_TTFT` above 0 and ~102.3 MB (the #13 specializations add ~4.3 MB; nvcc 108 s → 384 s).
+TIDELM_ADAPT_ASYNC_TTFT` and `GLM_DRAFT_VOCAB_EXL3` (PR #17) above 0 and ~102.3 MB (the #13 specializations add ~4.3 MB; nvcc 108 s → 384 s).
 
 `IMAGE=tidelm:pg` is the serving image (CUDA libs, NCCL); the binary is mounted from `RUST_BIN`.
 
@@ -136,6 +139,21 @@ Spark E2E on `:8000`, prod profile, ABAB, before the prod rebuild:
 | #14 mode 1, domain-shift 8k TTFT | | −0.45 s | no decode regression |
 
 Neither adds memory (MemAvailable min within ±0.2 GiB of the reference).
+
+## copier + lookup and listed EXL3 draft head (2026-12-13)
+
+Spark E2E on `:8000`, prod profile, A1 off / B1 on / A2 off:
+
+| | off | on | |
+|---|---|---|---|
+| `GLM_COPY=1` + `GLM_LOOKUP=8`: file rewrite / JSON replay | 47 tok/s | 78 tok/s | +66 % |
+| `GLM_COPY=1` + `GLM_LOOKUP=8`: short n=1 / n=2 | | | −2.9 % / +0.8 % |
+| `GLM_COPY=1` + `GLM_LOOKUP=8`: gate, MemAvailable min | 6/6, 7.10 GiB | 6/6, 6.91 GiB | |
+| #17 GPU test `exl3_draft_head_fp8_matches_the_exl3_head` | | PASS, rel 2.67e-2, 0/160 scales off | |
+| #17 short n=1 | 30.15 tok/s | 33.21 tok/s | +10.1 % |
+| #17 short n=2 | 44.20 tok/s | 45.21 tok/s | +2.3 % |
+| #17 mean over 18 requests (greedy, sampled, pf8k) | 34.71 tok/s | 35.64 tok/s | +2.7 %, pf8k TTFT flat |
+| #17 gate, MemAvailable min | 6/6, 6.92 GiB | 6/6, 6.69 GiB | draft head 57,344 ids, 235 MB |
 
 ## Open
 

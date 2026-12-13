@@ -31,26 +31,37 @@ pub fn stage_bytes() -> usize {
     std::env::var("TIDELM_PREFIX_STAGE_MB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(STAGE, |mb| mb.clamp(4, 64) << 20)
 }
 
+/// Rows a cut leaves to its prompt's last part at least: the prompt-end snapshot (len - 2) is taken
+/// inside that part, and its last row gives the first token.
+pub const CUT_TAIL: usize = 2;
+
 /// TIDELM_SHARED_PREFIX_KDA's message-boundary cuts (TensorFold #2176): the positions inside a
 /// prompt where its prefill stops to save the prefix [0, cut) - rows and KDA state - so another
 /// request (another lane, another conversation) that shares it restores it instead of prefilling.
 /// A cut is at a message's first token (boundary: <|system|>, <|user|>, <|assistant|>,
 /// <|observation|>), so the prefix ends where a message did: the request-start cut, before the
 /// first user message (the system prompt and tool list every request of an agent repeats), then
-/// the last boundary before the prompt's end (the history a regenerate, an edit of the last
-/// message or a fork of the conversation shares). Each gains at least min_gain over have (the
-/// positions the lane already holds) and over the cut before it, and leaves min_gain to the
-/// prompt's end (where the prompt-end snapshot is saved anyway); at most max_cuts, ascending.
+/// the last message (the history a regenerate, an edit of the last message or a fork of the
+/// conversation shares). Each gains at least min_gain over have (the positions the lane already
+/// holds) and over the cut before it, and leaves CUT_TAIL rows to the prompt's end, however short
+/// the message after it: a 7K-token system prompt and a 13-token user message cut at the
+/// <|user|>. (Until 2026-12-13 a cut had to leave min_gain to the end too: that request-start cut,
+/// 13 tokens before it, was dropped, and nothing was saved that another request could restore.)
+/// The last message's cut is the last boundary min_gain before the end (nearer, the generation
+/// prompt's <|assistant|>, the prompt-end snapshot covers it), or the last <|user|> when that is
+/// later. At most max_cuts, ascending, none twice, none at the prompt's end.
 pub fn cut_points(prompt: &[u32], user: Option<u32>, boundary: &[u32], have: usize, min_gain: usize, max_cuts: usize) -> Vec<usize> {
     let n = prompt.len();
-    let ok = |c: usize| c >= have + min_gain && c + min_gain <= n;
+    let ok = |c: usize| c >= have + min_gain && c + CUT_TAIL <= n;
     let mut want = vec![];
     if let Some(u) = user {
         if let Some(c) = prompt.iter().position(|&t| t == u).filter(|&c| ok(c)) {
             want.push(c);
         }
     }
-    if let Some(c) = (1..n).rev().find(|&i| boundary.contains(&prompt[i]) && ok(i)) {
+    let far = (1..n).rev().find(|&i| boundary.contains(&prompt[i]) && ok(i) && i + min_gain <= n);
+    let last_user = user.and_then(|u| (1..n).rev().find(|&i| prompt[i] == u && ok(i)));
+    if let Some(c) = last_user.filter(|&u| far.is_none_or(|f| u > f)).or(far) {
         want.push(c);
     }
     // preference order (the request-start cut first), then spaced and ascending
@@ -62,6 +73,44 @@ pub fn cut_points(prompt: &[u32], user: Option<u32>, boundary: &[u32], have: usi
     }
     out.sort_unstable();
     out
+}
+
+/// TIDELM_SHARED_PREFIX_KDA: a queued request shares n tokens with a running request's prompt
+/// (serve share_running) whose prefill is at pos, its pending cuts (cuts), its prompt other_len
+/// long. KDA's state is recurrent: [0, n) can go to the store, KDA state included, only at a cut
+/// at n while that prefill passes n, never once it is past (its state is then at its own
+/// prompt's end). Where that prefill should stop, then: n, unless it is already past (a part
+/// is more than head_rows rows), n leaves it less than CUT_TAIL rows, or one of its cuts ends
+/// less than min_gain before n (the store would decline [c, n); [0, c) is what gets restored).
+/// (Until 2026-12-13 nothing stopped there: the shared 6917 tokens of a 6930-token prompt were
+/// saved as [0, 6930) once its prefill was done, which the queued request could not restore.)
+pub fn shared_cut(cuts: &[usize], pos: usize, other_len: usize, n: usize, min_gain: usize, head_rows: usize) -> Option<usize> {
+    if n <= pos + head_rows || n + CUT_TAIL > other_len || cuts.iter().any(|&c| c <= n && c + min_gain > n) {
+        return None;
+    }
+    Some(n)
+}
+
+/// A cut into a run's ascending cut list, once.
+pub fn insert_cut(cuts: &mut Vec<usize>, c: usize) {
+    if let Err(i) = cuts.binary_search(&c) {
+        cuts.insert(i, c);
+    }
+}
+
+/// TIDELM_SHARED_PREFIX_KDA: whether a running request's prefill will give the store a prefix a
+/// request sharing n tokens with it restores (whole_only: a restore ends at a segment's end): one
+/// of its pending cuts at or before n, within share_min of it, or its prompt-end snapshot
+/// (other_len - CUT_TAIL) at or before n (a retry of the same prompt).
+pub fn prefill_gives(cuts: &[usize], other_len: usize, n: usize, share_min: usize) -> bool {
+    cuts.iter().any(|&c| c <= n && n < c + share_min) || other_len.saturating_sub(CUT_TAIL) <= n
+}
+
+/// TIDELM_SHARED_PREFIX_KDA, once a running request's prefill is done: the end of the segment a
+/// save of its lane gives (its snapshot, snap) when a request sharing n tokens with it can
+/// restore that (whole_only: snap <= n); None when its state is past them.
+pub fn restorable_end(snap: Option<usize>, n: usize) -> Option<usize> {
+    snap.filter(|&p| p <= n)
 }
 const MAGIC: &[u8; 8] = b"GLMSEG01";
 
@@ -449,8 +498,14 @@ mod tests {
         assert_eq!(cut_points(&p, Some(USER), &b, 0, 256, 1), vec![300]);
         // a lane already holding 200 positions: 300 gains 100 < 256, the last message still counts
         assert_eq!(cut_points(&p, Some(USER), &b, 200, 256, 2), vec![1100]);
-        // too near the prompt's end (the prompt-end snapshot covers it): the boundary before it
-        assert_eq!(cut_points(&p[..1200], Some(USER), &b, 0, 256, 2), vec![300, 700]);
+        // the last <|user|> 100 tokens before the end: still cut (an edit of that message restores
+        // [0, 1100)), rather than the boundary 256 before the end
+        assert_eq!(cut_points(&p[..1200], Some(USER), &b, 0, 256, 2), vec![300, 1100]);
+        // a boundary nearer than min_gain that is not a <|user|> (a generation prompt's
+        // <|assistant|>): the prompt-end snapshot covers it, the boundary before it is cut
+        let mut r = p[..1200].to_vec();
+        r[1100] = ASSIST;
+        assert_eq!(cut_points(&r, Some(USER), &b, 0, 256, 2), vec![300, 700]);
         // no boundary, no cut; no cuts allowed, none
         assert!(cut_points(&(0..2000).map(|i| i % 500).collect::<Vec<u32>>(), Some(USER), &b, 0, 256, 2).is_empty());
         assert!(cut_points(&p, Some(USER), &b, 0, 256, 0).is_empty());
@@ -460,6 +515,112 @@ mod tests {
         q[700] = 5;
         q[400] = ASSIST;
         assert_eq!(cut_points(&q, Some(USER), &b, 0, 256, 2), vec![300]);
+    }
+
+    // the Spark bench of 2026-12-13 (prefix_bench.py): a 6917-token system prompt, a <|user|> and a
+    // 10-token message, the generation prompt's <|assistant|> and one more token: 6930 tokens
+    const B_SYS: u32 = 154826;
+    const B_USER: u32 = 154827;
+    const B_ASSIST: u32 = 154828;
+    const B_OBS: u32 = 154829;
+    fn bench_prompt(user_msg: u32) -> Vec<u32> {
+        let mut p: Vec<u32> = (0..6917).map(|i| 1000 + i % 9000).collect();
+        p[0] = B_SYS;
+        p.push(B_USER);
+        p.extend((0..10).map(|i| user_msg + i));
+        p.push(B_ASSIST);
+        p.push(7);
+        assert_eq!(p.len(), 6930);
+        p
+    }
+
+    #[test]
+    fn a_long_system_prompt_and_a_short_user_message_cut_at_the_user() {
+        let b = [B_SYS, B_USER, B_ASSIST, B_OBS];
+        let p = bench_prompt(50_000);
+        // the <|user|> at 6917, 13 tokens before the end: the request-start cut, once (the last
+        // <|user|> is the same one, the generation prompt's <|assistant|> is the prompt-end save's)
+        assert_eq!(cut_points(&p, Some(B_USER), &b, 0, 512, 2), vec![6917]);
+        assert_eq!(cut_points(&p, Some(B_USER), &b, 0, 512, 1), vec![6917]);
+        // already held (or restored) up to 6500: 417 < 512 gained, no cut
+        assert!(cut_points(&p, Some(B_USER), &b, 6500, 512, 2).is_empty());
+        // never at the prompt's end nor in its last CUT_TAIL rows
+        let mut q: Vec<u32> = p[..6917].to_vec();
+        q.push(B_USER);
+        assert!(cut_points(&q, Some(B_USER), &b, 0, 512, 2).is_empty());
+        q.push(5);
+        assert_eq!(cut_points(&q, Some(B_USER), &b, 0, 512, 2), vec![6917]);
+        // a system prompt shorter than min_gain: no cut
+        let mut s: Vec<u32> = p[..300].to_vec();
+        s.extend_from_slice(&p[6917..]);
+        assert!(cut_points(&s, Some(B_USER), &b, 0, 512, 2).is_empty());
+        // a conversation: the request-start cut and the last user message's, both however short
+        let mut c: Vec<u32> = p[..6929].to_vec();
+        c.extend((0..900).map(|i| 2000 + i));
+        c[6929] = B_ASSIST;
+        c.push(B_USER);
+        c.extend([1, 2, 3]);
+        c.push(B_ASSIST);
+        let last = c.len() - 5;
+        assert_eq!(cut_points(&c, Some(B_USER), &b, 0, 512, 2), vec![6917, last]);
+    }
+
+    #[test]
+    fn a_shared_prefix_cut_saves_the_shared_tokens_and_a_different_suffix_restores_them() {
+        // request 2 prefilling (at 4096), request 3 sharing 6917 tokens: request 2 stops at 6917
+        let len = 6930;
+        assert_eq!(shared_cut(&[], 4096, len, 6917, 512, 33), Some(6917));
+        // its own cut there (cut_points): nothing to add, and it gives request 3 the prefix
+        assert_eq!(shared_cut(&[6917], 4096, len, 6917, 512, 33), None);
+        assert!(prefill_gives(&[6917], len, 6917, 1024));
+        // a cut of its own 17 tokens before n: [0, 6900) is what request 3 restores
+        assert_eq!(shared_cut(&[6900], 4096, len, 6917, 512, 33), None);
+        assert!(prefill_gives(&[6900], len, 6917, 1024));
+        // past n already (or within one part's minimum of it): too late, KDA's state is beyond
+        assert_eq!(shared_cut(&[], 6900, len, 6917, 512, 33), None);
+        assert!(!prefill_gives(&[], len, 6917, 1024));
+        // the whole prompt shared (a retry): its prompt-end snapshot gives it, no cut
+        assert_eq!(shared_cut(&[], 0, len, len - 1, 512, 33), None);
+        assert!(prefill_gives(&[], len, len - 1, 1024));
+        let mut cuts = vec![3000, 6925];
+        insert_cut(&mut cuts, 6917);
+        insert_cut(&mut cuts, 6917);
+        assert_eq!(cuts, vec![3000, 6917, 6925]);
+        // once its prefill is done: a save at its snapshot (6928) is past the shared 6917 tokens,
+        // nothing request 3 could restore; a snapshot at or before them is
+        assert_eq!(restorable_end(Some(6928), 6917), None);
+        assert_eq!(restorable_end(None, 6917), None);
+        assert_eq!(restorable_end(Some(6917), 6917), Some(6917));
+
+        // the store (whole_only, as GLM-5.3-Flash's): [0, 6917) saved at the cut, then a prompt with
+        // the same 6917 tokens and another suffix restores exactly them
+        let root = std::env::temp_dir().join(format!("glm-prefix-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = Store::open(&root, "ns", 0, u64::MAX, 512).unwrap();
+        st.whole_only = true;
+        let p2 = bench_prompt(50_000);
+        let p3 = bench_prompt(60_000);
+        let n = p2.iter().zip(&p3).take_while(|(a, b)| a == b).count();
+        assert_eq!(n, 6918); // the <|user|> too
+        // what d0f9f36 saved, [0, 6930): request 3 restores nothing from it
+        let (whole, _) = st.plan_save(&p2, 1).unwrap();
+        assert_eq!((whole.start, whole.end), (0, 6930));
+        std::fs::write(st.path(whole.id), b"x").unwrap();
+        st.commit(whole.clone()).unwrap();
+        assert!(st.plan_restore(&p3, 0).is_none());
+        st.drop_segments(&[whole.id]);
+        // the cut's save: [0, 6917)
+        let (seg, ev) = st.plan_save(&p2[..6917], 1).unwrap();
+        assert!(ev.is_empty());
+        assert_eq!((seg.start, seg.end), (0, 6917));
+        std::fs::write(st.path(seg.id), b"x").unwrap();
+        st.commit(seg).unwrap();
+        assert!(st.has_end(&p3, 6917));
+        let (plan, end) = st.plan_restore(&p3, 0).unwrap();
+        assert_eq!((plan.len(), end), (1, 6917));
+        // request 2's prompt-end save after it gains 11 < 512: declined, no duplicate
+        assert!(st.plan_save(&p2[..6928], 1).is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

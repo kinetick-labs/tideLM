@@ -724,7 +724,15 @@ impl Server {
         let Some((lane, n)) = best.filter(|&(_, n)| n >= here + SHARE_MIN) else { return Ok(true) };
         let run = self.runs[lane].as_ref().unwrap();
         let other = run.job.id;
+        // GLM-5.3-Flash (TIDELM_SHARED_PREFIX_KDA): KDA's state is recurrent, so the shared prefix goes
+        // to the store at a cut of the other's prefill (shared_cut), never after it
+        let flash = self.eng.cfg.is_flash();
         if run.part.is_some() && self.held == Some((id, other)) {
+            // GLM-5.3-Flash: this one goes as soon as the other's cut is in the store, beside the rest
+            // of that prefill
+            if flash && store.plan_restore(&skey, here).is_some_and(|(_, end)| n < end + SHARE_MIN) {
+                return Ok(true);
+            }
             return Ok(false); // still prefilling: decided at the first look
         }
         if self.saved_for == Some((id, other)) {
@@ -737,9 +745,41 @@ impl Server {
             return Ok(true);
         }
         if run.part.is_some() {
+            if flash {
+                // the other's prefill stops at n to save [0, n) with KDA's state there, unless it is past
+                // n already or one of its cuts gives (nearly) that; nothing it will save is worth the
+                // wait, this one prefills now
+                let gain = store.min_gain.max(HEAD_ROWS + 1);
+                let inside = |c: usize| run.job.images.iter().any(|im| im.start < c && im.start + crate::flash_image::image_rows(im) > c);
+                let cut = crate::prefix::shared_cut(&run.cuts, self.eng.lane_pos(lane), run.job.prompt.len(), n, gain, HEAD_ROWS)
+                    .filter(|&c| !inside(c));
+                let plen = run.job.prompt.len();
+                let run = self.runs[lane].as_mut().unwrap();
+                if let Some(c) = cut {
+                    crate::prefix::insert_cut(&mut run.cuts, c);
+                    (self.log)(&format!("[prefix] request {other}: prefill cut at {c}, the tokens request {id} shares (cuts {:?})", run.cuts));
+                }
+                if !crate::prefix::prefill_gives(&run.cuts, plen, n, SHARE_MIN) {
+                    self.saved_for = Some((id, other));
+                    (self.log)(&format!("[prefix] request {id} shares {n} tokens with request {other}'s prompt, whose prefill is past them: \
+                                         nothing to wait for"));
+                    return Ok(true);
+                }
+            }
             self.held = Some((id, other));
             (self.log)(&format!("[prefix] request {id} waits for request {other}'s prefill: their prompts share {n} tokens"));
             return Ok(false);
+        }
+        if flash {
+            // its prefill done, its lane's KDA state is at its snapshot: a save ends there, which this
+            // one restores only when that is within the shared tokens (a retry of the same prompt)
+            let snap = self.eng.flash_snapshot_pos(lane);
+            if crate::prefix::restorable_end(snap, n).is_none() {
+                self.saved_for = Some((id, other));
+                (self.log)(&format!("[prefix] request {id} shares {n} tokens with request {other}'s prompt, its KDA state at {snap:?} \
+                                     past them: nothing to save that this one could restore"));
+                return Ok(true);
+            }
         }
         let p = run.job.prompt.clone();
         let rkeys: Vec<u128> = run.job.images.iter().map(crate::flash_image::image_key).collect();

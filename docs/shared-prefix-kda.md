@@ -26,8 +26,22 @@ copied to the working slot (same path as a set_pos to a snapshot); prefill resum
 `prefix::cut_points`: the first `<|user|>` (end of the system + tools preamble shared by every
 request of an agent) and the last message marker (`<|system|>`, `<|user|>`, `<|assistant|>`,
 `<|observation|>`) before the prompt end; each >= TIDELM_PREFIX_CACHE_MIN past what the lane already
-holds, apart from each other and from the end; cuts already in the store are skipped. A prompt with
-cuts prefills in parts; the part stops at the cut and the prefix is saved before continuing.
+holds and apart from each other; cuts already in the store are skipped. A cut leaves only 2 rows
+(the prompt-end snapshot's) to the end, however short the last message: a 7K-token system prompt with
+a 13-token user message cuts at its <|user|> (until 2026-12-13 a cut also had to leave MIN to the end,
+and that cut was dropped). The last-message cut is the last boundary MIN before the end, or the last
+<|user|> when later (never the generation prompt's <|assistant|>: the prompt-end save covers it). A
+prompt with cuts prefills in parts; the part stops at the cut and the prefix is saved before continuing.
+
+## Cross-lane sharing (share_running)
+
+A queued request sharing N tokens with a running one waits for its prefill. KDA's state is recurrent:
+[0, N) can only be saved while that prefill passes N, so a cut at N is added to the running request's
+cuts (prefix::shared_cut) unless it is past N already or one of its cuts ends within MIN before N.
+The queued request is admitted as soon as the store holds that prefix (not at the prefill's end), and
+does not wait at all when the running prefill will save nothing it can restore. Once a prefill is done,
+the lane is saved for it only when its snapshot lies within the N tokens (a retry); before 2026-12-13
+it saved [0, prompt_len) there, which a whole_only restore of another suffix could not use.
 
 ## Keys, bounds, memory
 

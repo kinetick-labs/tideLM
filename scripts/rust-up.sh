@@ -216,6 +216,10 @@ if [[ -n "${GLM_MODEL_DIR:-}" ]]; then
         envs+=(GLM_DRAFT_VOCAB="$GLM_DRAFT_VOCAB")
     fi
     [[ -n "${GLM_DRAFT_VOCAB_ROWS:-}" ]] && envs+=(GLM_DRAFT_VOCAB_ROWS="$GLM_DRAFT_VOCAB_ROWS")
+    # GLM_DRAFT_VOCAB_EXL3=1: the same list under GLM_FLASH_DENSE=exl3 (default off: an EXL3 lm_head's draft passes
+    # score every id); its rows are unpacked from the EXL3 head into FP8 at load (+0.22 GiB at 57,344 ids,
+    # +0.16 GiB at GLM_DRAFT_VOCAB_ROWS=40960), docs/glm-flash.md
+    [[ -n "${GLM_DRAFT_VOCAB_EXL3:-}" ]] && envs+=(GLM_DRAFT_VOCAB_EXL3="$GLM_DRAFT_VOCAB_EXL3")
     # GLM-5.3-Flash's image input: the tower is loaded on demand into lent expert slots
     [[ "${GLM_VISION:-0}" == 1 ]] && envs+=(GLM_VISION=1 GLM_VISION_MAX_TOKENS="${GLM_VISION_MAX_TOKENS:-8000}")
     # GLM_ABLIT: the abliteration's directions (rust/crates/tidelm-glm/src/ablit.rs), a host path

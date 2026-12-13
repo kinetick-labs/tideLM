@@ -399,6 +399,124 @@ fn int8_dense_prefill_matches_the_fp16_path() {
     assert_eq!(d_y16b.download().unwrap(), y16, "the fp16 path after the int8 one");
 }
 
+/// Exl3Mat::draft_fp8's two passes (glm_exl3_head_n over 16-row unpacked tiles, glm_draft_k_quant per 128-block of K)
+/// against the EXL3 head they stand in for, on random trellis words: the FP8 rows dequantize to the head's effective
+/// weight diag(suh) H_K Q H_N diag(svh) (computed on the host in f64 from the fp16 unpack) within e4m3's rounding, their
+/// UE8M0 scales are ds_quant_fp8_block32's (a byte off at worst where an amax sits on a power of two), and a few rows'
+/// logits through them agree with the real head's pipeline (exl3m_dense_rot, cuBLAS, exl3m_dense_out) on the listed ids.
+#[test]
+fn exl3_draft_head_fp8_matches_the_exl3_head() {
+    let Some(st) = setup() else { return };
+    let (k, n, t, bits) = (512usize, 1024usize, 8usize, 3usize);
+    let mut rng = Rng(31);
+    let d_tr = dev(&(0..(k / 16) * (n / 16) * 16 * bits).map(|_| rng.next() as u16).collect::<Vec<_>>());
+    let sgn = |r: &mut Rng| if r.next() & 1 == 0 { 1.0f32 } else { -1.0 };
+    let suh: Vec<u16> = (0..k).map(|_| f32_to_f16(sgn(&mut rng) * (0.5 + 0.5 * rng.unif()))).collect();
+    let svh: Vec<u16> = (0..n).map(|_| f32_to_f16(sgn(&mut rng) * 0.05 * (0.5 + rng.unif()))).collect();
+    let xb = rng.bf16_vec(t * k, 1.0);
+    let (d_x, d_suh, d_svh) = (dev(&xb), dev(&suh), dev(&svh));
+    // the listed ids: ascending, a multiple of 32 of them, whole 128-blocks of N only partly listed
+    let ids: Vec<u32> = (0..n as u32).filter(|i| i % 4 == 1 || i % 16 == 0).collect();
+    let nid = ids.len();
+    assert_eq!(nid % 32, 0);
+    // the EXL3 head's own pipeline (prefill form): logits [t][n] and the fp16 unpack [k][n]
+    let (d_xh, d_wq, d_z) = (DeviceBuffer::<u16>::zeroed(t * k).unwrap(), DeviceBuffer::<u16>::zeroed(k * n).unwrap(),
+                             DeviceBuffer::<f32>::zeroed(t * n).unwrap());
+    let blas = Blas::new(st.raw()).unwrap();
+    let d_y = DeviceBuffer::<f32>::new(t * n).unwrap();
+    unsafe { exl3m_dense_rot(p(&d_x), k as i32, p(&d_suh), p(&d_xh), t as i32, k as i32, 1, 1, st.raw()) };
+    ok(unsafe { glm_exl3_unpack_cb(st.raw(), p(&d_tr), k as i32, n as i32, bits as i32, CB_MUL1, p(&d_wq)) });
+    blas.gemm_rm(t, n, k, Mat { ptr: d_xh.raw(), ty: R_16F, ld: k as i64 }, Mat { ptr: d_wq.raw(), ty: R_16F, ld: n as i64 },
+                 false, d_z.raw(), R_32F, n as i64).unwrap();
+    unsafe { exl3m_dense_out(p(&d_z), p(&d_svh), p(&d_y), t as i32, n as i32, 1, 1, 0, 0, st.raw()) };
+    last_ok();
+    let (y_ref, w) = (d_y.download().unwrap(), d_wq.download().unwrap());
+
+    // the draft head, as Exl3Mat::draft_fp8 builds it
+    let mut rank = vec![-1i32; n];
+    for (j, &i) in ids.iter().enumerate() {
+        rank[i as usize] = j as i32;
+    }
+    let d_rank = dev(&rank);
+    let tile = DeviceBuffer::<u16>::zeroed(16 * n).unwrap();
+    let stage = DeviceBuffer::<u16>::zeroed(128 * nid).unwrap();
+    let codes = DeviceBuffer::<u8>::zeroed(nid * k).unwrap();
+    let scales = DeviceBuffer::<u8>::zeroed(nid / 32 * (k / 32)).unwrap();
+    let kt_bytes = n / 16 * 32 * bits;
+    for kb in 0..k / 128 {
+        for tt in 0..8 {
+            let tr = unsafe { (d_tr.raw() as *const u8).add((kb * 8 + tt) * kt_bytes) } as *const c_void;
+            ok(unsafe { glm_exl3_unpack_cb(st.raw(), tr, 16, n as i32, bits as i32, CB_MUL1, p(&tile)) });
+            ok(unsafe { glm_exl3_head_n(st.raw(), p(&tile), n as i32, 16, p(&d_svh), p(&d_rank), nid as i32, (16 * tt) as i32, p(&stage)) });
+        }
+        ok(unsafe { glm_draft_k_quant(st.raw(), p(&stage), nid as i32, p(&d_suh), k as i32, (128 * kb) as i32, p(&codes), p(&scales)) });
+    }
+    let (codes, scales) = (codes.download().unwrap(), scales.download().unwrap());
+
+    // W_eff[j][kk] on the host: rotate every row of the fp16 unpack along N (* svh), keep the listed columns,
+    // rotate each along K (* suh)
+    let mut y_n = vec![0f64; k * n];
+    for r in 0..k {
+        let mut row: Vec<f64> = (0..n).map(|c| f16_to_f32(w[r * n + c]) as f64).collect();
+        hadamard128(&mut row);
+        for c in 0..n {
+            y_n[r * n + c] = row[c] * f16_to_f32(svh[c]) as f64;
+        }
+    }
+    let mut weff = vec![0f64; nid * k];
+    for (j, &id) in ids.iter().enumerate() {
+        let mut col: Vec<f64> = (0..k).map(|r| y_n[r * n + id as usize]).collect();
+        hadamard128(&mut col);
+        for r in 0..k {
+            weff[j * k + r] = col[r] * f16_to_f32(suh[r]) as f64;
+        }
+    }
+    // the scales: ds_quant_fp8_block32's rule on the host's bf16-rounded 32 x 32 blocks
+    let nbk = k / 32;
+    let (mut off, mut total) = (0usize, 0usize);
+    for bj in 0..nid / 32 {
+        for bk in 0..nbk {
+            let mut amax = 0f32;
+            for j in 0..32 {
+                for c in 0..32 {
+                    amax = amax.max(bf(weff[(bj * 32 + j) * k + bk * 32 + c] as f32).abs());
+                }
+            }
+            let amax = amax.max(448.0 * 2f32.powi(-126));
+            let mut e = (amax / 448.0).log2().ceil();
+            if amax > 448.0 * 2f32.powf(e) {
+                e += 1.0;
+            }
+            let want = (e + 127.0).clamp(0.0, 255.0) as i32;
+            let got = scales[bj * nbk + bk] as i32;
+            assert!((got - want).abs() <= 1, "scale block ({bj}, {bk}): {got}, host {want}");
+            off += (got != want) as usize;
+            total += 1;
+        }
+    }
+    assert!(off * 50 <= total, "{off} of {total} scale bytes off by one");
+    // the codes: dequantized within e4m3's rounding of W_eff
+    let deq: Vec<f32> = (0..nid * k).map(|i| {
+        let (j, c) = (i / k, i % k);
+        e4m3(codes[i]) * 2f32.powi(scales[(j / 32) * nbk + c / 32] as i32 - 127)
+    }).collect();
+    let e = rel_err(&deq, &weff);
+    eprintln!("exl3 draft head: rel {e:.2e} of the FP8 rows against W_eff ({nid} ids, K {k}, N {n}, {off}/{total} scale bytes off by one)");
+    assert!(e < 0.06 && e > 1e-4, "FP8 rows vs W_eff rel {e}");
+    // the logits: bf16 x through the rows against the head's own pipeline, on the listed ids
+    let mut got = vec![0f32; t * nid];
+    let mut want = vec![0f64; t * nid];
+    for r in 0..t {
+        for (j, &id) in ids.iter().enumerate() {
+            got[r * nid + j] = (0..k).map(|c| f32_from_bf16(xb[r * k + c]) * deq[j * k + c]).sum();
+            want[r * nid + j] = y_ref[r * n + id as usize] as f64;
+        }
+    }
+    let ey = rel_err(&got, &want);
+    eprintln!("exl3 draft head: logits rel {ey:.2e} against the EXL3 head's");
+    assert!(ey < 0.08, "draft logits vs the EXL3 head rel {ey}");
+}
+
 // ------------------------------------------------------------------ elementwise
 #[test]
 fn rmsnorm_rope_kv_fp8_and_index_key() {

@@ -12,7 +12,7 @@ use tidelm_kernels::glm::*;
 use tidelm_model::Checkpoint;
 
 use crate::config::GlmConfig;
-use crate::lin::{Lin, RowStack};
+use crate::lin::{Fp8Mat, Lin, RowStack};
 use crate::{ck, Result};
 
 /// Decode calls take at most this many rows (exl3_dense.MAX_ROWS); more go the prefill path.
@@ -252,6 +252,57 @@ impl Exl3Mat {
         }
         ck(unsafe { tidelm_cuda::ffi::cudaGetLastError() }, "exl3 prefill int8")?;
         Ok(true)
+    }
+}
+
+impl Exl3Mat {
+    /// A listed draft head over this matrix (the EXL3 lm_head; GLM_DRAFT_VOCAB_EXL3=1): row j is the matrix's
+    /// effective weight column ids[j] - W_eff = diag(suh) H_K Q H_N diag(svh) / 128, the two rotations of
+    /// exl3m_dense_rot / exl3m_dense_out folded in, so y = x W_eff needs no rotation - as FP8 E4M3 with
+    /// 32 x 32 UE8M0 block scales ([ids][K], the format the BF16 head's draft head takes through
+    /// lin::fp8_from_bf16), served by lin::gemm's FP8 GEMV like any other draft head.
+    ///
+    /// The trellis is read tile by tile (16 rows of K) from the resident matrix: a tile unpacks to fp16 [16][N]
+    /// (glm_exl3_unpack_cb), pass 1 rotates its rows along N and keeps the listed columns in stage [128][ids]
+    /// (fp16), and a 128-block of K done pass 2 rotates along K, rounds to bf16 and quantizes the block's FP8 codes
+    /// into their columns. Transient device memory: the tile (16 x N x 2 B = 5.0 MB at N 154,880), the stage
+    /// (128 x ids x 2 B = 14.7 MB at 57,344 ids) and the rank map (4 x N = 0.6 MB), freed on return. The draft only
+    /// proposes (the verify pass keeps the EXL3 head), so the FP8 rounding costs acceptance at worst, never a token.
+    pub fn draft_fp8(&self, st: &Stream, ids: &[u32]) -> Result<Fp8Mat> {
+        let (k, n, nid) = (self.k, self.n, ids.len());
+        if self.g != 1 || k % 128 != 0 || n % 128 != 0 || nid == 0 || nid % 32 != 0 || self.n_out != n {
+            return Err(format!("draft head over an EXL3 matrix of {} groups, K {k}, N {n} ({} used), {nid} ids", self.g, self.n_out).into());
+        }
+        if !ids.windows(2).all(|w| w[0] < w[1]) || ids.last().is_some_and(|&i| i as usize >= n) {
+            return Err("draft head over an EXL3 matrix: the ids must be ascending, distinct and inside it".into());
+        }
+        let bits = self.bits[0];
+        // one 16-row k tile's trellis: N / 16 tiles of 16 x 16 values at bits bits each
+        let kt_bytes = n / 16 * 32 * bits;
+        if bits > 16 || self.tr_bytes != k / 16 * kt_bytes {
+            return Err(format!("draft head over an EXL3 matrix: {} trellis bytes for K {k} N {n} at {bits} bits", self.tr_bytes).into());
+        }
+        let mut rank = vec![-1i32; n];
+        for (j, &i) in ids.iter().enumerate() {
+            rank[i as usize] = j as i32;
+        }
+        let d_rank = DeviceBuffer::from_slice(&rank)?;
+        let tile = DeviceBuffer::<u16>::new(16 * n)?;
+        let stage = DeviceBuffer::<u16>::new(128 * nid)?;
+        let codes = DeviceBuffer::<u8>::new(nid * k)?;
+        let scales = DeviceBuffer::<u8>::new(nid / 32 * (k / 32))?;
+        for kb in 0..k / 128 {
+            for t in 0..8 {
+                let tr = unsafe { (self.tr.raw() as *const u8).add((kb * 8 + t) * kt_bytes) } as *const c_void;
+                ck(unsafe { glm_exl3_unpack_cb(st.raw(), tr, 16, n as i32, bits as i32, self.cb, tile.raw()) }, "draft head: unpack")?;
+                ck(unsafe { glm_exl3_head_n(st.raw(), tile.raw(), n as i32, 16, self.svh.raw(), d_rank.raw(), nid as i32,
+                                            (16 * t) as i32, stage.raw()) }, "draft head: N rotation")?;
+            }
+            ck(unsafe { glm_draft_k_quant(st.raw(), stage.raw(), nid as i32, self.suh.raw(), k as i32, (128 * kb) as i32,
+                                           codes.raw(), scales.raw()) }, "draft head: K rotation, FP8")?;
+        }
+        st.synchronize()?;
+        Ok(Fp8Mat { w: codes, s: scales, n: nid, k, split: 1 })
     }
 }
 

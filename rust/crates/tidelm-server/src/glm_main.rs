@@ -337,13 +337,25 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
     // GLM-5.3-Flash: the store holds KV rows and not KDA's state, so nothing saved could be restored
     // (serve.rs start()). Until 2026-11-13 GLM_PREFIX_DISK=1 there still built the store and saved every
     // request's rows at its end (up to --prefix-disk-gb of disk, the engine thread held for each write).
-    let prefix_disk = arg(args, "--prefix-disk").map(PathBuf::from);
+    // TIDELM_SHARED_PREFIX_KDA=1 (off unless set): GLM-5.3-Flash's store after all, its segments ending
+    // with the KDA state, conv rows and sparse rings (flash_fwd flash_tail_save), so a prefix saved by
+    // one lane or conversation is restored by any other (TensorFold #2176 / #2211). Its directory:
+    // --prefix-disk or TIDELM_PREFIX_CACHE_DIR; TIDELM_PREFIX_CACHE_MAX_ENTRIES segments at most (8),
+    // TIDELM_PREFIX_CACHE_GB of disk (16), TIDELM_PREFIX_CACHE_MIN new tokens to save or restore
+    // (512), TIDELM_PREFIX_CUTS message-boundary cuts a prompt's prefill stops at to save (2).
+    let shared_kda = eng.cfg.is_flash() && std::env::var("TIDELM_SHARED_PREFIX_KDA").as_deref() == Ok("1");
+    let prefix_disk = arg(args, "--prefix-disk").map(PathBuf::from)
+        .or_else(|| shared_kda.then(|| std::env::var("TIDELM_PREFIX_CACHE_DIR").ok().map(PathBuf::from)).flatten());
     // Inkling 2's segments end with its rings' state (a prompt-end snapshot: prefix.rs seg_write), so
-    // its store restores whole segments
-    let positional = !eng.cfg.is_flash();
+    // its store restores whole segments; GLM-5.3-Flash's with TIDELM_SHARED_PREFIX_KDA likewise
+    let positional = !eng.cfg.is_flash() || shared_kda;
     if prefix_disk.is_some() && !positional && rank == 0 {
-        eprintln!("boot: GLM_PREFIX_DISK is not used for GLM-5.3-Flash (the store holds no KDA state): off");
+        eprintln!("boot: GLM_PREFIX_DISK is not used for GLM-5.3-Flash (the store holds no KDA state) unless TIDELM_SHARED_PREFIX_KDA=1: off");
     }
+    if shared_kda && prefix_disk.is_none() && rank == 0 {
+        eprintln!("boot: TIDELM_SHARED_PREFIX_KDA=1 with no directory (TIDELM_PREFIX_CACHE_DIR or --prefix-disk): off");
+    }
+    let env_num = |k: &str, d: f64| -> f64 { std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) };
     if let Some(root) = prefix_disk.filter(|_| positional) {
         use sha2::Digest;
         let cfg_bytes = std::fs::read(model_dir.join("config.json"))?;
@@ -393,16 +405,32 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
         } else {
             format!("{key} ablit {ablit}")
         };
+        // GLM-5.3-Flash's segments hold KDA state too: whatever binary and engine knobs made it is in
+        // the namespace, so a rebuild or a changed profile never restores another one's state
+        let key = if shared_kda {
+            format!("{key} flash-kda v1 {}", flash_kda_fingerprint())
+        } else {
+            key
+        };
         let ns = format!("{:x}", sha2::Sha256::digest(key.as_bytes()))[..16].to_string();
-        let gb = num("--prefix-disk-gb", 20.0)?;
+        let gb = if shared_kda { env_num("TIDELM_PREFIX_CACHE_GB", 16.0) } else { num("--prefix-disk-gb", 20.0)? };
+        let min = if shared_kda { env_num("TIDELM_PREFIX_CACHE_MIN", 512.0) } else { num("--prefix-min", 256.0)? };
         let mut st = tidelm_glm::prefix::Store::open(
             &root,
             &ns,
             rank,
             (gb * 1e9) as u64,
-            num("--prefix-min", 256.0)? as usize,
+            min as usize,
         )?;
-        st.whole_only = eng.cfg.is_inkling();
+        st.whole_only = eng.cfg.is_inkling() || shared_kda;
+        if shared_kda {
+            st.max_entries = env_num("TIDELM_PREFIX_CACHE_MAX_ENTRIES", 8.0).max(1.0) as usize;
+            // segments of an older binary or profile: another namespace, never read; keep the disk
+            // bounded by dropping those namespaces' directories (they are ours: <root>/<16 hex>)
+            if rank == 0 {
+                prune_other_namespaces(&root, &ns);
+            }
+        }
         eng.prefix_dir = Some(st.dir.clone());
         if rank == 0 {
             eprintln!(
@@ -553,6 +581,16 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
     }
     let text = Text::load(&model_dir)?;
     let family = Family::load(&model_dir, &text)?;
+    // TIDELM_SHARED_PREFIX_KDA's message-boundary cuts: the template's message markers' ids
+    if srv.store.is_some() && srv.eng.cfg.is_flash() {
+        let id = |t: &str| text.tokenizer.token_to_id(t);
+        srv.cut_user = id(tidelm_text::glm::USER);
+        srv.cut_ids = [tidelm_text::glm::SYSTEM, tidelm_text::glm::USER, "<|assistant|>", tidelm_text::glm::OBSERVATION]
+            .iter().filter_map(|t| id(t)).collect();
+        srv.max_cuts = std::env::var("TIDELM_PREFIX_CUTS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+        eprintln!("boot: shared prefix KDA store: {} segments at most, cuts {} (ids {:?})", srv.store.as_ref().unwrap().max_entries,
+                  srv.max_cuts, srv.cut_ids);
+    }
     let (eos, think_end) = match &family {
         Family::Glm(g) => (g.stop()[0], g.think_end()),
         Family::Ds => return Err("not a GLM checkpoint".into()),
@@ -1046,4 +1084,46 @@ fn bench_nll(
         eng.stop_follower()?;
     }
     Ok(())
+}
+
+/// TIDELM_SHARED_PREFIX_KDA's namespace beyond the store's: the running binary's sha256 and every
+/// GLM_* / TIDELM_* variable but those that cannot change a row or the KDA state (the store's own,
+/// logs, sampling and answer defaults), sorted. Conservative: a knob it keeps that changes nothing
+/// costs a cold store, never a restore of state another configuration made.
+fn flash_kda_fingerprint() -> String {
+    use sha2::Digest;
+    use std::io::Read;
+    let mut h = sha2::Sha256::new();
+    if let Ok(mut f) = std::env::current_exe().and_then(std::fs::File::open) {
+        let mut b = vec![0u8; 1 << 20];
+        while let Ok(n) = f.read(&mut b) {
+            if n == 0 {
+                break;
+            }
+            h.update(&b[..n]);
+        }
+    }
+    let skip = |k: &str| {
+        k.starts_with("TIDELM_PREFIX_") || k == "TIDELM_SHARED_PREFIX_KDA" || k.ends_with("_LOG") || k.starts_with("TIDELM_THINKING_")
+            || matches!(k, "GLM_TEMPERATURE" | "GLM_TOP_P" | "GLM_DEFAULT_MAX_TOKENS" | "GLM_REASONING_EFFORT")
+    };
+    let mut vars: Vec<(String, String)> = std::env::vars().filter(|(k, _)| (k.starts_with("GLM_") || k.starts_with("TIDELM_")) && !skip(k)).collect();
+    vars.sort();
+    for (k, v) in vars {
+        h.update(format!("{k}={v};").as_bytes());
+    }
+    format!("{:x}", h.finalize())
+}
+
+/// The store root's other namespaces (16 hex digits, the layout Store::open makes) removed: with
+/// TIDELM_SHARED_PREFIX_KDA every rebuild starts a namespace, and the old ones are never read again.
+fn prune_other_namespaces(root: &std::path::Path, ns: &str) {
+    let Ok(rd) = std::fs::read_dir(root) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name != ns && name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit()) && e.path().join("rank-0").is_dir() {
+            eprintln!("boot: prefix store: dropping the stale namespace {name}");
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
 }

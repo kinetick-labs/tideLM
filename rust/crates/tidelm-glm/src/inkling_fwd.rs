@@ -441,6 +441,9 @@ impl Engine {
 
     /// The bytes a segment's tail adds to its file on this rank (the store's budget).
     pub fn seg_tail_bytes(&self) -> u64 {
+        if self.fl.is_some() {
+            return self.flash_tail_bytes();
+        }
         if self.ink.is_none() {
             return 0;
         }

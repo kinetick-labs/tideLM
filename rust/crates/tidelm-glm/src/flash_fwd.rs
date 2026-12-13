@@ -377,6 +377,89 @@ impl Engine {
         Ok(())
     }
 
+    // ------------------------------------------------------------------ the shared prefix store
+    // TIDELM_SHARED_PREFIX_KDA=1 (glm_main): the disk prefix store on GLM-5.3-Flash. A segment's file
+    // carries, after its MLA / indexer / MTP rows (prefix.rs seg_ranges), the lane's state at the
+    // segment's end: every KDA layer's fp32 state and its convolution's last rows (one slot of state
+    // / conv) and the sparse layers' 64-row rings. A restore reads that into the lane's pending
+    // snapshot slot and then into its working slot, exactly what a set_pos to a snapshot does.
+
+    /// The position of the lane's snapshot a saved prompt can end at: the committed one, else the
+    /// pending one (disk_save saves a prompt's rows up to it, with the snapshot as the tail).
+    pub fn flash_snapshot_pos(&self, lane: usize) -> Option<usize> {
+        let fl = self.fl.as_ref()?;
+        fl.snap_pos[lane].or(fl.snap_pend[lane])
+    }
+
+    /// KDA slot slot's state and conv rows, then the sparse layers' rings at element ring_at(d) of
+    /// snap_ring (snap) or of the live ring, as (address, bytes): a segment file's tail.
+    fn flash_slot_ranges(&self, slot: usize, snap: bool, ring_at: impl Fn(usize) -> usize) -> Vec<(*mut u8, usize)> {
+        let fl = self.fl();
+        let (slot_f, slot_c, r) = (fl.nkda * fl.khl * 128 * 128, fl.nkda * 3 * 3 * fl.dl, 64 * 256);
+        let mut out = vec![(at(&fl.state, slot * slot_f) as *mut u8, slot_f * 4), (at(&fl.conv, slot * slot_c) as *mut u8, slot_c * 2)];
+        for d in 0..fl.nd {
+            let src = if snap { &fl.snap_ring } else { &fl.ring };
+            out.push((at(src, ring_at(d)) as *mut u8, r * 2));
+        }
+        out
+    }
+
+    /// A segment's tail on its way to disk: the selected lane's state at end. At a cut (the
+    /// lane's prefill stopped there: pos == end) its working slot and live rings; at a request's
+    /// end its snapshot there. An error otherwise: the rows alone could not be restored.
+    pub(crate) fn flash_tail_save(&self, end: usize) -> Result<Vec<(*mut u8, usize)>> {
+        let (fl, lane) = (self.fl(), self.lane);
+        let r = 64 * 256;
+        if self.pos == end {
+            let (lanes, cur) = (fl.lanes, 2 * lane + fl.parity[lane]);
+            return Ok(self.flash_slot_ranges(cur, false, |d| (d * lanes + lane) * r));
+        }
+        let which = if fl.snap_pos[lane] == Some(end) {
+            fl.snap_cur[lane]
+        } else if fl.snap_pend[lane] == Some(end) {
+            1 - fl.snap_cur[lane]
+        } else {
+            return Err(format!("lane {lane}: no KDA state at {end} to save with the segment (at {}; snapshots {:?} / {:?})", self.pos,
+                               fl.snap_pos[lane], fl.snap_pend[lane]).into());
+        };
+        let (nd, snap) = (fl.nd, 2 * lane + which);
+        Ok(self.flash_slot_ranges(fl.snap_slot(lane, which), true, |d| (snap * nd + d) * r))
+    }
+
+    /// A segment's tail on its way back: into the selected lane's pending snapshot slot and ring.
+    pub(crate) fn flash_tail_load(&self) -> Vec<(*mut u8, usize)> {
+        let (fl, lane) = (self.fl(), self.lane);
+        let which = 1 - fl.snap_cur[lane];
+        let (nd, snap, r) = (fl.nd, 2 * lane + which, 64 * 256);
+        self.flash_slot_ranges(fl.snap_slot(lane, which), true, |d| (snap * nd + d) * r)
+    }
+
+    /// After a chain of segments was read (the last one's tail is in the pending slot): the lane's
+    /// working KDA state, conv rows and rings as they were at n, that slot its pending snapshot.
+    pub(crate) fn flash_after_disk_load(&mut self, n: usize) -> Result<()> {
+        let lane = self.lane;
+        let fl = self.fl.as_mut().unwrap();
+        let which = 1 - fl.snap_cur[lane];
+        fl.snap_pend[lane] = Some(n);
+        // the committed snapshot was the lane's old sequence's (the load did not go through set_pos)
+        fl.snap_pos[lane] = None;
+        fl.snap_want[lane] = None;
+        // nothing of the lane's last pass is its sequence's any more: no replay inside it
+        fl.last[lane] = None;
+        let (from, to) = (fl.snap_slot(lane, which), 2 * lane + fl.parity[lane]);
+        self.flash_copy_slot(from, to)?;
+        self.flash_copy_ring(lane, 2 * lane + which, false)
+    }
+
+    /// The bytes a segment's tail adds to its file (the store's budget).
+    pub(crate) fn flash_tail_bytes(&self) -> u64 {
+        if self.fl.is_none() {
+            return 0;
+        }
+        let r = 64 * 256;
+        self.flash_slot_ranges(0, false, |d| d * r).iter().map(|x| x.1 as u64).sum()
+    }
+
     /// TIDELM_FLASH_DUMP=PREFIX (checks only: eager passes, never under graph capture): each decoder
     /// pass writes `bytes` at `ptr` to PREFIX.p{first position}.NAME.bin - the tokens and the mHC
     /// streams after each layer below TIDELM_FLASH_DUMP_MAX (default all) - for tools/flash_ref.py

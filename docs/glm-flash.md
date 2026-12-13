@@ -587,13 +587,34 @@ positions the native boot leaves 12.4 GiB where it leaves 3.7-3.9 GiB (tools/mem
 Native is +3.9% prose, +7% code, +5% prefill, and frees the 19 GB dense download: the disk cost is
 the pack only (97.4 GB).
 
-The limits, plainly: `GLM_DRAFT_VOCAB` (the listed-vocabulary draft head) is off in this mode,
+The limits, plainly: `GLM_DRAFT_VOCAB` (the listed-vocabulary draft head) is off in this mode by default,
 because it gathers rows of `lm_head` as BF16 and an EXL3 head cannot be gathered that way; the
-verifier still scores every id, so it costs draft speed, not correctness.
+verifier still scores every id, so it costs draft speed, not correctness. `GLM_DRAFT_VOCAB_EXL3=1`
+(opt-in, below) turns the list on here too.
 
 The answers were not scored. The generation gate passed 5/6 outright; the sixth (HTML) wrote a
 complete 895-token page and stopped 5 tokens under the gate's 900-token floor
 (`gate-exl3-native4.json`, the boot above). The floor test catches collapse, not quality.
+
+### Listed draft head under an EXL3 lm_head, opt-in (2026-12-13)
+
+`GLM_DRAFT_VOCAB_EXL3=1` (default off; with it unset nothing in the boot or the passes changes) builds the listed
+draft head of `GLM_DRAFT_VOCAB` / `GLM_DRAFT_VOCAB_ROWS` (57,344 ids by default, `GLM_DRAFT_VOCAB=all` still turns
+it off) from the EXL3 `lm_head` itself. An EXL3 matrix is `W_eff = diag(suh) H_K Q H_N diag(svh) / 128` (`H`: the
+128-block Walsh-Hadamard that `exl3m_dense_rot` applies to the input and `exl3m_dense_out` to the output, `Q` the
+unpacked trellis), so a listed id's row is not a column of `Q`: its whole 128-block of N is rotated in.
+`Exl3Mat::draft_fp8` reads the resident trellis one 16-row k tile at a time (`glm_exl3_unpack_cb`, K = 16), rotates the
+tile's rows along N and keeps the listed columns (`glm_exl3_head_n`, a stage of 128 k x ids fp16), and per 128-block of K
+rotates along K, applies `suh`, rounds to bf16 and quantizes to FP8 E4M3 with 32 x 32 UE8M0 scales exactly as
+`ds_quant_fp8_block32` does the BF16 head (`glm_draft_k_quant`). The result is a `Lin::Fp8` [ids][4096] that the draft
+passes run through the same FP8 GEMV as the BF16 checkpoints' draft head; the verify pass keeps the EXL3 head.
+
+Memory: 57,344 x 4,096 B codes + 1,792 x 128 B scales = 0.219 GiB (40,960 ids: 0.156 GiB). Transient at load: the tile
+(5.0 MB), the stage (14.7 MB) and the rank map (0.6 MB), freed before the layers load; the peak is +0.24 GiB.
+
+The draft only proposes: an unlisted token has q = 0 and ends its round's chain (serve.rs's 4% gate, unchanged), the
+verifier scores every id, so greedy output is the same tokens and sampled rejection sampling stays exact. What moves is
+the drafts' values (FP8 rows of the EXL3 head) and so acceptance and speed - A/B it (`GLM_DRAFT_VOCAB_EXL3=0` vs `1`).
 
 ### INT8 dense prefill, opt-in (2026-11-30)
 

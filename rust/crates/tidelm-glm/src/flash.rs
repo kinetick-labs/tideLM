@@ -88,6 +88,13 @@ pub fn draft_ids_from(builtin: &str, default_rows: usize, vocab: usize) -> Resul
     Ok(Some(tidelm_engine::draft_vocab::select(&order, rows, vocab)?))
 }
 
+/// GLM_DRAFT_VOCAB_EXL3=1: the listed draft head also under GLM_FLASH_DENSE=exl3 (default off: the draft passes
+/// score every id, as before this switch existed). It moves the drafts' values (FP8 rows of the EXL3 head, not its
+/// trellis), never the verify pass's: greedy output is the same tokens, only acceptance can move.
+fn draft_exl3() -> bool {
+    matches!(std::env::var("GLM_DRAFT_VOCAB_EXL3").as_deref(), Ok("1"))
+}
+
 fn u16s(b: &[u8]) -> Vec<u16> {
     b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
 }
@@ -252,12 +259,22 @@ pub fn load_weights(model_dir: &Path, cfg: &GlmConfig, rank: usize, world: usize
     let head = d.matrix(&["lm_head"], SPLIT_HEAD, Cut::N, &[("lm_head.weight".into(), hcut(vl))])?;
     let norm = d.bf16_dev(&format!("{P}norm.weight"))?;
     let mut bytes = 2 * cfg.vocab * h + head.bytes();
-    // one box, MTP: the draft passes' head over the listed ids
-    let draft = match draft_ids(cfg.vocab)?.filter(|_| world == 1 && cfg.mtp && !d.exl3()) {
+    // one box, MTP: the draft passes' head over the listed ids. An EXL3 lm_head cannot be gathered row by row, so
+    // under GLM_FLASH_DENSE=exl3 the list is opt-in (GLM_DRAFT_VOCAB_EXL3=1): its rows are unpacked from the EXL3
+    // head into FP8 at load (Exl3Mat::draft_fp8). Off, the draft passes score every id as before.
+    let draft = match draft_ids(cfg.vocab)?.filter(|_| world == 1 && cfg.mtp && (!d.exl3() || draft_exl3())) {
         Some(ids) => {
-            let (w, k) = d.gather("lm_head.weight", &ids)?;
-            let head = d.lin(w, ids.len(), k, 1)?;
-            log(&format!("[flash] draft head: {} of {} ids listed ({:.0} MB; GLM_DRAFT_VOCAB=all for none)", ids.len(), cfg.vocab,
+            let (head, how) = if d.exl3() {
+                let m = head.exl3().ok_or("GLM_DRAFT_VOCAB_EXL3=1 without an EXL3 lm_head")?;
+                if (m.k, m.n) != (cfg.hidden, cfg.vocab) {
+                    return Err(format!("GLM_DRAFT_VOCAB_EXL3=1: lm_head is {} x {}, not {} x {}", m.k, m.n, cfg.hidden, cfg.vocab).into());
+                }
+                (Lin::Fp8(m.draft_fp8(st, &ids)?), "FP8, unpacked from the EXL3 lm_head")
+            } else {
+                let (w, k) = d.gather("lm_head.weight", &ids)?;
+                (d.lin(w, ids.len(), k, 1)?, "gathered from lm_head")
+            };
+            log(&format!("[flash] draft head: {} of {} ids listed ({:.0} MB, {how}; GLM_DRAFT_VOCAB=all for none)", ids.len(), cfg.vocab,
                          head.bytes() as f64 / 1e6));
             bytes += head.bytes();
             let mut listed = vec![false; cfg.vocab];

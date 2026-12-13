@@ -1975,6 +1975,95 @@ __global__ void __launch_bounds__(256) exl3_unpack_i8t_kernel(const uint32_t* __
     }
 }
 
+// Listed draft head over an EXL3 lm_head (GLM_DRAFT_VOCAB_EXL3=1): the head's effective weight is
+// W_eff = diag(suh) H_K Q H_N diag(svh) / 128 (H a 128-block Walsh-Hadamard along K and along N, Q the
+// unpacked trellis [K][N]; exl3m_dense_rot / exl3m_dense_out are its two sides), so a listed id's FP8 row
+// is built in two passes over 16-row k tiles of Q, never holding more than a tile of the unpacked head:
+//   exl3_head_n_kernel: a tile's rows, H_N * svh / sqrt(128) over each 128-block of N, only the listed
+//                       columns kept: stage [128 k][ids] (fp16)
+//   draft_k_quant_kernel: a 128-block of K done (stage), H_K * suh / sqrt(128) along k per id, rounded to bf16
+//                       (the BF16 head's input to quant_fp8_block32_kernel), then that kernel's own 32 x 32
+//                       block quantization (scale 2^ceil(log2(amax / 448)), UE8M0), written at k0 of codes
+//                       [ids][K] and scales [ids / 32][K / 32].
+__device__ __forceinline__ void fwht128_lanes(float (&v)[4], int lane) {
+    float a = v[0] + v[1], b = v[0] - v[1], c = v[2] + v[3], d = v[2] - v[3];
+    v[0] = a + c; v[1] = b + d; v[2] = a - c; v[3] = b - d;
+#pragma unroll
+    for (int m = 1; m < 32; m <<= 1) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float o = __shfl_xor_sync(0xffffffffu, v[j], m);
+            v[j] = (lane & m) ? o - v[j] : v[j] + o;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(32) exl3_head_n_kernel(const __half* __restrict__ W, int N, const __half* __restrict__ svh,
+                                                         const int* __restrict__ rank, int ids, int krow0,
+                                                         __half* __restrict__ stage) {
+    pdl_enter();
+    const int r = blockIdx.y, lane = threadIdx.x;
+    const int n = blockIdx.x * 128 + 4 * lane;
+    const uint2 raw = *reinterpret_cast<const uint2*>(W + (int64_t)r * N + n);
+    const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+    const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+    float v[4] = {a.x, a.y, b.x, b.y};
+    fwht128_lanes(v, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int id = rank[n + j];
+        if (id >= 0) stage[(int64_t)(krow0 + r) * ids + id] = __float2half_rn(v[j] * 0.08838834764831845f * __half2float(svh[n + j]));
+    }
+}
+
+__global__ void __launch_bounds__(128) draft_k_quant_kernel(const __half* __restrict__ stage, int ids, const __half* __restrict__ suh,
+                                                            int K, int k0, uint8_t* __restrict__ codes, uint8_t* __restrict__ scales) {
+    pdl_enter();
+    __shared__ float t[32][132];
+    const int id0 = blockIdx.x * 32, i = threadIdx.x & 31, part = threadIdx.x >> 5;
+    for (int k = part; k < 128; k += 4) t[i][k] = __half2float(stage[(int64_t)k * ids + id0 + i]);
+    __syncthreads();
+    for (int h = 1; h < 128; h <<= 1) {
+        for (int p = part; p < 64; p += 4) {
+            const int j = (p / h) * 2 * h + (p % h);
+            const float a = t[i][j], b = t[i][j + h];
+            t[i][j] = a + b;
+            t[i][j + h] = a - b;
+        }
+        __syncthreads();
+    }
+    // warp "part" owns the 32 k of sub-block part (a thread: one id's row of it)
+    float amax = 0.f;
+    for (int kk = 0; kk < 32; ++kk) {
+        const int k = part * 32 + kk;
+        const float v = bf(to_bf(t[i][k] * 0.08838834764831845f * __half2float(suh[k0 + k])));
+        t[i][k] = v;
+        amax = fmaxf(amax, fabsf(v));
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    amax = fmaxf(amax, 448.f * exp2f(-126.f));
+    float e = ceilf(log2f(amax / 448.f));
+    if (amax > 448.f * exp2f(e)) e += 1.f;
+    const float bs = fminf(fmaxf(e + 127.f, 0.f), 255.f);
+    if (i == 0) scales[(int64_t)blockIdx.x * (K / 32) + k0 / 32 + part] = (uint8_t)bs;
+    const float inv = exp2f(127.f - bs);
+    uint32_t w[8];
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+        uint32_t x = 0;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const uint8_t code = (uint8_t)__nv_cvt_float_to_fp8(t[i][part * 32 + q * 4 + c] * inv, __NV_SATFINITE, __NV_E4M3);
+            x |= (uint32_t)code << (8 * c);
+        }
+        w[q] = x;
+    }
+    uint4* dst = reinterpret_cast<uint4*>(codes + (int64_t)(id0 + i) * K + k0 + part * 32);
+    dst[0] = make_uint4(w[0], w[1], w[2], w[3]);
+    dst[1] = make_uint4(w[4], w[5], w[6], w[7]);
+}
+
 // fp4_moe.build_routing's member codes for the EXL3 kernels: a block's pair p -> (p / K) * 32 +
 // p % K (row, pick), -1 kept; and the used blocks' count (block_slot >= 0 is a prefix).
 __global__ void member_codes_kernel(const int* __restrict__ pair, int n, int K, int* __restrict__ out) {
@@ -2553,6 +2642,27 @@ int glm_exl3_unpack_i8t(void* stream, const void* trellis, int K, int N, int bit
     if (K % 64 || N % 128 || cb < 2 || cb > 6 || bits > 16 || ((uintptr_t)wt & 15)) return 1;
     pdl_launch(exl3_unpack_i8t_kernel, dim3(K / 64, N / 128), 256, 0, GST, static_cast<const uint32_t*>(trellis), N / 16, K,
                bits, cb, inv, static_cast<int8_t*>(wt));
+    GRET;
+}
+
+// Listed draft head over an EXL3 lm_head, pass 1: a tile of rows w [rows][N] fp16 (the unpacked trellis of k tile rows
+// krow0 .. krow0 + rows of a 128-block) -> stage [128][ids] at those rows. rank [N] int32: the listed column's index, -1
+// when not listed. 1: not applicable.
+int glm_exl3_head_n(void* stream, const void* w, int N, int rows, const void* svh, const void* rank, int ids, int krow0,
+                    void* stage) {
+    if (N % 128 || rows < 1 || rows > 128 || krow0 < 0 || krow0 + rows > 128 || ids < 1 || ((uintptr_t)w & 15) ||
+        ((uintptr_t)stage & 15)) return 1;
+    pdl_launch(exl3_head_n_kernel, dim3(N / 128, rows), 32, 0, GST, static_cast<const __half*>(w), N, static_cast<const __half*>(svh),
+               static_cast<const int*>(rank), ids, krow0, static_cast<__half*>(stage));
+    GRET;
+}
+
+// pass 2: stage [128][ids] (the 128-block of K at k0 complete) -> FP8 codes [ids][K] columns k0 .. k0 + 128 and their
+// UE8M0 scales [ids / 32][K / 32]. 1: not applicable.
+int glm_draft_k_quant(void* stream, const void* stage, int ids, const void* suh, int K, int k0, void* codes, void* scales) {
+    if (ids % 32 || K % 128 || k0 % 128 || k0 < 0 || k0 + 128 > K || ((uintptr_t)codes & 15) || ((uintptr_t)stage & 15)) return 1;
+    pdl_launch(draft_k_quant_kernel, dim3(ids / 32), 128, 0, GST, static_cast<const __half*>(stage), ids,
+               static_cast<const __half*>(suh), K, k0, static_cast<uint8_t*>(codes), static_cast<uint8_t*>(scales));
     GRET;
 }
 

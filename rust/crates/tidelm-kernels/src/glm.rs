@@ -81,6 +81,17 @@ extern "C" {
     /// int8 dense prefill: the trellis to int8 Wt [N][K] (q = rint(v * inv)); 1 not applicable
     pub fn glm_exl3_unpack_i8t(stream: CudaStream, trellis: *const c_void, k: c_int, n: c_int, bits: c_int, cb: c_int,
                                inv: f32, wt: *mut c_void) -> c_int;
+    /// Listed draft head over an EXL3 lm_head (weights::Exl3Mat::draft_fp8), pass 1: an unpacked tile's rows
+    /// w [rows][N] fp16 (rows 1..=128 at stage rows krow0..) -> stage [128][ids] fp16: H_N * svh / sqrt(128) over each
+    /// 128-block of N, the columns whose rank [N] (int32: the listed column's index, -1 unlisted) is >= 0 kept.
+    /// 1: not applicable (N % 128, rows, krow0, alignment)
+    pub fn glm_exl3_head_n(stream: CudaStream, w: *const c_void, n: c_int, rows: c_int, svh: *const c_void, rank: *const c_void,
+                           ids: c_int, krow0: c_int, stage: *mut c_void) -> c_int;
+    /// pass 2: stage [128][ids] (a 128-block of K complete) -> FP8 E4M3 codes [ids][K] columns k0..k0 + 128 and their
+    /// UE8M0 scales [ids / 32][K / 32] (H_K * suh / sqrt(128) per id, bf16-rounded, ds_quant_fp8_block32's 32 x 32
+    /// blocks). 1: not applicable (ids % 32, K % 128, k0 % 128, alignment)
+    pub fn glm_draft_k_quant(stream: CudaStream, stage: *const c_void, ids: c_int, suh: *const c_void, k: c_int, k0: c_int,
+                             codes: *mut c_void, scales: *mut c_void) -> c_int;
     pub fn glm_member_codes(stream: CudaStream, pair: *const c_void, n: c_int, k: c_int, out: *mut c_void) -> c_int;
     pub fn glm_count_live(stream: CudaStream, block_slot: *const c_void, nb: c_int, out: *mut c_void) -> c_int;
     pub fn glm_quant_kvb(stream: CudaStream, w: *const c_void, rows: c_int, q: *mut c_void, s_rows: *mut c_void) -> c_int;

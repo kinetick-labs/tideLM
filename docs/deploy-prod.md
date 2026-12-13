@@ -32,6 +32,7 @@ Both scripts log to `~/tidelm-prod-switch.log`.
 | adapt out of the TTFT | `TIDELM_ADAPT_ASYNC_TTFT=1` | PR #14: `eng.adapt(512)` after the first token; mode 1 bit-exact, cold 8k TTFT −0.8 s (−10 %), domain shift −0.45 s; the 2nd token waits for the cold adapt |
 | copier + lookup drafts | `GLM_COPY=1`, `GLM_LOOKUP=8` | rounds copying a span of the prompt (file rewrite / JSON replay) 47 → 78 tok/s (+66 %), short n=1 −2.9 %, n=2 +0.8 %, gate 6/6, MemAvailable min −0.19 GiB |
 | listed draft head (EXL3) | `GLM_DRAFT_VOCAB_EXL3=1` | PR #17: 57,344-id FP8 draft head built from the EXL3 `lm_head` at load (verifier unchanged, greedy same tokens); short n=1 +10.1 %, n=2 +2.3 %, gate 6/6, +0.22 GiB |
+| shared prefix KDA store | `TIDELM_SHARED_PREFIX_KDA=1`, `TIDELM_PREFIX_CACHE_DIR=…/tidelm-rust-state/prefix-cache`, `_MAX_ENTRIES=8`, `_GB=16`, `_MIN=512`, `TIDELM_PREFIX_CUTS=2`, `TIDELM_PREFIX_STAGE_MB=16` | PR #19: disk segments with the KDA state shared by both lanes, message-boundary cuts; 7k prompt concurrent TTFT ÷10.5 / ÷70, after eviction ÷31, restore 40 ms, `O_DIRECT` (no page-cache leak), gate 6/6, MemAvailable min flat |
 | c4s75 | `GLM_LANE_CHUNK=4096`, `GLM_PREFILL_SHARE=0.75` | 2nd-request TTFT beside a decoding lane |
 | thinking | `TIDELM_THINKING_BUDGET=1024`, `TIDELM_THINKING_RESERVE=1024` | TensorFold's `--thinking-budget 1024 --thinking-reserve 1024` (PR #9 + #10) |
 | reasoning effort | `GLM_REASONING_EFFORT=max` | the chat template's default (`low`/`high` honoured, anything else → Max): what TensorFold renders when a request sends no effort. `low` makes the model close `</think>` at once |
@@ -42,13 +43,14 @@ Both scripts log to `~/tidelm-prod-switch.log`.
 Requires: PR #10 (the GLM decode loop applying the budget and answer limit). Without it the budget
 never fires on GLM and the answer is not limited after an early `</think>`. `TIDELM_ADAPT_ASYNC_TTFT`
 needs PR #14 (`scripts/rust-up.sh` forwards it; without it the variable is silently dropped). `GLM_DRAFT_VOCAB_EXL3`
-needs PR #17 (the engine and `scripts/rust-up.sh`'s forwarding; with an older binary or checkout it is a no-op).
+needs PR #17 (the engine and `scripts/rust-up.sh`'s forwarding; with an older binary or checkout it is a no-op). `TIDELM_SHARED_PREFIX_KDA`
+needs PR #19 (same; `deploy/prod/install.sh` creates `TIDELM_PREFIX_CACHE_DIR`, which `rust-up.sh` mounts read-write).
 
 ## Build
 
 ```bash
 git clone https://github.com/kinetick-labs/tideLM.git ~/tidelm-prod   # or a worktree
-cd ~/tidelm-prod && git checkout main                                 # with #13 + #14 + #17 merged
+cd ~/tidelm-prod && git checkout main                                 # with #13 + #14 + #17 + #19 merged
 # the build cache keeps old object files when the checkout's mtimes are older than the cached ones:
 # touch the sources so tidelm-kernels / tidelm-glm really recompile (~7 min, not seconds)
 find . -path ./.git -prune -o -type f -exec touch {} +
@@ -58,7 +60,7 @@ docker cp "$cid:/usr/local/bin/tidelm-server" ~/tidelm-rust-bin/tidelm-server-pr
 ```
 
 Check the binary is the new one before swapping it in: `strings tidelm-server-prod | grep -c
-TIDELM_ADAPT_ASYNC_TTFT` and `GLM_DRAFT_VOCAB_EXL3` (PR #17) above 0 and ~102.3 MB (the #13 specializations add ~4.3 MB; nvcc 108 s → 384 s).
+TIDELM_ADAPT_ASYNC_TTFT`, `GLM_DRAFT_VOCAB_EXL3` (PR #17) and `TIDELM_SHARED_PREFIX_KDA` (PR #19) above 0 and ~102.3 MB (the #13 specializations add ~4.3 MB; nvcc 108 s → 384 s).
 
 `IMAGE=tidelm:pg` is the serving image (CUDA libs, NCCL); the binary is mounted from `RUST_BIN`.
 
@@ -154,6 +156,21 @@ Spark E2E on `:8000`, prod profile, A1 off / B1 on / A2 off:
 | #17 short n=2 | 44.20 tok/s | 45.21 tok/s | +2.3 % |
 | #17 mean over 18 requests (greedy, sampled, pf8k) | 34.71 tok/s | 35.64 tok/s | +2.7 %, pf8k TTFT flat |
 | #17 gate, MemAvailable min | 6/6, 6.92 GiB | 6/6, 6.69 GiB | draft head 57,344 ids, 235 MB |
+
+## shared prefix KDA store (2026-12-13, PR #19)
+
+Spark E2E on `:8000`, prod profile, A1 off / B1 `TIDELM_SHARED_PREFIX_KDA=1` / A2 off, 6,930-token prompt (shared ~6.9k prefix):
+
+| request | A1 off | B1 on | A2 off | B1 |
+|---|---|---|---|---|
+| cold A | 6305 ms | 6484 ms | 6346 ms | +2.5 % (cut [6916] saved in 70 ms) |
+| concurrent, lane C | 9882 ms | 940 ms | 9884 ms | ÷10.5 (restore 40 ms) |
+| concurrent, 2nd lane B | 13564 ms | 193 ms | 13567 ms | ÷70 (restore 40 ms) |
+| after eviction D | 6322 ms | 203 ms | 6334 ms | ÷31 (restore 40 ms) |
+
+Gate 6/6, short n=1 flat (32.1 → 31.9 tok/s), pf8k TTFT flat (7337 → 7379 ms), MemAvailable min 6.97 GiB
+(vs 6.95 / 7.01), Cached +0.10 GiB (vs +0.09 off: no page-cache leak for 685 MB / 4 segments written).
+Greedy A1==A2 6/6 but A1==B1 0/6: splitting the prefill at the cut changes the FP accumulation slightly.
 
 ## Open
 

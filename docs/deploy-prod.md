@@ -12,8 +12,9 @@ Files (`deploy/prod/`):
 | `glm53-tidelm.service` | systemd **user** unit; `Conflicts=glm53-tensorfold.service` (both ways) |
 | `glm53-tidelm.env.example` | the frozen, validated profile (copied to `~/.config/tidelm-prod/glm53-tidelm.env`) |
 | `install.sh` | copies the unit and the profile, `daemon-reload`; starts and enables nothing |
-| `switch-to-tidelm.sh` | refuses if `~/gpu.lock` is held; stops TensorFold, starts tideLM, waits for `/health`, runs `check.sh`; any failure → rollback |
-| `rollback-to-tensorfold.sh` | stops tideLM, starts TensorFold (default reserve, then transient `EXTRA_ENV=TENSORFOLD_MEMORY_RESERVE_GIB=4.3`, unset right after; `serve.sh` is never edited) |
+| `switch-to-tidelm.sh` | refuses if `~/gpu.lock` is held; stops TensorFold, starts tideLM, waits for `/health`, runs `check.sh`, updates Hermes (`hermes.sh apply` + a request through Hermes), then makes tideLM the boot default; any failure → rollback |
+| `rollback-to-tensorfold.sh` | stops tideLM, starts TensorFold (default reserve, then transient `EXTRA_ENV=TENSORFOLD_MEMORY_RESERVE_GIB=4.3`, unset right after; `serve.sh` is never edited), restores the boot default and the Hermes config |
+| `hermes.sh apply\|restore\|ping\|show` | Hermes (`hermes-agent` container, `~/Documents/Docker/Hermes/.hermes/config.yaml`): `apply` backs up to `config.yaml.bak-tidelm-<ts>`, sets the `glm` provider's `context_length` to 524288 (only that line), restarts Hermes; `restore` puts the previous value back |
 | `check.sh [PORT] [MODEL]` | `/health` 200, `/v1/models` 200 listing the model, a short chat, and the thinking cap (reasoning ≤ 1025, answer ≤ `max_tokens`) |
 
 Both scripts log to `~/tidelm-prod-switch.log`.
@@ -22,7 +23,10 @@ Both scripts log to `~/tidelm-prod-switch.log`.
 
 | setting | value | why |
 |---|---|---|
-| port / model id | `PORT=8083`, `SERVED_MODEL_NAME=GLM-5.3-Flash` | what the clients (mercury 192.168.1.70 / .71) call today |
+| port / model id | `PORT=8083`, `SERVED_MODEL_NAME=GLM-5.3-Flash` | what the clients (mercury 192.168.1.70 / .71, Hermes) call today |
+| context | `GLM_MAX_SEQ=524288`, `GLM_KV_TOKENS=1048576`, `GLM_LANES=2` | 2 requests at once, 524,288 positions each, KV 7.35 GB (TensorFold: 262,144) |
+| expert slots | `GLM_SLOTS=9300` | what fits beside the 2 × 524288 KV with ≥ 7 GiB MemAvailable |
+| expert skip | `TIDELM_EXPERT_SKIP_DECODE=0.07` | PR #6: decode +4 % prose / +8 % code, gate 6/6, NLL +0.045 |
 | INT8 dense prefill | `TIDELM_INT8_DENSE=1`, `_MIN=256` | PR #8: TTFT −6 % |
 | c4s75 | `GLM_LANE_CHUNK=4096`, `GLM_PREFILL_SHARE=0.75` | 2nd-request TTFT beside a decoding lane |
 | thinking | `TIDELM_THINKING_BUDGET=1024`, `TIDELM_THINKING_RESERVE=1024` | TensorFold's `--thinking-budget 1024 --thinking-reserve 1024` (PR #9 + #10) |
@@ -56,16 +60,15 @@ deploy/prod/check.sh 8083 GLM-5.3-Flash
 deploy/prod/rollback-to-tensorfold.sh  # back to TF at any time
 ```
 
-### Make it stick (only after a few hours on tideLM)
+### Boot default
 
-`switch-to-tidelm.sh` enables nothing, so a reboot brings TensorFold back (it is the enabled unit).
-To make tideLM the boot default:
+After its checks pass, `switch-to-tidelm.sh` enables `glm53-tidelm` and disables `glm53-tensorfold`,
+so a reboot keeps tideLM (otherwise TensorFold would come back at 262,144 while Hermes expects
+524,288). `rollback-to-tensorfold.sh` undoes it; by hand:
 
 ```bash
-systemctl --user disable glm53-tensorfold.service && systemctl --user enable glm53-tidelm.service
+systemctl --user disable glm53-tidelm.service && systemctl --user enable glm53-tensorfold.service
 ```
-
-and the reverse to undo it.
 
 ## Validation (2026-11-30, one Spark, budget 1024/1024 + INT8 + c4s75 + effort max)
 
@@ -90,6 +93,26 @@ TensorFold numbers: prod, same benches (`conc2.py`, `benchtok2.py`, 384-token an
 
 Prefill and memory favour tideLM; decode under real reasoning favours TensorFold (~5-10 %), which
 drafts with DFlash2 where tideLM uses MTP-7.
+
+## 2 × 524288 test and switch (2026-11-30, 22:00–22:24 UTC)
+
+Prod profile on :8000 before the switch (`~/pg-logs/prodw.sh`):
+
+| | result |
+|---|---|
+| boot, slots 9700 | MemAvailable 4.37 GiB → rejected (memguard kills under 4) |
+| boot, slots 9300 | 46 s, MemAvailable 7.81 GiB, KV 7.35 GB (524,288 a lane, 1,048,576 over 2) |
+| 499,855-token request (needle) | answered `48213-ORCHID`, TTFT 643 s, then 40.9 tok/s |
+| lane 2 during that prefill | 3 budget prompts served (~9.6 tok/s), BUDGET PASS (reasoning 1025) |
+| MemAvailable min (whole window) | **7.36 GiB** |
+| vision / ignore_eos | PASS (2.2 s) / PASS |
+| quality set | 6/6 (the grader logged 5/6: `17 \times 23` in LaTeX missed its regex; the answer is right) |
+| decode n=1 / n=2 aggregate (tok/s) | 34.3 / 44.2 |
+| gate | 6/6 |
+
+Then `switch-to-tidelm.sh`: health/models 200, chat, budget (rt 1025), Hermes 262144 → 524288,
+restarted, request through Hermes `OK`, boot default switched. On :8083 after: check.sh, vision and
+Hermes all pass, MemAvailable 7.6 GiB.
 
 ## Open
 

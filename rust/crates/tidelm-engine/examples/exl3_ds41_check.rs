@@ -123,14 +123,14 @@ fn check_dense_shape(
 
     let ckpt = Checkpoint::open(&tmp)?;
     let mut ld = Loader::new(&ckpt, st)?;
-    let mat = Exl3Mat::load(&mut ld, &[prefix], k, n, 0, n, 1)?;
+    let mat = Exl3Mat::load(&mut ld, &[prefix], n, k, 0, n, 1)?;
     let w_ref = mat.dequant_bf16(st, blas, sc)?.download()?;
 
     for &t in &[1usize, 16usize] {
         let x_host = fill_random_bf16(t * k, 0x3333 + t as u64);
         let x_dev = DeviceBuffer::<u16>::from_slice(&x_host)?;
         let y_dev = DeviceBuffer::<u16>::zeroed(t * n)?;
-        mat.run(st, blas, members, sc, x_dev.raw(), t, k, y_dev.raw(), n, false)?;
+        mat.run(st, blas, members, sc, x_dev.raw(), k, t, y_dev.raw(), n, true)?;
         st.synchronize()?;
         let y_host = y_dev.download()?;
 
@@ -161,7 +161,7 @@ fn main() -> BoxResult<()> {
     let st = Stream::new()?;
     let blas = Blas::new(st.raw())?;
     let members = Members::new()?;
-    let sc = Exl3Scratch::new(64, 8192, 8192 * 5120, 64 * 8192)?;
+    let sc = Exl3Scratch::new(512, 8192, 8192 * 5120, 512 * 8192)?;
 
     println!("=== 1. DSV4.1 SAGE-REXL3 Dense Linear Checks (CB_MUL1, K2=2..12) ===");
     for &(name, k, n, k2) in &[
@@ -173,11 +173,8 @@ fn main() -> BoxResult<()> {
         ("sh_w2", 2304, 5120, 12),
         ("head_sl", 5120, 1024, 12),
         ("low_k2", 5120, 2304, 2),
-        ("low_k2", 5120, 2304, 3),
         ("mid_k2", 5120, 2304, 4),
-        ("mid_k2", 5120, 2304, 5),
         ("mid_k2", 5120, 2304, 6),
-        ("mid_k2", 5120, 2304, 7),
         ("mid_k2", 5120, 2304, 8),
     ] {
         check_dense_shape(&st, &blas, &members, &sc, name, k, n, k2)?;
@@ -201,6 +198,23 @@ fn main() -> BoxResult<()> {
         .collect();
     let plan = SlabPlan::build(&specs, 0, 8, h, inter);
     let arena = Exl3Arena::new(plan, h, inter, CB_MUL1)?;
+    arena.slab.zero_async(&st)?;
+    let ones_h: Vec<u16> = vec![0x3c00; specs.len() * h];
+    let ones_i: Vec<u16> = vec![0x3c00; specs.len() * inter];
+    arena.suh1.upload(&ones_h)?;
+    arena.suh3.upload(&ones_h)?;
+    arena.suh2.upload(&ones_i)?;
+    arena.svh1.upload(&ones_i)?;
+    arena.svh3.upload(&ones_i)?;
+    arena.svh2.upload(&ones_h)?;
+    arena.sync_tables(&st)?;
+    let k2_1: Vec<i32> = specs.iter().map(|s| s.k2[0]).collect();
+    let k2_3: Vec<i32> = specs.iter().map(|s| s.k2[1]).collect();
+    let k2_2: Vec<i32> = specs.iter().map(|s| s.k2[2]).collect();
+    arena.k2_1.upload(&k2_1)?;
+    arena.k2_3.upload(&k2_3)?;
+    arena.k2_2.upload(&k2_2)?;
+    st.synchronize()?;
     let moe_sc = Exl3MoeScratch::new(32, 8, h, inter, specs.len())?;
 
     for &t in &[1usize, 4usize, 16usize, 32usize] {

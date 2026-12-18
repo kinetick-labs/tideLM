@@ -117,6 +117,8 @@ pub struct ResStats {
     pub preload: usize,
     pub preload_mb: u64,
     pub preload_s: f64,
+    /// GLM_PF_LOAD: the prefill load points' coverage counters and reads (pfload.rs)
+    pub pf: crate::pfload::PfStats,
 }
 
 /// One conversation's cumulative votes: `vote` (a phase's routed weight per (layer, expert))
@@ -399,11 +401,11 @@ pub struct AdaptAsync {
 }
 
 /// One record for a reader thread: where it is in the pack, where its nine tensors go.
-struct ReadJob {
-    off: u64,
-    nbytes: usize,
-    dsts: [(usize, usize); 9],
-    done: mpsc::Sender<std::result::Result<(), String>>,
+pub(crate) struct ReadJob {
+    pub(crate) off: u64,
+    pub(crate) nbytes: usize,
+    pub(crate) dsts: [(usize, usize); 9],
+    pub(crate) done: mpsc::Sender<std::result::Result<(), String>>,
 }
 
 impl HotAsync {
@@ -416,7 +418,7 @@ impl HotAsync {
 /// `threads` readers, each with its own O_DIRECT handle, staging buffer and stream (made here, so a
 /// reader that cannot start fails its caller, not a read): a job's record read from the pack and
 /// copied into its slot's tensors, then `done`.
-fn readers(pack: &Pack, threads: usize) -> Result<mpsc::Sender<ReadJob>> {
+pub(crate) fn readers(pack: &Pack, threads: usize) -> Result<mpsc::Sender<ReadJob>> {
     let (tx, rx) = mpsc::channel::<ReadJob>();
     let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
     for _ in 0..threads {
@@ -797,7 +799,7 @@ impl Engine {
     }
 
     /// Whether (layer, expert) is a background adaptation's newcomer still loading.
-    fn adapt_pending(&self, i: usize) -> bool {
+    pub(crate) fn adapt_pending(&self, i: usize) -> bool {
         self.adapt_bg.as_ref().is_some_and(|a| a.newcomers.contains(&i))
     }
 
@@ -958,6 +960,9 @@ impl Engine {
     /// pick if it qualifies.
     pub(crate) fn hot_point(&mut self, l: usize, t: usize, idx: usize, n_layers: usize) -> Result<()> {
         self.hot_release()?;
+        // GLM_HOT_MUST first (pfload.rs): every missed pick over its threshold, no budget; the
+        // rescue below then takes the heaviest of the rest (a must read is routable: lut_h >= 0)
+        self.must_point(l, t)?;
         let k = self.cfg.topk;
         let e = self.cfg.experts;
         let (min_share, per_step, slot, rescue) = match self.hot.as_ref() {
@@ -1026,8 +1031,42 @@ impl Engine {
         Ok(())
     }
 
-    /// _hot_keep / _pf_release for the read of the layer just computed.
+    /// GLM_HOT_MUST's reads for the layer just computed (pfload.rs must_point): each kept over the
+    /// weakest queued victim of its width, as a rescue is (hot_release), or dropped when none is
+    /// left. The copies out of the scratch slots are queued on the stream; the next must_point waits
+    /// for it before its reads overwrite them.
+    pub(crate) fn must_release(&mut self) -> Result<()> {
+        let e = self.cfg.experts;
+        let Some(live) = self.pf.as_mut().map(|p| std::mem::take(&mut p.must_live)) else { return Ok(()) };
+        for (slot, l, x, share) in live {
+            let i = l * e + x;
+            let bits = self.pack.record(l, x)?.bits;
+            if let Some((vl, ve, vs)) = self.take_victim(bits) {
+                self.arena.copy_slot(vs, slot, self.stream())?;
+                self.lut_h[vl * e + ve] = -1;
+                self.allowed_h[vl * e + ve] = 0;
+                self.res.owner[vs] = Some((l, x));
+                self.lut_h[i] = vs as i32;
+                self.allowed_h[i] = 1;
+                self.res.bg_until[i] = self.res.bg_period + BG_PROTECT;
+                self.lut_entry(vl * e + ve)?;
+                self.lut_entry(i)?;
+                self.res.stats.pf.must_kept += 1;
+                self.res.events.push(l, x, tidelm_engine::expert_map::EV_RESCUE, share, Some((vl, ve)));
+            } else {
+                self.lut_h[i] = -1;
+                self.allowed_h[i] = 0;
+                self.lut_entry(i)?;
+                self.res.stats.pf.must_dropped += 1;
+                self.res.events.push(l, x, tidelm_engine::expert_map::EV_DROPPED, share, None);
+            }
+        }
+        Ok(())
+    }
+
+    /// _hot_keep / _pf_release for the read of the layer just computed (and GLM_HOT_MUST's).
     pub(crate) fn hot_release(&mut self) -> Result<()> {
+        self.must_release()?;
         let e = self.cfg.experts;
         let Some(h) = self.hot.as_mut() else { return Ok(()) };
         let Some((l, x)) = h.live.take() else { return Ok(()) };
@@ -1100,6 +1139,9 @@ impl Engine {
     pub(crate) fn hot_begin(&mut self) {
         if let Some(h) = self.hot.as_mut() {
             h.reads = 0;
+        }
+        if self.pf.as_ref().is_some_and(|p| p.must.is_some()) {
+            self.res.stats.pf.must_passes += 1;
         }
     }
 

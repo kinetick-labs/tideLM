@@ -160,6 +160,25 @@ if [[ -n "${GLM_MODEL_DIR:-}" ]]; then
             echo "--- GLM_HOT_RESCUE=$GLM_HOT_RESCUE not applied: it rides on async hot reads (GLM_HOT=1, GLM_HOT_ASYNC=1)"
         fi
     fi
+    # GLM_HOT_MUST=TH (GLM_HOT_ASYNC=1): must-rescue, every missed decode pick with share >= TH read
+    # before its layer's MoE with no budget (GLM_HOT_RESCUE reads two a pass), into the prefill loads'
+    # scratch slots, kept over a victim after. Unset: the server's default, 0.3 (off without async hot
+    # reads); 0: off. Another TH is passed beside async hot reads only.
+    if [[ "${GLM_HOT_MUST:-}" == 0 ]]; then
+        args+=(--hot-must 0)
+    elif [[ -n "${GLM_HOT_MUST:-}" ]]; then
+        if [[ "${GLM_HOT:-0}" == 1 && "${GLM_HOT_ASYNC:-0}" == 1 ]]; then
+            args+=(--hot-must "$GLM_HOT_MUST")
+        else
+            echo "--- GLM_HOT_MUST=$GLM_HOT_MUST not applied: it rides on async hot reads (GLM_HOT=1, GLM_HOT_ASYNC=1)"
+        fi
+    fi
+    # GLM_PF_LOAD=TH: a prefill chunk's missing experts whose summed share over a MoE sub-chunk's
+    # rows reaches TH tokens' worth are read in before the layer's MoE instead of computing on
+    # substitutes (tidelm-glm pfload.rs), into GLM_PF_LOAD_SLOTS scratch slots (32) taken out of
+    # GLM_SLOTS' budget. Unset: the server's default, 4 (every family); 0: off
+    [[ -n "${GLM_PF_LOAD:-}" ]] && args+=(--pf-load "$GLM_PF_LOAD")
+    [[ -n "${GLM_PF_LOAD_SLOTS:-}" ]] && args+=(--pf-load-slots "$GLM_PF_LOAD_SLOTS")
     [[ "${GLM_GRAPHS:-1}" == 1 ]] && args+=(--graphs)
     # GLM_EXLR8_ROUND=exact|fast: an exlr8 pack's (tools/glm_pack_exlr8.py) and exlr8 dense matrices'
     # (tools/glm_exlr8_dense.py) codebook rounded to E4M3 as the format defines it, or in two
@@ -300,6 +319,11 @@ if [[ "${DSV41_HOT_READS:-1}" == 1 && "${DSV41_HOT_ASYNC:-1}" == 1 ]]; then
 else
     args+=(--hot-ring 0)
 fi
+# DSV41_PF_LOAD=TH: prefill loads (tidelm-engine pfload.rs): in a prompt's eager steps, a backbone
+# layer's missing experts with TH tokens' worth of the step's routing read into DSV41_PF_LOAD_SLOTS
+# scratch slots (32, out of RUST_BUDGET) before it routes. Unset: the server's default, 4; 0: off
+[[ -n "${DSV41_PF_LOAD:-}" ]] && args+=(--pf-load "$DSV41_PF_LOAD")
+[[ -n "${DSV41_PF_LOAD_SLOTS:-}" ]] && args+=(--pf-load-slots "$DSV41_PF_LOAD_SLOTS")
 if [[ "${DSV41_PREFIX_DISK:-1}" == 1 ]]; then
     args+=(--prefix-disk "${RUST_PREFIX_DIR:-$STATE/prefix-cache}" --prefix-disk-gb "${DSV41_PREFIX_DISK_GB:-20}"
            --prefix-disk-interval "${DSV41_PREFIX_DISK_MIN_INTERVAL_S:-300}" --prefix-disk-dedup "${DSV41_PREFIX_DISK_DEDUP:-1}")
@@ -373,7 +397,7 @@ fi
 # TIDELM_GLM_HOT_TRACE: GLM, rank 0 appends every decode pass's routing table and async hot reads to
 # this path (in a mounted directory), for tools/glm_hot_sim.py
 for v in TIDELM_MEM_LOG_MB TIDELM_GRAPH_CACHE TIDELM_STEP_SPLIT TIDELM_GLM_WIDE_DECODE_FROM TIDELM_GLM_ROUND_LOG TIDELM_PDL \
-         TIDELM_L2_PREFETCH TIDELM_GLM_EVICT_FIRST TIDELM_GLM_MLA_HALF TIDELM_GLM_INDEX_SIDE TIDELM_GLM_FAT TIDELM_GLM_HOT_TRACE TIDELM_GLM_VERIFY_PLAN TIDELM_GLM_ACT_PLAN TIDELM_GLM_PREFILL_CHECK TIDELM_GLM_HOT_ORACLE TIDELM_FLASH_HC_FUSED TIDELM_FLASH_PF TIDELM_FLASH_PF_O TIDELM_FLASH_PF_SH TIDELM_GLM_STAGE_LOG TIDELM_GLM_MTP_FAT EXL3_ROT4 TIDELM_KDA3 TIDELM_FP8_GU TIDELM_MLA_LOOP TIDELM_HC_FUSE EXL3_ROTW TIDELM_SKINNY_TALL TIDELM_GEMM_TUNE TIDELM_GEMM_TUNE_LOG TIDELM_TIGHT_GRID TIDELM_MLA_FP8K TIDELM_EXPERT_SKIP_DECODE TIDELM_EXPERT_SKIP_PREFILL TIDELM_FAT_ROT TIDELM_KDA_CHUNK TIDELM_INT8_DENSE TIDELM_INT8_DENSE_MIN TIDELM_ADAPT_ASYNC_TTFT TIDELM_ADAPT_LOG; do [[ -n "${!v:-}" ]] && envs+=("$v=${!v}"); done
+         TIDELM_L2_PREFETCH TIDELM_GLM_EVICT_FIRST TIDELM_GLM_MLA_HALF TIDELM_GLM_INDEX_SIDE TIDELM_GLM_FAT TIDELM_GLM_HOT_TRACE TIDELM_GLM_VERIFY_PLAN TIDELM_GLM_ACT_PLAN TIDELM_GLM_PREFILL_CHECK TIDELM_GLM_HOT_ORACLE TIDELM_FLASH_HC_FUSED TIDELM_FLASH_PF TIDELM_FLASH_PF_O TIDELM_FLASH_PF_SH TIDELM_GLM_STAGE_LOG TIDELM_GLM_MTP_FAT EXL3_ROT4 TIDELM_KDA3 TIDELM_FP8_GU TIDELM_MLA_LOOP TIDELM_HC_FUSE EXL3_ROTW TIDELM_SKINNY_TALL TIDELM_GEMM_TUNE TIDELM_GEMM_TUNE_LOG TIDELM_TIGHT_GRID TIDELM_MLA_FP8K TIDELM_EXPERT_SKIP_DECODE TIDELM_EXPERT_SKIP_PREFILL TIDELM_FAT_ROT TIDELM_KDA_CHUNK TIDELM_INT8_DENSE TIDELM_INT8_DENSE_MIN TIDELM_ADAPT_ASYNC_TTFT TIDELM_ADAPT_LOG TIDELM_GLM_DOORBELL TIDELM_DS_HEAD_FP8 TIDELM_DS_HC_FUSED; do [[ -n "${!v:-}" ]] && envs+=("$v=${!v}"); done
 for e in "${envs[@]}"; do envf+=(-e "$e"); done
 vols=() seen=" "
 for p in "${rw[@]}"; do [[ $seen == *" $p "* ]] && continue; seen+="$p "; vols+=(-v "$p:$p"); done

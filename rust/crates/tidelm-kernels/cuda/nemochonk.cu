@@ -450,11 +450,12 @@ __global__ void __launch_bounds__(128) nc_dsa_write_k_fp8_kernel(
     const __nv_bfloat16* __restrict__ k_in,
     uint8_t* __restrict__ k_cache,
     float* __restrict__ ks_cache,
-    int start_pos, int M
+    int start_pos, const int32_t* __restrict__ pos_dev, int M
 ) {
     const int m = (int)blockIdx.x;
     const int tid = (int)threadIdx.x;
     if (m >= M) return;
+    const int sp = pos_dev ? *pos_dev : start_pos;
     __shared__ float sh_max[4];
 
     const float v = b2f(k_in[(int64_t)m * 128 + tid]);
@@ -470,11 +471,11 @@ __global__ void __launch_bounds__(128) nc_dsa_write_k_fp8_kernel(
         float mant = frexpf(raw_s, &exp_i);
         float s = (mant > 0.5f) ? ldexpf(1.0f, exp_i) : ldexpf(1.0f, exp_i - 1);
         sh_max[0] = s;
-        ks_cache[start_pos + m] = s;
+        ks_cache[sp + m] = s;
     }
     __syncthreads();
     __nv_fp8_e4m3 q = __nv_fp8_e4m3(v / sh_max[0]);
-    k_cache[(int64_t)(start_pos + m) * 128 + tid] = *reinterpret_cast<uint8_t*>(&q);
+    k_cache[(int64_t)(sp + m) * 128 + tid] = *reinterpret_cast<uint8_t*>(&q);
 }
 
 __global__ void __launch_bounds__(128) nc_dsa_scores_kernel(
@@ -483,12 +484,13 @@ __global__ void __launch_bounds__(128) nc_dsa_scores_kernel(
     const uint8_t* __restrict__ k_cache,
     const float* __restrict__ ks_cache,
     float* __restrict__ scores_out,
-    int start_pos, int max_kv
+    int start_pos, const int32_t* __restrict__ pos_dev, int max_kv
 ) {
     const int m = (int)blockIdx.x;
     const int j = (int)(blockIdx.y * blockDim.x + threadIdx.x);
     if (j >= max_kv) return;
-    const int pos = start_pos + m;
+    const int sp = pos_dev ? *pos_dev : start_pos;
+    const int pos = sp + m;
     if (j > pos) {
         scores_out[(int64_t)m * max_kv + j] = -FLT_MAX;
         return;
@@ -541,12 +543,13 @@ __global__ void __launch_bounds__(128) nc_smqa_write_kv_fp8_kernel(
     uint8_t* __restrict__ v_cache,
     float* __restrict__ ks_cache,
     float* __restrict__ vs_cache,
-    int start_pos, int M
+    int start_pos, const int32_t* __restrict__ pos_dev, int M
 ) {
     const int m = (int)blockIdx.x;
     const int g = (int)blockIdx.y;
     const int tid = (int)threadIdx.x;
     if (m >= M) return;
+    const int sp = pos_dev ? *pos_dev : start_pos;
     __shared__ float sh_k[4], sh_v[4];
 
     const int col = g * 128 + tid;
@@ -566,13 +569,13 @@ __global__ void __launch_bounds__(128) nc_smqa_write_kv_fp8_kernel(
         float sk = fmaxf(mk / 448.0f, 1e-12f);
         float sv = fmaxf(mv / 448.0f, 1e-12f);
         sh_k[0] = sk; sh_v[0] = sv;
-        ks_cache[(int64_t)(start_pos + m) * 2 + g] = sk;
-        vs_cache[(int64_t)(start_pos + m) * 2 + g] = sv;
+        ks_cache[(int64_t)(sp + m) * 2 + g] = sk;
+        vs_cache[(int64_t)(sp + m) * 2 + g] = sv;
     }
     __syncthreads();
     __nv_fp8_e4m3 qk = __nv_fp8_e4m3(kv / sh_k[0]);
     __nv_fp8_e4m3 qv = __nv_fp8_e4m3(vv / sh_v[0]);
-    const int64_t dst = (int64_t)(start_pos + m) * 256 + col;
+    const int64_t dst = (int64_t)(sp + m) * 256 + col;
     k_cache[dst] = *reinterpret_cast<uint8_t*>(&qk);
     v_cache[dst] = *reinterpret_cast<uint8_t*>(&qv);
 }
@@ -585,7 +588,7 @@ __global__ void __launch_bounds__(256) nc_smqa_attn_kernel(
     const float* __restrict__ vs_cache,
     const int32_t* __restrict__ topk_idx,
     __nv_bfloat16* __restrict__ out,
-    int start_pos, int H, int topk, int fp8, float scale
+    int start_pos, const int32_t* __restrict__ pos_dev, int H, int topk, int fp8, float scale
 ) {
     const int m = (int)blockIdx.x;
     const int h = (int)blockIdx.y;
@@ -594,7 +597,8 @@ __global__ void __launch_bounds__(256) nc_smqa_attn_kernel(
     __shared__ float sh_sum[8];
 
     const float qv = b2f(q[((int64_t)m * H + h) * 256 + d]) * scale;
-    const int pos = start_pos + m;
+    const int sp = pos_dev ? *pos_dev : start_pos;
+    const int pos = sp + m;
     const int n_steps = (topk_idx == nullptr) ? (pos + 1) : topk;
 
     float m_max = -FLT_MAX;
@@ -802,6 +806,214 @@ __global__ void nc_embed_gather_kernel(
     out[idx] = table[(int64_t)tokens[m] * H + h];
 }
 
+
+__device__ __forceinline__ uint32_t nc_fp32_order_key(float v) {
+    uint32_t u = __float_as_uint(v);
+    uint32_t mask = (u & 0x80000000u) ? 0xffffffffu : 0x80000000u;
+    return u ^ mask;
+}
+
+// Exact GPU 4-pass 8-bit FP32 radix-select top-K (ascending index order, -1 padded).
+// Ties at the K-th value keep the lowest indices. Zero host sync; CUDA-graph capturable.
+__global__ void __launch_bounds__(256) nc_dsa_topk_select_f32_kernel(
+    const float* __restrict__ scores,
+    int64_t ld_scores,
+    int start_pos,
+    const int32_t* __restrict__ pos_dev,
+    int K,
+    int32_t* __restrict__ out_idx
+) {
+    const int m = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int sp = pos_dev ? *pos_dev : start_pos;
+    const int len = sp + m + 1;
+
+    const float* row = scores + (int64_t)m * ld_scores;
+    int32_t* out = out_idx + (int64_t)m * K;
+
+    if (len <= K) {
+        for (int j = tid; j < K; j += 256) {
+            out[j] = (j < len) ? j : -1;
+        }
+        return;
+    }
+
+    __shared__ int whist[8][256];
+    __shared__ int hist[256];
+    __shared__ uint32_t sh_prefix;
+    __shared__ int sh_remaining;
+    __shared__ int sh_warp_eq[8];
+    __shared__ int sh_warp_tk[8];
+
+    if (tid == 0) {
+        sh_prefix = 0u;
+        sh_remaining = K;
+    }
+    __syncthreads();
+
+    uint32_t mask = 0u;
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - pass * 8;
+        const uint32_t prefix = sh_prefix;
+        for (int i = tid; i < 8 * 256; i += 256) {
+            (&whist[0][0])[i] = 0;
+        }
+        __syncthreads();
+
+        int* my_hist = whist[warp];
+        for (int j = tid; j < len; j += 256) {
+            const uint32_t key = nc_fp32_order_key(row[j]);
+            if ((key & mask) == prefix) {
+                atomicAdd(&my_hist[(key >> shift) & 0xffu], 1);
+            }
+        }
+        __syncthreads();
+
+        int sum = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) sum += whist[w][tid];
+        hist[tid] = sum;
+        __syncthreads();
+
+        if (tid == 0) {
+            int rem = sh_remaining;
+            int acc = 0;
+            int chosen = 0;
+            for (int b = 255; b >= 0; --b) {
+                int c = hist[b];
+                if (acc + c >= rem) {
+                    chosen = b;
+                    break;
+                }
+                acc += c;
+            }
+            sh_remaining = rem - acc;
+            sh_prefix = prefix | ((uint32_t)chosen << shift);
+        }
+        __syncthreads();
+        mask |= (0xffu << shift);
+    }
+
+    const uint32_t thresh = sh_prefix;
+    const int eq_budget = sh_remaining;
+    int eq_written = 0;
+    int out_written = 0;
+
+    for (int base = 0; base < len; base += 256) {
+        const int j = base + tid;
+        bool is_gt = false;
+        bool is_eq = false;
+        if (j < len) {
+            const uint32_t key = nc_fp32_order_key(row[j]);
+            is_gt = (key > thresh);
+            is_eq = (key == thresh);
+        }
+
+        const unsigned eq_ballot = __ballot_sync(0xffffffffu, is_eq);
+        const int eq_lane_rank = __popc(eq_ballot & ((1u << lane) - 1u));
+        if (lane == 0) sh_warp_eq[warp] = __popc(eq_ballot);
+        __syncthreads();
+
+        int eq_warp_base = 0;
+        int eq_chunk_total = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w < warp) eq_warp_base += sh_warp_eq[w];
+            eq_chunk_total += sh_warp_eq[w];
+        }
+        const int eq_rank = eq_written + eq_warp_base + eq_lane_rank;
+        const bool take = is_gt || (is_eq && (eq_rank < eq_budget));
+
+        const unsigned tk_ballot = __ballot_sync(0xffffffffu, take);
+        const int tk_lane_rank = __popc(tk_ballot & ((1u << lane) - 1u));
+        if (lane == 0) sh_warp_tk[warp] = __popc(tk_ballot);
+        __syncthreads();
+
+        int tk_warp_base = 0;
+        int tk_chunk_total = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w < warp) tk_warp_base += sh_warp_tk[w];
+            tk_chunk_total += sh_warp_tk[w];
+        }
+        if (take) {
+            const int dst = out_written + tk_warp_base + tk_lane_rank;
+            if (dst < K) out[dst] = j;
+        }
+        eq_written += eq_chunk_total;
+        out_written += tk_chunk_total;
+        __syncthreads();
+    }
+}
+
+__global__ void __launch_bounds__(1024) nc_argmax_f32_kernel(
+    const float* __restrict__ logits,
+    int V,
+    int32_t* __restrict__ out_idx,
+    float* __restrict__ out_val
+) {
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    float best_v = -FLT_MAX;
+    int best_i = 0;
+
+    const int v4 = V >> 2;
+    const float4* l4 = reinterpret_cast<const float4*>(logits);
+    for (int i = tid; i < v4; i += 1024) {
+        const float4 x = l4[i];
+        const int base = i << 2;
+        if (x.x > best_v) { best_v = x.x; best_i = base; }
+        if (x.y > best_v) { best_v = x.y; best_i = base + 1; }
+        if (x.z > best_v) { best_v = x.z; best_i = base + 2; }
+        if (x.w > best_v) { best_v = x.w; best_i = base + 3; }
+    }
+    const int tail_start = v4 << 2;
+    for (int i = tail_start + tid; i < V; i += 1024) {
+        const float x = logits[i];
+        if (x > best_v) { best_v = x; best_i = i; }
+    }
+
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best_v, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, best_i, o);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+
+    __shared__ float sh_v[32];
+    __shared__ int sh_i[32];
+    if (lane == 0) {
+        sh_v[warp] = best_v;
+        sh_i[warp] = best_i;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float bv = sh_v[lane];
+        int bi = sh_i[lane];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            *out_idx = bi;
+            *out_val = bv;
+        }
+    }
+}
+
 } // namespace
 
 extern "C" {
@@ -894,20 +1106,28 @@ int nc_layernorm_bf16(void* stream, const void* x, const void* w, const void* b,
     NC_RET;
 }
 
-int nc_dsa_write_k_fp8(void* stream, const void* k_in, void* k_cache, void* ks_cache, int start_pos, int M) {
+int nc_dsa_write_k_fp8(void* stream, const void* k_in, void* k_cache, void* ks_cache, int start_pos, const void* pos_dev, int M) {
     if (M <= 0) return 0;
     nc_launch(nc_dsa_write_k_fp8_kernel, dim3((unsigned)M), dim3(128), 0, NC_ST,
               static_cast<const __nv_bfloat16*>(k_in), static_cast<uint8_t*>(k_cache),
-              static_cast<float*>(ks_cache), start_pos, M);
+              static_cast<float*>(ks_cache), start_pos, static_cast<const int32_t*>(pos_dev), M);
     NC_RET;
 }
 
-int nc_dsa_scores_f32(void* stream, const void* q, const void* w, const void* k_cache, const void* ks_cache, void* scores_out, int M, int start_pos, int max_kv) {
+int nc_dsa_scores_f32(void* stream, const void* q, const void* w, const void* k_cache, const void* ks_cache, void* scores_out, int M, int start_pos, const void* pos_dev, int max_kv) {
     if (M <= 0 || max_kv <= 0) return 0;
     nc_launch(nc_dsa_scores_kernel, dim3((unsigned)M, (unsigned)((max_kv + 127) / 128)), dim3(128), 0, NC_ST,
               static_cast<const __nv_bfloat16*>(q), static_cast<const __nv_bfloat16*>(w),
               static_cast<const uint8_t*>(k_cache), static_cast<const float*>(ks_cache),
-              static_cast<float*>(scores_out), start_pos, max_kv);
+              static_cast<float*>(scores_out), start_pos, static_cast<const int32_t*>(pos_dev), max_kv);
+    NC_RET;
+}
+
+int nc_dsa_topk_select_f32(void* stream, const void* scores, int64_t ld_scores, int M, int start_pos, const void* pos_dev, int K, void* out_idx) {
+    if (M <= 0 || K <= 0) return 0;
+    nc_launch(nc_dsa_topk_select_f32_kernel, dim3((unsigned)M), dim3(256), 0, NC_ST,
+              static_cast<const float*>(scores), ld_scores, start_pos, static_cast<const int32_t*>(pos_dev), K,
+              static_cast<int32_t*>(out_idx));
     NC_RET;
 }
 
@@ -920,22 +1140,31 @@ int nc_smqa_write_kv_bf16(void* stream, const void* k, const void* v, void* k_ca
     NC_RET;
 }
 
-int nc_smqa_write_kv_fp8(void* stream, const void* k, const void* v, void* k_cache, void* v_cache, void* ks_cache, void* vs_cache, int start_pos, int M) {
+int nc_smqa_write_kv_fp8(void* stream, const void* k, const void* v, void* k_cache, void* v_cache, void* ks_cache, void* vs_cache, int start_pos, const void* pos_dev, int M) {
     if (M <= 0) return 0;
     nc_launch(nc_smqa_write_kv_fp8_kernel, dim3((unsigned)M, 2), dim3(128), 0, NC_ST,
               static_cast<const __nv_bfloat16*>(k), static_cast<const __nv_bfloat16*>(v),
               static_cast<uint8_t*>(k_cache), static_cast<uint8_t*>(v_cache),
-              static_cast<float*>(ks_cache), static_cast<float*>(vs_cache), start_pos, M);
+              static_cast<float*>(ks_cache), static_cast<float*>(vs_cache),
+              start_pos, static_cast<const int32_t*>(pos_dev), M);
     NC_RET;
 }
 
-int nc_smqa_attn_bf16(void* stream, const void* q, const void* k_cache, const void* v_cache, const void* ks_cache, const void* vs_cache, const void* topk_idx, void* out, int M, int start_pos, int H, int topk, int fp8, float scale) {
+int nc_smqa_attn_bf16(void* stream, const void* q, const void* k_cache, const void* v_cache, const void* ks_cache, const void* vs_cache, const void* topk_idx, void* out, int M, int start_pos, const void* pos_dev, int H, int topk, int fp8, float scale) {
     if (M <= 0) return 0;
     nc_launch(nc_smqa_attn_kernel, dim3((unsigned)M, (unsigned)H), dim3(256), 0, NC_ST,
               static_cast<const __nv_bfloat16*>(q), k_cache, v_cache,
               static_cast<const float*>(ks_cache), static_cast<const float*>(vs_cache),
               static_cast<const int32_t*>(topk_idx), static_cast<__nv_bfloat16*>(out),
-              start_pos, H, topk, fp8, scale);
+              start_pos, static_cast<const int32_t*>(pos_dev), H, topk, fp8, scale);
+    NC_RET;
+}
+
+int nc_argmax_f32(void* stream, const void* logits_f32, int V, void* out_idx, void* out_val) {
+    if (V <= 0) return 0;
+    nc_launch(nc_argmax_f32_kernel, dim3(1), dim3(1024), 0, NC_ST,
+              static_cast<const float*>(logits_f32), V,
+              static_cast<int32_t*>(out_idx), static_cast<float*>(out_val));
     NC_RET;
 }
 

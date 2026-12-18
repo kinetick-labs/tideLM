@@ -18,11 +18,13 @@ extern "C" {
     pub fn nc_gdp_recurrence_bf16(stream: CudaStream, y: *const c_void, ldy: i64, g: *const c_void, beta: *const c_void, s: *mut c_void, out: *mut c_void, t: c_int, h: c_int, dv: c_int, k_h: c_int, q_dim: c_int, k_dim: c_int) -> c_int;
     pub fn nc_gdp_gate_rmsnorm_bf16(stream: CudaStream, o: *const c_void, z: *const c_void, ldz: i64, w: *const c_void, out: *mut c_void, m: c_int, d: c_int, g: c_int, eps: f32) -> c_int;
     pub fn nc_layernorm_bf16(stream: CudaStream, x: *const c_void, w: *const c_void, b: *const c_void, out: *mut c_void, m: c_int, d: c_int, eps: f32) -> c_int;
-    pub fn nc_dsa_write_k_fp8(stream: CudaStream, k_in: *const c_void, k_cache: *mut c_void, ks_cache: *mut c_void, start_pos: c_int, m: c_int) -> c_int;
-    pub fn nc_dsa_scores_f32(stream: CudaStream, q: *const c_void, w: *const c_void, k_cache: *const c_void, ks_cache: *const c_void, scores_out: *mut c_void, m: c_int, start_pos: c_int, max_kv: c_int) -> c_int;
+    pub fn nc_dsa_write_k_fp8(stream: CudaStream, k_in: *const c_void, k_cache: *mut c_void, ks_cache: *mut c_void, start_pos: c_int, pos_dev: *const c_void, m: c_int) -> c_int;
+    pub fn nc_dsa_scores_f32(stream: CudaStream, q: *const c_void, w: *const c_void, k_cache: *const c_void, ks_cache: *const c_void, scores_out: *mut c_void, m: c_int, start_pos: c_int, pos_dev: *const c_void, max_kv: c_int) -> c_int;
+    pub fn nc_dsa_topk_select_f32(stream: CudaStream, scores: *const c_void, ld_scores: i64, m: c_int, start_pos: c_int, pos_dev: *const c_void, k: c_int, out_idx: *mut c_void) -> c_int;
     pub fn nc_smqa_write_kv_bf16(stream: CudaStream, k: *const c_void, v: *const c_void, k_cache: *mut c_void, v_cache: *mut c_void, start_pos: c_int, m: c_int) -> c_int;
-    pub fn nc_smqa_write_kv_fp8(stream: CudaStream, k: *const c_void, v: *const c_void, k_cache: *mut c_void, v_cache: *mut c_void, ks_cache: *mut c_void, vs_cache: *mut c_void, start_pos: c_int, m: c_int) -> c_int;
-    pub fn nc_smqa_attn_bf16(stream: CudaStream, q: *const c_void, k_cache: *const c_void, v_cache: *const c_void, ks_cache: *const c_void, vs_cache: *const c_void, topk_idx: *const c_void, out: *mut c_void, m: c_int, start_pos: c_int, h: c_int, topk: c_int, fp8: c_int, scale: f32) -> c_int;
+    pub fn nc_smqa_write_kv_fp8(stream: CudaStream, k: *const c_void, v: *const c_void, k_cache: *mut c_void, v_cache: *mut c_void, ks_cache: *mut c_void, vs_cache: *mut c_void, start_pos: c_int, pos_dev: *const c_void, m: c_int) -> c_int;
+    pub fn nc_smqa_attn_bf16(stream: CudaStream, q: *const c_void, k_cache: *const c_void, v_cache: *const c_void, ks_cache: *const c_void, vs_cache: *const c_void, topk_idx: *const c_void, out: *mut c_void, m: c_int, start_pos: c_int, pos_dev: *const c_void, h: c_int, topk: c_int, fp8: c_int, scale: f32) -> c_int;
+    pub fn nc_argmax_f32(stream: CudaStream, logits_f32: *const c_void, v: c_int, out_idx: *mut c_void, out_val: *mut c_void) -> c_int;
     pub fn nc_clamped_relu2_bf16(stream: CudaStream, input: *const c_void, out: *mut c_void, n: i64, clamp_scale: f32) -> c_int;
     pub fn nc_route_sigmoid_bias_topk(stream: CudaStream, logits: *const c_void, logits_is_f32: c_int, bias: *const c_void, ids_out: *mut c_void, wts_out: *mut c_void, m: c_int, e: c_int, k: c_int, routed_scale: f32) -> c_int;
     pub fn nc_moe_up_clamped_relu2_rot_in(stream: CudaStream, z: *const c_void, pick: *const c_void, up_svh: *const c_void, dn_suh: *const c_void, xd: *mut c_void, p: c_int, n: c_int, sk: c_int, clamp_scale: f32) -> c_int;

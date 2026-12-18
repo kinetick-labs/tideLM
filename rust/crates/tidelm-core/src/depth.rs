@@ -525,9 +525,10 @@ impl ConfidenceDepthPolicy {
                         self.refresh_depth = None;
                     }
                 }
-                let q = self.samples.get_mut(&depth).expect("depth known");
-                push_sample(q, 32, t);
-                self.step_s.insert(depth, Some(robust_time(q, 3)));
+                if let Some(q) = self.samples.get_mut(&depth) {
+                    push_sample(q, 32, t);
+                    self.step_s.insert(depth, Some(robust_time(q, 3)));
+                }
             }
         }
     }

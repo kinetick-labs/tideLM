@@ -246,8 +246,7 @@ pub struct NemoChonkEngine {
     scratch: Scratch,
     decode_graph_full: Option<GraphExec>,
     decode_graphs_dsa: HashMap<usize, GraphExec>,
-    verify_graphs: HashMap<(usize, usize), GraphExec>,
-    mtp_draft_graphs: HashMap<usize, GraphExec>,
+    fused_mtp_graphs: HashMap<(usize, usize), GraphExec>,
 }
 
 impl NemoChonkEngine {
@@ -264,8 +263,7 @@ impl NemoChonkEngine {
             scratch,
             decode_graph_full: None,
             decode_graphs_dsa: HashMap::new(),
-            verify_graphs: HashMap::new(),
-            mtp_draft_graphs: HashMap::new(),
+            fused_mtp_graphs: HashMap::new(),
         })
     }
 
@@ -730,37 +728,46 @@ impl NemoChonkEngine {
         Ok(())
     }
 
-    fn run_mtp_draft_step(&mut self, token: u32, mtp_pos: usize, h_from_last: bool) -> Result<u32> {
-        let h_bytes = self.cfg.hidden_size * 2;
-        if h_from_last {
-            unsafe { memcpy_async(self.scratch.mtp_h_in.raw(), self.scratch.h_last.raw(), h_bytes, MEMCPY_DEVICE_TO_DEVICE, &self.stream) }?;
-        } else {
-            unsafe { memcpy_async(self.scratch.mtp_h_in.raw(), self.scratch.mtp_h_out.raw(), h_bytes, MEMCPY_DEVICE_TO_DEVICE, &self.stream) }?;
-        }
-        self.scratch.mtp_tok.upload_async(0, &[token as i32], &self.stream)?;
-        self.scratch.mtp_pos_dev.upload_async(0, &[mtp_pos as i32], &self.stream)?;
+    /// Enqueue fused k-step MTP draft + batched target verify (1 + k rows) as a single capturable sequence.
+    fn enqueue_fused_mtp_round(&self, k: usize, dsa_bucket: usize) -> Result<()> {
+        let mtp = self.weights.mtp.as_ref().ok_or("MTP weights not loaded")?;
+        let st = self.stream.raw();
+        let h = self.cfg.hidden_size as i32;
+        let mtp_pos_ptr = self.scratch.mtp_pos_dev.raw() as *const c_void;
+        let pos_ptr = self.scratch.pos_dev.raw() as *const c_void;
 
-        let kv_len = mtp_pos + 1;
-        let dsa_bucket = if kv_len <= self.cfg.dsa_topk { 0 } else { ((kv_len + DSA_GRAPH_BUCKET - 1) / DSA_GRAPH_BUCKET) * DSA_GRAPH_BUCKET };
+        ck(unsafe {
+            nc_mtp_init_step0(
+                st,
+                self.scratch.h_last.raw(),
+                self.scratch.mtp_h_in.raw(),
+                self.scratch.mtp_tok.raw(),
+                self.scratch.tokens.raw(),
+                h,
+            )
+        }, "mtp_init_step0")?;
 
-        if self.use_cuda_graph {
-            if !self.mtp_draft_graphs.contains_key(&dsa_bucket) {
-                let pos_ptr = self.scratch.mtp_pos_dev.raw() as *const c_void;
-                let mtp = self.weights.mtp.as_ref().ok_or("MTP weights not loaded")?;
-                self.stream.begin_capture()?;
-                let res = self.enqueue_mtp_draft_step(mtp, pos_ptr, dsa_bucket);
-                let graph = self.stream.end_capture()?;
-                res?;
-                self.mtp_draft_graphs.insert(dsa_bucket, graph);
-            }
-            self.mtp_draft_graphs.get(&dsa_bucket).unwrap().launch(&self.stream)?;
-        } else {
-            let pos_ptr = self.scratch.mtp_pos_dev.raw() as *const c_void;
-            let mtp = self.weights.mtp.as_ref().ok_or("MTP weights not loaded")?;
-            self.enqueue_mtp_draft_step(mtp, pos_ptr, dsa_bucket)?;
+        for step in 0..k {
+            self.enqueue_mtp_draft_step(mtp, mtp_pos_ptr, dsa_bucket)?;
+            let copy_h = if step + 1 < k { 1 } else { 0 };
+            ck(unsafe {
+                nc_mtp_chain_step(
+                    st,
+                    self.scratch.draft_id.raw(),
+                    self.scratch.mtp_tok.raw(),
+                    self.scratch.tokens.raw(),
+                    self.scratch.mtp_pos_dev.raw(),
+                    self.scratch.mtp_h_out.raw(),
+                    self.scratch.mtp_h_in.raw(),
+                    step as i32,
+                    copy_h,
+                    h,
+                )
+            }, "mtp_chain_step")?;
         }
-        self.stream.synchronize()?;
-        Ok(self.scratch.draft_id.download()?[0] as u32)
+
+        self.enqueue_forward_body(1 + k, 0, pos_ptr, dsa_bucket, true, true, true, None)?;
+        Ok(())
     }
 
     /// Prefill prompt in chunks AND prime MTP KV cache so speculative decoding starts immediately.
@@ -814,8 +821,8 @@ impl NemoChonkEngine {
     }
 
     /// Run one native MTP speculative round with `draft_k` (1..=3) draft tokens.
-    /// Returns `(committed_tokens, accepted_drafts)` where `committed_tokens` has length `1 + accepted_drafts`
-    /// and is 100% bit-exact with bare greedy autoregressive decode!
+    /// Fuses all `k` draft steps + batched target verify (1 + k rows) into ONE CUDA Graph launch!
+    /// Returns `(committed_tokens, accepted_drafts)` with 100% exact greedy parity.
     pub fn decode_mtp_round(&mut self, x0: u32, draft_k: usize) -> Result<(Vec<(usize, f32)>, usize)> {
         let k = draft_k.clamp(1, MAX_MTP_SNAPS);
         let verify_m = 1 + k;
@@ -823,43 +830,35 @@ impl NemoChonkEngine {
             return Err(format!("sequence overflow: {} + {verify_m} > cap {}", self.state.pos, self.state.cap).into());
         }
         let old_pos = self.state.pos;
-        let mut drafts = Vec::with_capacity(k);
-        let mut cur_tok = x0;
-        for step in 0..k {
-            let d = self.run_mtp_draft_step(cur_tok, old_pos - 1 + step, step == 0)?;
-            drafts.push(d);
-            cur_tok = d;
-        }
 
-        // Batched target verify on [x0, d1, ..., dK]
-        let mut v_toks = Vec::with_capacity(verify_m);
-        v_toks.push(x0 as i32);
-        for &d in &drafts { v_toks.push(d as i32); }
-        self.scratch.tokens.upload_async(0, &v_toks, &self.stream)?;
+        // Upload only 3 scalars (x0, old_pos - 1, old_pos) — all chaining stays on GPU!
+        self.scratch.mtp_tok.upload_async(0, &[x0 as i32], &self.stream)?;
+        self.scratch.mtp_pos_dev.upload_async(0, &[(old_pos - 1) as i32], &self.stream)?;
         self.scratch.pos_dev.upload_async(0, &[old_pos as i32], &self.stream)?;
 
         let kv_len = old_pos + verify_m;
         let dsa_bucket = if kv_len <= self.cfg.dsa_topk { 0 } else { ((kv_len + DSA_GRAPH_BUCKET - 1) / DSA_GRAPH_BUCKET) * DSA_GRAPH_BUCKET };
 
         if self.use_cuda_graph {
-            let key = (verify_m, dsa_bucket);
-            if !self.verify_graphs.contains_key(&key) {
-                let pos_ptr = self.scratch.pos_dev.raw() as *const c_void;
+            let key = (k, dsa_bucket);
+            if !self.fused_mtp_graphs.contains_key(&key) {
                 self.stream.begin_capture()?;
-                let res = self.enqueue_forward_body(verify_m, 0, pos_ptr, dsa_bucket, true, true, true, None);
+                let res = self.enqueue_fused_mtp_round(k, dsa_bucket);
                 let graph = self.stream.end_capture()?;
                 res?;
-                self.verify_graphs.insert(key, graph);
+                self.fused_mtp_graphs.insert(key, graph);
             }
-            self.verify_graphs.get(&key).unwrap().launch(&self.stream)?;
+            self.fused_mtp_graphs.get(&key).unwrap().launch(&self.stream)?;
         } else {
-            let pos_ptr = self.scratch.pos_dev.raw() as *const c_void;
-            self.enqueue_forward_body(verify_m, 0, pos_ptr, dsa_bucket, true, true, true, None)?;
+            self.enqueue_fused_mtp_round(k, dsa_bucket)?;
         }
 
+        // Single sync per speculative round!
         self.stream.synchronize()?;
         let pred_ids = self.scratch.verify_ids.download()?;
         let pred_vals = self.scratch.verify_vals.download()?;
+        let all_toks = self.scratch.tokens.download()?;
+        let drafts: Vec<u32> = all_toks[1..=k].iter().map(|&t| t as u32).collect();
 
         let mut accepted = 0usize;
         let mut committed = Vec::with_capacity(verify_m);

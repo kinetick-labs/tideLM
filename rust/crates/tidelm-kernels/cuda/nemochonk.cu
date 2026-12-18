@@ -1814,3 +1814,85 @@ int nc_argmax_f32_batched(void* stream, const void* logits_f32, int M, int V, co
 }
 
 } // extern "C"
+
+__global__ void __launch_bounds__(256) nc_mtp_init_step0_kernel(
+    const __nv_bfloat16* __restrict__ h_last,
+    __nv_bfloat16* __restrict__ mtp_h_in,
+    const int32_t* __restrict__ mtp_tok,
+    int32_t* __restrict__ verify_tokens,
+    int H
+) {
+    const int tid = (int)threadIdx.x;
+    if (tid == 0) {
+        verify_tokens[0] = mtp_tok[0];
+    }
+    const int h4 = H >> 2;
+    const uint2* src = reinterpret_cast<const uint2*>(h_last);
+    uint2* dst = reinterpret_cast<uint2*>(mtp_h_in);
+    for (int i = tid; i < h4; i += 256) {
+        dst[i] = src[i];
+    }
+}
+
+__global__ void __launch_bounds__(256) nc_mtp_chain_step_kernel(
+    const int32_t* __restrict__ draft_id,
+    int32_t* __restrict__ mtp_tok,
+    int32_t* __restrict__ verify_tokens,
+    int32_t* __restrict__ mtp_pos_dev,
+    const __nv_bfloat16* __restrict__ mtp_h_out,
+    __nv_bfloat16* __restrict__ mtp_h_in,
+    int step_idx,
+    int copy_h,
+    int H
+) {
+    const int tid = (int)threadIdx.x;
+    if (tid == 0) {
+        const int32_t d = draft_id[0];
+        verify_tokens[step_idx + 1] = d;
+        if (copy_h) {
+            mtp_tok[0] = d;
+            mtp_pos_dev[0] += 1;
+        }
+    }
+    if (copy_h) {
+        const int h4 = H >> 2;
+        const uint2* src = reinterpret_cast<const uint2*>(mtp_h_out);
+        uint2* dst = reinterpret_cast<uint2*>(mtp_h_in);
+        for (int i = tid; i < h4; i += 256) {
+            dst[i] = src[i];
+        }
+    }
+}
+
+extern "C" int nc_mtp_init_step0(
+    cudaStream_t stream,
+    const void* h_last,
+    void* mtp_h_in,
+    const void* mtp_tok,
+    void* verify_tokens,
+    int H
+) {
+    nc_mtp_init_step0_kernel<<<1, 256, 0, stream>>>(
+        (const __nv_bfloat16*)h_last, (__nv_bfloat16*)mtp_h_in,
+        (const int32_t*)mtp_tok, (int32_t*)verify_tokens, H);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int nc_mtp_chain_step(
+    cudaStream_t stream,
+    const void* draft_id,
+    void* mtp_tok,
+    void* verify_tokens,
+    void* mtp_pos_dev,
+    const void* mtp_h_out,
+    void* mtp_h_in,
+    int step_idx,
+    int copy_h,
+    int H
+) {
+    nc_mtp_chain_step_kernel<<<1, 256, 0, stream>>>(
+        (const int32_t*)draft_id, (int32_t*)mtp_tok, (int32_t*)verify_tokens,
+        (int32_t*)mtp_pos_dev, (const __nv_bfloat16*)mtp_h_out, (__nv_bfloat16*)mtp_h_in,
+        step_idx, copy_h, H);
+    return (int)cudaGetLastError();
+}

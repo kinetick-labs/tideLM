@@ -38,4 +38,26 @@ extern "C" {
     pub fn nc_moe_up_clamped_relu2_rot_in(stream: CudaStream, z: *const c_void, pick: *const c_void, up_svh: *const c_void, dn_suh: *const c_void, xd: *mut c_void, p: c_int, n: c_int, sk: c_int, clamp_scale: f32) -> c_int;
     pub fn nc_rmsnorm_bf16(stream: CudaStream, x: *const c_void, w: *const c_void, out: *mut c_void, m: c_int, d: c_int, eps: f32) -> c_int;
     pub fn nc_add_bf16(stream: CudaStream, a: *const c_void, b: *const c_void, out: *mut c_void, n: i64) -> c_int;
+
+    pub fn nc_mtp_init_step0(
+        stream: *mut c_void,
+        h_last: *const c_void,
+        mtp_h_in: *mut c_void,
+        mtp_tok: *const c_void,
+        verify_tokens: *mut c_void,
+        H: c_int,
+    ) -> c_int;
+
+    pub fn nc_mtp_chain_step(
+        stream: *mut c_void,
+        draft_id: *const c_void,
+        mtp_tok: *mut c_void,
+        verify_tokens: *mut c_void,
+        mtp_pos_dev: *mut c_void,
+        mtp_h_out: *const c_void,
+        mtp_h_in: *mut c_void,
+        step_idx: c_int,
+        copy_h: c_int,
+        H: c_int,
+    ) -> c_int;
 }

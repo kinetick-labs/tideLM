@@ -251,12 +251,127 @@ pub struct BlockWeights {
     pub ffn: FfnWeights,
 }
 
+
+pub struct DraftHeadNvfp4 {
+    pub vocab: usize,
+    pub hidden: usize,
+    pub index: DeviceBuffer<i32>,
+    pub weight: DeviceBuffer<u8>,
+    pub scale: DeviceBuffer<u8>,
+    pub scale2: f32,
+}
+
+pub struct MtpWeights {
+    pub norm_e: DeviceBuffer<u16>,
+    pub norm_h: DeviceBuffer<u16>,
+    pub linear: Bf16Linear,
+    pub attn_norm: DeviceBuffer<u16>,
+    pub wq: Bf16Linear,
+    pub wk: Bf16Linear,
+    pub wv: Bf16Linear,
+    pub wo: Bf16Linear,
+    pub idx_q_in_w: DeviceBuffer<u16>,
+    pub idx_q_in_b: DeviceBuffer<u16>,
+    pub idx_wq_b: Bf16Linear,
+    pub idx_wk: Bf16Linear,
+    pub idx_weights_proj: Bf16Linear,
+    pub idx_k_norm_w: DeviceBuffer<u16>,
+    pub idx_k_norm_b: DeviceBuffer<u16>,
+    pub sc_norm: DeviceBuffer<u16>,
+    pub ffn_norm: DeviceBuffer<u16>,
+    pub gate: Bf16Linear,
+    pub router_bias: DeviceBuffer<f32>,
+    pub down_proj: Bf16Linear,
+    pub up_proj: Bf16Linear,
+    pub latent_norm: DeviceBuffer<u16>,
+    /// Contiguous MXFP4 experts: w1 [512, 4096, 384], s1 [512, 4096, 24], w2 [512, 768, 2048], s2 [512, 768, 128].
+    pub w1_all: DeviceBuffer<u8>,
+    pub s1_all: DeviceBuffer<u8>,
+    pub w2_all: DeviceBuffer<u8>,
+    pub s2_all: DeviceBuffer<u8>,
+    pub shared_w1: Bf16Linear,
+    pub shared_w2: Bf16Linear,
+    pub final_norm: DeviceBuffer<u16>,
+    pub draft_head: Option<DraftHeadNvfp4>,
+}
+
+impl MtpWeights {
+    pub fn load_opt(cfg: &NemoChonkConfig, trunk: &Shard, draft_head_path: Option<&Path>) -> Result<Option<Self>> {
+        if trunk.meta("mtp_linear.weight").is_err() {
+            return Ok(None);
+        }
+        let p = "mtp_layers.0";
+        let num_e = cfg.moe_num_experts;
+        let mut w1_host = Vec::with_capacity(num_e * 4096 * 384);
+        let mut s1_host = Vec::with_capacity(num_e * 4096 * 24);
+        let mut w2_host = Vec::with_capacity(num_e * 768 * 2048);
+        let mut s2_host = Vec::with_capacity(num_e * 768 * 128);
+        for e in 0..num_e {
+            w1_host.extend_from_slice(&read_tensor_bytes(trunk, &format!("{p}.experts.{e}.w1.weight"))?);
+            s1_host.extend_from_slice(&read_tensor_bytes(trunk, &format!("{p}.experts.{e}.w1.weight_scale"))?);
+            w2_host.extend_from_slice(&read_tensor_bytes(trunk, &format!("{p}.experts.{e}.w2.weight"))?);
+            s2_host.extend_from_slice(&read_tensor_bytes(trunk, &format!("{p}.experts.{e}.w2.weight_scale"))?);
+        }
+        let draft_head = if let Some(dp) = draft_head_path {
+            let ds = Shard::open(dp)?;
+            let w_meta = ds.meta("draft_head.weight")?;
+            let idx_bytes = read_tensor_bytes(&ds, "draft_head.index")?;
+            let idx_vals: Vec<i32> = idx_bytes.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let s2_bytes = read_tensor_bytes(&ds, "draft_head.weight_scale_2")?;
+            let scale2 = f32::from_le_bytes([s2_bytes[0], s2_bytes[1], s2_bytes[2], s2_bytes[3]]);
+            Some(DraftHeadNvfp4 {
+                vocab: w_meta.shape[0],
+                hidden: w_meta.shape[1] * 2,
+                index: DeviceBuffer::from_slice(&idx_vals)?,
+                weight: DeviceBuffer::from_slice(&read_tensor_bytes(&ds, "draft_head.weight")?)?,
+                scale: DeviceBuffer::from_slice(&read_tensor_bytes(&ds, "draft_head.weight_scale")?)?,
+                scale2,
+            })
+        } else {
+            None
+        };
+        Ok(Some(Self {
+            norm_e: upload_bf16(trunk, "mtp_norm_e.weight")?,
+            norm_h: upload_bf16(trunk, "mtp_norm_h.weight")?,
+            linear: Bf16Linear::load(trunk, "mtp_linear.weight")?,
+            attn_norm: upload_bf16(trunk, &format!("{p}.attention_norm.weight"))?,
+            wq: Bf16Linear::load(trunk, &format!("{p}.attention.wq.weight"))?,
+            wk: Bf16Linear::load(trunk, &format!("{p}.attention.wk.weight"))?,
+            wv: Bf16Linear::load(trunk, &format!("{p}.attention.wv.weight"))?,
+            wo: Bf16Linear::load(trunk, &format!("{p}.attention.wo.weight"))?,
+            idx_q_in_w: upload_bf16(trunk, &format!("{p}.attention.indexer.q_input_norm.weight"))?,
+            idx_q_in_b: upload_bf16(trunk, &format!("{p}.attention.indexer.q_input_norm.bias"))?,
+            idx_wq_b: Bf16Linear::load(trunk, &format!("{p}.attention.indexer.wq_b.weight"))?,
+            idx_wk: Bf16Linear::load(trunk, &format!("{p}.attention.indexer.wk.weight"))?,
+            idx_weights_proj: Bf16Linear::load(trunk, &format!("{p}.attention.indexer.weights_proj.weight"))?,
+            idx_k_norm_w: upload_bf16(trunk, &format!("{p}.attention.indexer.k_norm.weight"))?,
+            idx_k_norm_b: upload_bf16(trunk, &format!("{p}.attention.indexer.k_norm.bias"))?,
+            sc_norm: upload_bf16(trunk, &format!("{p}.shortcut_moe_pre_norm.weight"))?,
+            ffn_norm: upload_bf16(trunk, &format!("{p}.ffn_norm.weight"))?,
+            gate: Bf16Linear::load(trunk, &format!("{p}.gate.weight"))?,
+            router_bias: upload_f32(trunk, &format!("{p}.router_biases"))?,
+            down_proj: Bf16Linear::load(trunk, &format!("{p}.routed_expert_down_proj.weight"))?,
+            up_proj: Bf16Linear::load(trunk, &format!("{p}.routed_expert_up_proj.weight"))?,
+            latent_norm: upload_bf16(trunk, &format!("{p}.routed_expert_norm.weight"))?,
+            w1_all: DeviceBuffer::from_slice(&w1_host)?,
+            s1_all: DeviceBuffer::from_slice(&s1_host)?,
+            w2_all: DeviceBuffer::from_slice(&w2_host)?,
+            s2_all: DeviceBuffer::from_slice(&s2_host)?,
+            shared_w1: Bf16Linear::load(trunk, &format!("{p}.shared_experts.w1.weight"))?,
+            shared_w2: Bf16Linear::load(trunk, &format!("{p}.shared_experts.w2.weight"))?,
+            final_norm: upload_bf16(trunk, "mtp_norm.weight")?,
+            draft_head,
+        }))
+    }
+}
+
 pub struct NemoChonkWeights {
     pub embed: DeviceBuffer<u16>,
     pub blocks: Vec<BlockWeights>,
     pub readout_logit: DeviceBuffer<u16>,
     pub final_norm: DeviceBuffer<u16>,
     pub lm_head: Exl3Linear,
+    pub mtp: Option<MtpWeights>,
 }
 
 fn load_conn(shard: &Shard, layer: usize, kind: &str) -> Result<WideConnWeights> {
@@ -366,6 +481,7 @@ impl NemoChonkWeights {
             blocks.push(BlockWeights { mixer_conn, mixer, ffn_conn, ffn });
         }
 
-        Ok(Self { embed, blocks, readout_logit, final_norm, lm_head })
+        let mtp = MtpWeights::load_opt(cfg, &trunk, pack.draft_head.as_deref())?;
+        Ok(Self { embed, blocks, readout_logit, final_norm, lm_head, mtp })
     }
 }

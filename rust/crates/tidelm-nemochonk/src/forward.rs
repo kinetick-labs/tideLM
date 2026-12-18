@@ -1,19 +1,21 @@
-//! Full 40-block prefill + decode forward pass for NemoChonk-Nano-95B-A7B on CUDA.
+//! Full 40-block prefill + decode + native MTP speculative decoding forward pass
+//! for NemoChonk-Nano-95B-A7B on CUDA.
 
 use std::collections::HashMap;
 use std::os::raw::c_void;
-use tidelm_cuda::{DeviceBuffer, Event, GraphExec, Stream};
+use tidelm_cuda::{memcpy_async, DeviceBuffer, Event, GraphExec, Stream, MEMCPY_DEVICE_TO_DEVICE};
 use tidelm_kernels::ds41::{ds_linear_bf16, ds_mma_bf16, ds_route_blocks, ds_route_large};
 use tidelm_kernels::exl3::{
     exl3m_dense_out, exl3m_dense_prefill_fat, exl3m_dense_rot, exl3m_down_combine_bf,
-    exl3m_group, exl3m_grouped, exl3m_grouped_cap, exl3m_prefill_fat, exl3m_rot_in, exl3m_set_evict_first, exl3m_set_pdl, MAX_MEMBERS,
+    exl3m_group, exl3m_grouped, exl3m_grouped_cap, exl3m_prefill_fat, exl3m_rot_in,
+    exl3m_set_evict_first, exl3m_set_pdl, MAX_MEMBERS,
 };
 use tidelm_kernels::glm::{glm_count_live, glm_member_codes};
 use tidelm_kernels::nemochonk::*;
 
 use crate::config::{MixerKind, NemoChonkConfig};
-use crate::state::NemoChonkState;
-use crate::weights::{Bf16Linear, Exl3Linear, Exl3Relu2Bank, FfnWeights, MixerWeights, NemoChonkWeights};
+use crate::state::{NemoChonkState, MAX_MTP_SNAPS};
+use crate::weights::{Bf16Linear, Exl3Linear, Exl3Relu2Bank, FfnWeights, MixerWeights, MtpWeights, NemoChonkWeights};
 use crate::{ck, Result};
 
 const EXL3_DECODE_MAX_M: usize = 16;
@@ -24,7 +26,7 @@ pub fn configure_kernels(pdl: bool, evict_first: bool) {
     unsafe {
         exl3m_set_pdl(pdl as i32);
         exl3m_set_evict_first(evict_first as i32);
-        nc_set_pdl(0); // nemochonk.cu kernels do not call cudaGridDependencySynchronize()
+        nc_set_pdl(0);
     }
 }
 
@@ -65,6 +67,14 @@ impl ProfileStats {
         eprintln!("  dense_mlp     : {:7.2} ms ({:5.1}%)", self.dense_mlp_ms, pct(self.dense_mlp_ms));
         eprintln!("  lm_head+argm  : {:7.2} ms ({:5.1}%)", self.lm_head_ms, pct(self.lm_head_ms));
     }
+}
+
+#[derive(Default, Debug, Clone)]
+pub struct MtpStats {
+    pub rounds: usize,
+    pub proposed: usize,
+    pub accepted: usize,
+    pub emitted: usize,
 }
 
 struct Scratch {
@@ -121,6 +131,23 @@ struct Scratch {
     logits_f32: DeviceBuffer<f32>,
     argmax_id: DeviceBuffer<i32>,
     argmax_val: DeviceBuffer<f32>,
+    // MTP speculative decoding scratch
+    h_tgt: DeviceBuffer<u16>,
+    h_last: DeviceBuffer<u16>,
+    mtp_cat: DeviceBuffer<u16>,
+    mtp_h0: DeviceBuffer<u16>,
+    mtp_h1: DeviceBuffer<u16>,
+    mtp_h_in: DeviceBuffer<u16>,
+    mtp_h_out: DeviceBuffer<u16>,
+    mtp_moe_h: DeviceBuffer<u16>,
+    mtp_tok: DeviceBuffer<i32>,
+    mtp_pos_dev: DeviceBuffer<i32>,
+    draft_logits: DeviceBuffer<f32>,
+    draft_id: DeviceBuffer<i32>,
+    draft_val: DeviceBuffer<f32>,
+    verify_logits: DeviceBuffer<f32>,
+    verify_ids: DeviceBuffer<i32>,
+    verify_vals: DeviceBuffer<f32>,
 }
 
 impl Scratch {
@@ -135,6 +162,7 @@ impl Scratch {
         let single_mem: Vec<i32> = (0..EXL3_DECODE_MAX_M as i32).map(|r| r * 32).collect();
         let single_cnts: Vec<i32> = (0..=EXL3_DECODE_MAX_M as i32).collect();
         let dsa_scores_cap = ((max_seq.max(cfg.dsa_topk) + DSA_GRAPH_BUCKET - 1) / DSA_GRAPH_BUCKET) * DSA_GRAPH_BUCKET;
+        let max_verify = MAX_MTP_SNAPS + 1;
         Ok(Self {
             max_m,
             tokens: DeviceBuffer::zeroed(max_m)?,
@@ -175,7 +203,7 @@ impl Scratch {
             moe_m_norm: DeviceBuffer::zeroed(max_m * cfg.moe_expert_latent_dim)?,
             exl3_xh: DeviceBuffer::zeroed((max_m * cfg.intermediate_size).max(max_p * cfg.moe_expert_latent_dim))?,
             exl3_xd: DeviceBuffer::zeroed(max_p * cfg.moe_expert_hidden_dim)?,
-            exl3_z: DeviceBuffer::zeroed(max_p * cfg.moe_expert_hidden_dim.max(cfg.vocab_size / 64))?,
+            exl3_z: DeviceBuffer::zeroed((max_p * cfg.moe_expert_hidden_dim).max(max_verify * cfg.vocab_size))?,
             exl3_uids: DeviceBuffer::zeroed(cfg.moe_num_experts.max(max_blocks))?,
             exl3_ucount: DeviceBuffer::zeroed(cfg.moe_num_experts.max(1))?,
             exl3_members: DeviceBuffer::zeroed(mem_len)?,
@@ -189,6 +217,22 @@ impl Scratch {
             logits_f32: DeviceBuffer::zeroed(cfg.vocab_size)?,
             argmax_id: DeviceBuffer::zeroed(1)?,
             argmax_val: DeviceBuffer::zeroed(1)?,
+            h_tgt: DeviceBuffer::zeroed(max_m * h)?,
+            h_last: DeviceBuffer::zeroed(h)?,
+            mtp_cat: DeviceBuffer::zeroed(max_m * 2 * h)?,
+            mtp_h0: DeviceBuffer::zeroed(max_m * h)?,
+            mtp_h1: DeviceBuffer::zeroed(max_m * h)?,
+            mtp_h_in: DeviceBuffer::zeroed(h)?,
+            mtp_h_out: DeviceBuffer::zeroed(h)?,
+            mtp_moe_h: DeviceBuffer::zeroed(EXL3_DECODE_MAX_M * topk * cfg.moe_expert_hidden_dim)?,
+            mtp_tok: DeviceBuffer::zeroed(max_m)?,
+            mtp_pos_dev: DeviceBuffer::zeroed(1)?,
+            draft_logits: DeviceBuffer::zeroed(cfg.vocab_size)?,
+            draft_id: DeviceBuffer::zeroed(1)?,
+            draft_val: DeviceBuffer::zeroed(1)?,
+            verify_logits: DeviceBuffer::zeroed(max_verify * cfg.vocab_size)?,
+            verify_ids: DeviceBuffer::zeroed(max_verify)?,
+            verify_vals: DeviceBuffer::zeroed(max_verify)?,
         })
     }
 }
@@ -202,6 +246,8 @@ pub struct NemoChonkEngine {
     scratch: Scratch,
     decode_graph_full: Option<GraphExec>,
     decode_graphs_dsa: HashMap<usize, GraphExec>,
+    verify_graphs: HashMap<(usize, usize), GraphExec>,
+    mtp_draft_graphs: HashMap<usize, GraphExec>,
 }
 
 impl NemoChonkEngine {
@@ -218,7 +264,13 @@ impl NemoChonkEngine {
             scratch,
             decode_graph_full: None,
             decode_graphs_dsa: HashMap::new(),
+            verify_graphs: HashMap::new(),
+            mtp_draft_graphs: HashMap::new(),
         })
+    }
+
+    pub fn has_mtp(&self) -> bool {
+        self.weights.mtp.is_some()
     }
 
     pub fn reset(&mut self) -> Result<()> {
@@ -359,12 +411,19 @@ impl NemoChonkEngine {
         ck(unsafe { tidelm_cuda::ffi::cudaGetLastError() }, "exl3_moe_experts")
     }
 
+    /// Enqueue the 40-block target trunk + readout + lm_head + argmax.
+    /// - `save_gdp_snaps`: save GDP-3 state after each token 0..m-2 for exact MTP rollback.
+    /// - `all_rows_readout`: compute wide_readout + final_norm for ALL m rows into `h_tgt`.
+    /// - `all_rows_lm_head`: run lm_head + argmax on ALL m rows into `verify_logits/ids/vals`.
     fn enqueue_forward_body(
         &self,
         m: usize,
         start_pos: usize,
         pos_dev: *const c_void,
         dsa_kv_cap: usize,
+        save_gdp_snaps: bool,
+        all_rows_readout: bool,
+        all_rows_lm_head: bool,
         mut prof: Option<&mut ProfileStats>,
     ) -> Result<()> {
         let st = self.stream.raw();
@@ -421,13 +480,21 @@ impl NemoChonkEngine {
 
                     let gstate = &self.state.gdp[spec.mixer_slot];
                     mark_start(&ev_a)?;
-                    ck(unsafe { nc_gdp_conv1d_silu_bf16(st, self.scratch.gdp_qkv.raw(), c as i64, gdp.conv_weight.raw(), gstate.conv.raw(), self.scratch.gdp_y.raw(), m as i32, c as i32) }, "gdp_conv1d")?;
+                    if save_gdp_snaps && m > 1 {
+                        ck(unsafe { nc_gdp_conv1d_silu_snap_bf16(st, self.scratch.gdp_qkv.raw(), c as i64, gdp.conv_weight.raw(), gstate.conv.raw(), self.scratch.gdp_y.raw(), gstate.conv_snaps.raw(), gstate.conv_elems as i64, m as i32, c as i32) }, "gdp_conv1d_snap")?;
+                    } else {
+                        ck(unsafe { nc_gdp_conv1d_silu_bf16(st, self.scratch.gdp_qkv.raw(), c as i64, gdp.conv_weight.raw(), gstate.conv.raw(), self.scratch.gdp_y.raw(), m as i32, c as i32) }, "gdp_conv1d")?;
+                    }
                     let (has_lb, lb) = match self.cfg.gdp_decay_lower_bound { Some(v) => (1, v), None => (0, 0.0) };
                     ck(unsafe { nc_gdp_decay_beta_f32(st, self.scratch.gdp_db.raw(), 0, gdp.a_log.raw(), gdp.dt_bias.raw(), self.scratch.gdp_g.raw(), self.scratch.gdp_beta.raw(), m as i32, self.cfg.gdp_n_v_heads as i32, self.cfg.gdp_num_householder as i32, has_lb, lb) }, "gdp_decay_beta")?;
                     if let Some(p) = prof.as_deref_mut() { p.gdp_conv_db_ms += mark_end(&ev_a, &ev_b)?; }
 
                     mark_start(&ev_a)?;
-                    ck(unsafe { nc_gdp_recurrence_bf16(st, self.scratch.gdp_y.raw(), c as i64, self.scratch.gdp_g.raw(), self.scratch.gdp_beta.raw(), gstate.s.raw(), self.scratch.gdp_o.raw(), m as i32, self.cfg.gdp_n_v_heads as i32, self.cfg.gdp_v_head_dim as i32, self.cfg.gdp_num_householder as i32, q_dim as i32, k_dim as i32) }, "gdp_recurrence")?;
+                    if save_gdp_snaps && m > 1 {
+                        ck(unsafe { nc_gdp_recurrence_snap_bf16(st, self.scratch.gdp_y.raw(), c as i64, self.scratch.gdp_g.raw(), self.scratch.gdp_beta.raw(), gstate.s.raw(), self.scratch.gdp_o.raw(), gstate.s_snaps.raw(), gstate.s_elems as i64, m as i32, self.cfg.gdp_n_v_heads as i32, self.cfg.gdp_v_head_dim as i32, self.cfg.gdp_num_householder as i32, q_dim as i32, k_dim as i32) }, "gdp_recurrence_snap")?;
+                    } else {
+                        ck(unsafe { nc_gdp_recurrence_bf16(st, self.scratch.gdp_y.raw(), c as i64, self.scratch.gdp_g.raw(), self.scratch.gdp_beta.raw(), gstate.s.raw(), self.scratch.gdp_o.raw(), m as i32, self.cfg.gdp_n_v_heads as i32, self.cfg.gdp_v_head_dim as i32, self.cfg.gdp_num_householder as i32, q_dim as i32, k_dim as i32) }, "gdp_recurrence")?;
+                    }
                     if let Some(p) = prof.as_deref_mut() { p.gdp_rec_ms += mark_end(&ev_a, &ev_b)?; }
 
                     mark_start(&ev_a)?;
@@ -540,10 +607,22 @@ impl NemoChonkEngine {
         }
 
         mark_start(&ev_a)?;
-        let last_r = self.scratch.r.ptr_at((m - 1) * (self.cfg.wide_residual_streams * h));
-        ck(unsafe { nc_wide_read_rmsnorm_bf16(st, last_r, self.weights.readout_logit.raw(), self.weights.final_norm.raw(), self.scratch.x.raw(), 1, s, h as i32, eps) }, "wide_readout")?;
-        self.exl3_dense(&self.weights.lm_head, self.scratch.x.raw(), h, self.scratch.logits_f32.raw(), self.cfg.vocab_size, 1, false)?;
-        ck(unsafe { nc_argmax_f32(st, self.scratch.logits_f32.raw(), self.cfg.vocab_size as i32, self.scratch.argmax_id.raw(), self.scratch.argmax_val.raw()) }, "argmax")?;
+        if all_rows_readout {
+            ck(unsafe { nc_wide_read_rmsnorm_bf16(st, self.scratch.r.raw(), self.weights.readout_logit.raw(), self.weights.final_norm.raw(), self.scratch.h_tgt.raw(), m as i32, s, h as i32, eps) }, "wide_readout_all")?;
+            if all_rows_lm_head {
+                self.exl3_dense(&self.weights.lm_head, self.scratch.h_tgt.raw(), h, self.scratch.verify_logits.raw(), self.cfg.vocab_size, m, false)?;
+                ck(unsafe { nc_argmax_f32_batched(st, self.scratch.verify_logits.raw(), m as i32, self.cfg.vocab_size as i32, std::ptr::null(), self.scratch.verify_ids.raw(), self.scratch.verify_vals.raw()) }, "verify_argmax")?;
+            } else {
+                let last_h = self.scratch.h_tgt.ptr_at((m - 1) * h);
+                self.exl3_dense(&self.weights.lm_head, last_h, h, self.scratch.logits_f32.raw(), self.cfg.vocab_size, 1, false)?;
+                ck(unsafe { nc_argmax_f32(st, self.scratch.logits_f32.raw(), self.cfg.vocab_size as i32, self.scratch.argmax_id.raw(), self.scratch.argmax_val.raw()) }, "argmax")?;
+            }
+        } else {
+            let last_r = self.scratch.r.ptr_at((m - 1) * (self.cfg.wide_residual_streams * h));
+            ck(unsafe { nc_wide_read_rmsnorm_bf16(st, last_r, self.weights.readout_logit.raw(), self.weights.final_norm.raw(), self.scratch.x.raw(), 1, s, h as i32, eps) }, "wide_readout")?;
+            self.exl3_dense(&self.weights.lm_head, self.scratch.x.raw(), h, self.scratch.logits_f32.raw(), self.cfg.vocab_size, 1, false)?;
+            ck(unsafe { nc_argmax_f32(st, self.scratch.logits_f32.raw(), self.cfg.vocab_size as i32, self.scratch.argmax_id.raw(), self.scratch.argmax_val.raw()) }, "argmax")?;
+        }
         if let Some(p) = prof.as_deref_mut() {
             p.lm_head_ms += mark_end(&ev_a, &ev_b)?;
             p.total_ms = p.embed_wide_ms + p.gdp_proj_ms + p.gdp_conv_db_ms + p.gdp_rec_ms
@@ -552,6 +631,267 @@ impl NemoChonkEngine {
                 + p.dense_mlp_ms + p.lm_head_ms;
         }
         Ok(())
+    }
+
+    // ==========================================================================
+    // Native MTP Speculative Decoding (prime KV, single-step draft, batched verify)
+    // ==========================================================================
+
+    /// Prime MTP KV + DSA K caches at `mtp_start_pos` for `m` pairs `(h_ptr[0..m], mtp_tok[0..m])`.
+    fn enqueue_mtp_prime(&self, mtp: &MtpWeights, h_ptr: *const c_void, m: usize, mtp_start_pos: usize) -> Result<()> {
+        let st = self.stream.raw();
+        let h = self.cfg.hidden_size;
+        let eps = self.cfg.rms_norm_eps;
+        ck(unsafe { nc_mtp_concat_norm_bf16(st, self.weights.embed.raw(), self.scratch.mtp_tok.raw(), h_ptr, mtp.norm_e.raw(), mtp.norm_h.raw(), self.scratch.mtp_cat.raw(), m as i32, h as i32, eps) }, "mtp_concat_prime")?;
+        self.bf16_linear(&mtp.linear, self.scratch.mtp_cat.raw(), m, self.scratch.mtp_h0.raw(), std::ptr::null_mut())?;
+        ck(unsafe { nc_rmsnorm_bf16(st, self.scratch.mtp_h0.raw(), mtp.attn_norm.raw(), self.scratch.x.raw(), m as i32, h as i32, eps) }, "mtp_attn_norm_prime")?;
+        self.bf16_linear(&mtp.wk, self.scratch.x.raw(), m, self.scratch.smqa_k.raw(), std::ptr::null_mut())?;
+        self.bf16_linear(&mtp.wv, self.scratch.x.raw(), m, self.scratch.smqa_v.raw(), std::ptr::null_mut())?;
+        self.bf16_linear(&mtp.idx_wk, self.scratch.x.raw(), m, self.scratch.dsa_k_raw.raw(), std::ptr::null_mut())?;
+        ck(unsafe { nc_layernorm_bf16(st, self.scratch.dsa_k_raw.raw(), mtp.idx_k_norm_w.raw(), mtp.idx_k_norm_b.raw(), self.scratch.dsa_k_norm.raw(), m as i32, self.cfg.dsa_head_dim as i32, self.cfg.dsa_norm_eps) }, "mtp_dsa_knorm_prime")?;
+        let sstate = &self.state.mtp_smqa;
+        ck(unsafe { nc_dsa_write_k_fp8(st, self.scratch.dsa_k_norm.raw(), sstate.dsa_k_cache.raw(), sstate.dsa_ks_cache.raw(), mtp_start_pos as i32, std::ptr::null(), m as i32) }, "mtp_dsa_wk_prime")?;
+        ck(unsafe { nc_smqa_write_kv_fp8(st, self.scratch.smqa_k.raw(), self.scratch.smqa_v.raw(), sstate.k_cache_fp8.raw(), sstate.v_cache_fp8.raw(), sstate.ks_cache.raw(), sstate.vs_cache.raw(), mtp_start_pos as i32, std::ptr::null(), m as i32) }, "mtp_kv_prime")?;
+        Ok(())
+    }
+
+    /// Enqueue 1 MTP draft step (CUDA-graph capturable using `mtp_pos_dev`, `mtp_tok[0]`, `mtp_h_in`).
+    /// Produces `mtp_h_out` (post-`mtp_norm`) and `draft_id[0]` (mapped full-vocab token ID).
+    fn enqueue_mtp_draft_step(&self, mtp: &MtpWeights, pos_dev: *const c_void, dsa_kv_cap: usize) -> Result<()> {
+        let st = self.stream.raw();
+        let h = self.cfg.hidden_size;
+        let eps = self.cfg.rms_norm_eps;
+        let m = 1usize;
+
+        ck(unsafe { nc_mtp_concat_norm_bf16(st, self.weights.embed.raw(), self.scratch.mtp_tok.raw(), self.scratch.mtp_h_in.raw(), mtp.norm_e.raw(), mtp.norm_h.raw(), self.scratch.mtp_cat.raw(), 1, h as i32, eps) }, "mtp_concat")?;
+        self.bf16_linear(&mtp.linear, self.scratch.mtp_cat.raw(), 1, self.scratch.mtp_h0.raw(), std::ptr::null_mut())?;
+        ck(unsafe { nc_rmsnorm_bf16(st, self.scratch.mtp_h0.raw(), mtp.attn_norm.raw(), self.scratch.x.raw(), 1, h as i32, eps) }, "mtp_attn_norm")?;
+
+        // Sparse MQA + DSA on mtp_smqa
+        self.bf16_linear(&mtp.wq, self.scratch.x.raw(), 1, self.scratch.smqa_q.raw(), std::ptr::null_mut())?;
+        self.bf16_linear(&mtp.wk, self.scratch.x.raw(), 1, self.scratch.smqa_k.raw(), std::ptr::null_mut())?;
+        self.bf16_linear(&mtp.wv, self.scratch.x.raw(), 1, self.scratch.smqa_v.raw(), std::ptr::null_mut())?;
+        let sstate = &self.state.mtp_smqa;
+        self.bf16_linear(&mtp.idx_wk, self.scratch.x.raw(), 1, self.scratch.dsa_k_raw.raw(), std::ptr::null_mut())?;
+        ck(unsafe { nc_layernorm_bf16(st, self.scratch.dsa_k_raw.raw(), mtp.idx_k_norm_w.raw(), mtp.idx_k_norm_b.raw(), self.scratch.dsa_k_norm.raw(), 1, self.cfg.dsa_head_dim as i32, self.cfg.dsa_norm_eps) }, "mtp_dsa_knorm")?;
+        ck(unsafe { nc_dsa_write_k_fp8(st, self.scratch.dsa_k_norm.raw(), sstate.dsa_k_cache.raw(), sstate.dsa_ks_cache.raw(), 0, pos_dev, 1) }, "mtp_dsa_wk")?;
+        ck(unsafe { nc_smqa_write_kv_fp8(st, self.scratch.smqa_k.raw(), self.scratch.smqa_v.raw(), sstate.k_cache_fp8.raw(), sstate.v_cache_fp8.raw(), sstate.ks_cache.raw(), sstate.vs_cache.raw(), 0, pos_dev, 1) }, "mtp_kv_write")?;
+
+        let scale = 1.0f32 / (self.cfg.head_dim as f32).sqrt();
+        let topk_ptr = if dsa_kv_cap == 0 {
+            std::ptr::null()
+        } else {
+            ck(unsafe { nc_layernorm_bf16(st, self.scratch.x.raw(), mtp.idx_q_in_w.raw(), mtp.idx_q_in_b.raw(), self.scratch.dsa_q_in.raw(), 1, h as i32, self.cfg.dsa_norm_eps) }, "mtp_dsa_qnorm")?;
+            self.bf16_linear(&mtp.idx_wq_b, self.scratch.dsa_q_in.raw(), 1, self.scratch.dsa_q.raw(), std::ptr::null_mut())?;
+            self.bf16_linear(&mtp.idx_weights_proj, self.scratch.x.raw(), 1, self.scratch.dsa_w.raw(), std::ptr::null_mut())?;
+            ck(unsafe { nc_dsa_scores_f32(st, self.scratch.dsa_q.raw(), self.scratch.dsa_w.raw(), sstate.dsa_k_cache.raw(), sstate.dsa_ks_cache.raw(), self.scratch.dsa_scores.raw(), 1, 0, pos_dev, dsa_kv_cap as i32) }, "mtp_dsa_scores")?;
+            ck(unsafe { nc_dsa_topk_select_f32(st, self.scratch.dsa_scores.raw(), dsa_kv_cap as i64, 1, 0, pos_dev, self.cfg.dsa_topk as i32, self.scratch.dsa_topk_idx.raw()) }, "mtp_dsa_topk")?;
+            self.scratch.dsa_topk_idx.raw() as *const c_void
+        };
+        ck(unsafe { nc_smqa_attn_splitkv_bf16(st, self.scratch.smqa_q.raw(), sstate.k_cache_fp8.raw(), sstate.v_cache_fp8.raw(), sstate.ks_cache.raw(), sstate.vs_cache.raw(), topk_ptr, self.scratch.smqa_o.raw(), self.scratch.smqa_split_o.raw(), self.scratch.smqa_split_m.raw(), self.scratch.smqa_split_l.raw(), 1, 0, pos_dev, self.cfg.dsa_topk as i32, SMQA_DECODE_SPLITS as i32, scale) }, "mtp_smqa_attn")?;
+        self.bf16_linear(&mtp.wo, self.scratch.smqa_o.raw(), 1, self.scratch.y.raw(), std::ptr::null_mut())?;
+
+        // Shortcut reads pre-attention h0; FFN residual h1 = h0 + y_att
+        ck(unsafe { nc_rmsnorm_bf16(st, self.scratch.mtp_h0.raw(), mtp.sc_norm.raw(), self.scratch.x_sc.raw(), 1, h as i32, eps) }, "mtp_sc_norm")?;
+        ck(unsafe { nc_add_bf16(st, self.scratch.mtp_h0.raw(), self.scratch.y.raw(), self.scratch.mtp_h1.raw(), h as i64) }, "mtp_res1")?;
+        ck(unsafe { nc_rmsnorm_bf16(st, self.scratch.mtp_h1.raw(), mtp.ffn_norm.raw(), self.scratch.x.raw(), 1, h as i32, eps) }, "mtp_ffn_norm")?;
+
+        // Routed MXFP4 LatentMoE
+        let lat = self.cfg.moe_expert_latent_dim;
+        self.bf16_linear(&mtp.gate, self.scratch.x_sc.raw(), 1, std::ptr::null_mut(), self.scratch.moe_logits.raw())?;
+        ck(unsafe { nc_route_sigmoid_bias_topk(st, self.scratch.moe_logits.raw(), 1, mtp.router_bias.raw(), self.scratch.moe_ids.raw(), self.scratch.moe_wts.raw(), 1, self.cfg.moe_num_experts as i32, self.cfg.moe_num_experts_per_tok as i32, self.cfg.moe_routed_scale) }, "mtp_route")?;
+        self.bf16_linear(&mtp.down_proj, self.scratch.x_sc.raw(), 1, self.scratch.moe_z.raw(), std::ptr::null_mut())?;
+        ck(unsafe { nc_mxfp4_moe_w1_relu2_bf16(st, self.scratch.moe_z.raw(), mtp.w1_all.raw(), mtp.s1_all.raw(), self.scratch.moe_ids.raw(), self.scratch.mtp_moe_h.raw(), 1, self.cfg.moe_num_experts_per_tok as i32, self.cfg.activation_clamp_scale) }, "mtp_mxfp4_w1")?;
+        ck(unsafe { nc_mxfp4_moe_w2_combine_bf16(st, self.scratch.mtp_moe_h.raw(), mtp.w2_all.raw(), mtp.s2_all.raw(), self.scratch.moe_ids.raw(), self.scratch.moe_wts.raw(), self.scratch.moe_m.raw(), 1, self.cfg.moe_num_experts_per_tok as i32) }, "mtp_mxfp4_w2")?;
+        if self.cfg.moe_expert_latent_rms_norm {
+            ck(unsafe { nc_rmsnorm_bf16(st, self.scratch.moe_m.raw(), mtp.latent_norm.raw(), self.scratch.moe_m_norm.raw(), 1, lat as i32, eps) }, "mtp_lat_norm")?;
+            self.bf16_linear(&mtp.up_proj, self.scratch.moe_m_norm.raw(), 1, self.scratch.y.raw(), std::ptr::null_mut())?;
+        } else {
+            self.bf16_linear(&mtp.up_proj, self.scratch.moe_m.raw(), 1, self.scratch.y.raw(), std::ptr::null_mut())?;
+        }
+
+        // Shared expert
+        let sh_inter = self.cfg.moe_expert_hidden_dim;
+        self.bf16_linear(&mtp.shared_w1, self.scratch.x.raw(), 1, self.scratch.mlp_h.raw(), std::ptr::null_mut())?;
+        ck(unsafe { nc_clamped_relu2_bf16(st, self.scratch.mlp_h.raw(), self.scratch.mlp_h.raw(), sh_inter as i64, self.cfg.activation_clamp_scale) }, "mtp_sh_relu2")?;
+        self.bf16_linear(&mtp.shared_w2, self.scratch.mlp_h.raw(), 1, self.scratch.y_sh.raw(), std::ptr::null_mut())?;
+        ck(unsafe { nc_add_bf16(st, self.scratch.y.raw(), self.scratch.y_sh.raw(), self.scratch.y.raw(), h as i64) }, "mtp_moe_sh")?;
+        ck(unsafe { nc_add_bf16(st, self.scratch.mtp_h1.raw(), self.scratch.y.raw(), self.scratch.mtp_h1.raw(), h as i64) }, "mtp_res2")?;
+        ck(unsafe { nc_rmsnorm_bf16(st, self.scratch.mtp_h1.raw(), mtp.final_norm.raw(), self.scratch.mtp_h_out.raw(), 1, h as i32, eps) }, "mtp_final_norm")?;
+
+        // Draft head (NVFP4 48k vocab if present, else target EXL3 5-bit lm_head)
+        if let Some(ref dh) = mtp.draft_head {
+            ck(unsafe { nc_nvfp4_gemv_f32(st, self.scratch.mtp_h_out.raw(), dh.weight.raw(), dh.scale.raw(), dh.scale2, self.scratch.draft_logits.raw(), 1, dh.vocab as i32, dh.hidden as i32) }, "mtp_draft_head")?;
+            ck(unsafe { nc_argmax_f32_batched(st, self.scratch.draft_logits.raw(), 1, dh.vocab as i32, dh.index.raw(), self.scratch.draft_id.raw(), self.scratch.draft_val.raw()) }, "mtp_draft_argmax")?;
+        } else {
+            self.exl3_dense(&self.weights.lm_head, self.scratch.mtp_h_out.raw(), h, self.scratch.draft_logits.raw(), self.cfg.vocab_size, m, false)?;
+            ck(unsafe { nc_argmax_f32_batched(st, self.scratch.draft_logits.raw(), 1, self.cfg.vocab_size as i32, std::ptr::null(), self.scratch.draft_id.raw(), self.scratch.draft_val.raw()) }, "mtp_draft_argmax_full")?;
+        }
+        Ok(())
+    }
+
+    fn run_mtp_draft_step(&mut self, token: u32, mtp_pos: usize, h_from_last: bool) -> Result<u32> {
+        let h_bytes = self.cfg.hidden_size * 2;
+        if h_from_last {
+            unsafe { memcpy_async(self.scratch.mtp_h_in.raw(), self.scratch.h_last.raw(), h_bytes, MEMCPY_DEVICE_TO_DEVICE, &self.stream) }?;
+        } else {
+            unsafe { memcpy_async(self.scratch.mtp_h_in.raw(), self.scratch.mtp_h_out.raw(), h_bytes, MEMCPY_DEVICE_TO_DEVICE, &self.stream) }?;
+        }
+        self.scratch.mtp_tok.upload_async(0, &[token as i32], &self.stream)?;
+        self.scratch.mtp_pos_dev.upload_async(0, &[mtp_pos as i32], &self.stream)?;
+
+        let kv_len = mtp_pos + 1;
+        let dsa_bucket = if kv_len <= self.cfg.dsa_topk { 0 } else { ((kv_len + DSA_GRAPH_BUCKET - 1) / DSA_GRAPH_BUCKET) * DSA_GRAPH_BUCKET };
+
+        if self.use_cuda_graph {
+            if !self.mtp_draft_graphs.contains_key(&dsa_bucket) {
+                let pos_ptr = self.scratch.mtp_pos_dev.raw() as *const c_void;
+                let mtp = self.weights.mtp.as_ref().ok_or("MTP weights not loaded")?;
+                self.stream.begin_capture()?;
+                let res = self.enqueue_mtp_draft_step(mtp, pos_ptr, dsa_bucket);
+                let graph = self.stream.end_capture()?;
+                res?;
+                self.mtp_draft_graphs.insert(dsa_bucket, graph);
+            }
+            self.mtp_draft_graphs.get(&dsa_bucket).unwrap().launch(&self.stream)?;
+        } else {
+            let pos_ptr = self.scratch.mtp_pos_dev.raw() as *const c_void;
+            let mtp = self.weights.mtp.as_ref().ok_or("MTP weights not loaded")?;
+            self.enqueue_mtp_draft_step(mtp, pos_ptr, dsa_bucket)?;
+        }
+        self.stream.synchronize()?;
+        Ok(self.scratch.draft_id.download()?[0] as u32)
+    }
+
+    /// Prefill prompt in chunks AND prime MTP KV cache so speculative decoding starts immediately.
+    pub fn prefill_for_mtp(&mut self, tokens: &[u32]) -> Result<(usize, f32)> {
+        let n = tokens.len();
+        if n == 0 {
+            return Err("prefill_for_mtp: empty prompt".into());
+        }
+        let chunk = self.scratch.max_m;
+        let h = self.cfg.hidden_size;
+        let mut out = (0usize, f32::NEG_INFINITY);
+        let mut offset = 0usize;
+        let mut has_prev_h = false;
+        while offset < n {
+            let end = (offset + chunk).min(n);
+            let slice = &tokens[offset..end];
+            let m = slice.len();
+            let start_pos = self.state.pos;
+            let kv_len = start_pos + m;
+            let dsa_kv_cap = if kv_len <= self.cfg.dsa_topk { 0 } else { kv_len };
+            let tok_i32: Vec<i32> = slice.iter().map(|&t| t as i32).collect();
+            self.scratch.tokens.upload_async(0, &tok_i32, &self.stream)?;
+            self.enqueue_forward_body(m, start_pos, std::ptr::null(), dsa_kv_cap, false, true, false, None)?;
+            self.state.pos += m;
+
+            if let Some(ref mtp) = self.weights.mtp {
+                // If previous chunk left a trailing hidden state, prime (h_last, slice[0]) at offset - 1
+                if has_prev_h {
+                    self.scratch.mtp_tok.upload_async(0, &[slice[0] as i32], &self.stream)?;
+                    self.enqueue_mtp_prime(mtp, self.scratch.h_last.raw(), 1, offset - 1)?;
+                }
+                // Prime intra-chunk pairs (h_tgt[0..m-1], slice[1..m]) at offset .. offset + m - 2
+                if m > 1 {
+                    let next_i32: Vec<i32> = slice[1..].iter().map(|&t| t as i32).collect();
+                    self.scratch.mtp_tok.upload_async(0, &next_i32, &self.stream)?;
+                    self.enqueue_mtp_prime(mtp, self.scratch.h_tgt.raw(), m - 1, offset)?;
+                }
+            }
+            // Save last token's hidden state into h_last for next chunk or first MTP round
+            unsafe { memcpy_async(self.scratch.h_last.raw(), self.scratch.h_tgt.ptr_at((m - 1) * h), h * 2, MEMCPY_DEVICE_TO_DEVICE, &self.stream) }?;
+            has_prev_h = true;
+            offset = end;
+            if offset == n {
+                self.stream.synchronize()?;
+                let id = self.scratch.argmax_id.download()?[0] as usize;
+                let val = self.scratch.argmax_val.download()?[0];
+                out = (id, val);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Run one native MTP speculative round with `draft_k` (1..=3) draft tokens.
+    /// Returns `(committed_tokens, accepted_drafts)` where `committed_tokens` has length `1 + accepted_drafts`
+    /// and is 100% bit-exact with bare greedy autoregressive decode!
+    pub fn decode_mtp_round(&mut self, x0: u32, draft_k: usize) -> Result<(Vec<(usize, f32)>, usize)> {
+        let k = draft_k.clamp(1, MAX_MTP_SNAPS);
+        let verify_m = 1 + k;
+        if self.state.pos + verify_m > self.state.cap {
+            return Err(format!("sequence overflow: {} + {verify_m} > cap {}", self.state.pos, self.state.cap).into());
+        }
+        let old_pos = self.state.pos;
+        let mut drafts = Vec::with_capacity(k);
+        let mut cur_tok = x0;
+        for step in 0..k {
+            let d = self.run_mtp_draft_step(cur_tok, old_pos - 1 + step, step == 0)?;
+            drafts.push(d);
+            cur_tok = d;
+        }
+
+        // Batched target verify on [x0, d1, ..., dK]
+        let mut v_toks = Vec::with_capacity(verify_m);
+        v_toks.push(x0 as i32);
+        for &d in &drafts { v_toks.push(d as i32); }
+        self.scratch.tokens.upload_async(0, &v_toks, &self.stream)?;
+        self.scratch.pos_dev.upload_async(0, &[old_pos as i32], &self.stream)?;
+
+        let kv_len = old_pos + verify_m;
+        let dsa_bucket = if kv_len <= self.cfg.dsa_topk { 0 } else { ((kv_len + DSA_GRAPH_BUCKET - 1) / DSA_GRAPH_BUCKET) * DSA_GRAPH_BUCKET };
+
+        if self.use_cuda_graph {
+            let key = (verify_m, dsa_bucket);
+            if !self.verify_graphs.contains_key(&key) {
+                let pos_ptr = self.scratch.pos_dev.raw() as *const c_void;
+                self.stream.begin_capture()?;
+                let res = self.enqueue_forward_body(verify_m, 0, pos_ptr, dsa_bucket, true, true, true, None);
+                let graph = self.stream.end_capture()?;
+                res?;
+                self.verify_graphs.insert(key, graph);
+            }
+            self.verify_graphs.get(&key).unwrap().launch(&self.stream)?;
+        } else {
+            let pos_ptr = self.scratch.pos_dev.raw() as *const c_void;
+            self.enqueue_forward_body(verify_m, 0, pos_ptr, dsa_bucket, true, true, true, None)?;
+        }
+
+        self.stream.synchronize()?;
+        let pred_ids = self.scratch.verify_ids.download()?;
+        let pred_vals = self.scratch.verify_vals.download()?;
+
+        let mut accepted = 0usize;
+        let mut committed = Vec::with_capacity(verify_m);
+        for step in 0..k {
+            let tid = pred_ids[step] as usize;
+            committed.push((tid, pred_vals[step]));
+            if tid as u32 == drafts[step] {
+                accepted += 1;
+            } else {
+                break;
+            }
+        }
+        if accepted == k {
+            committed.push((pred_ids[k] as usize, pred_vals[k]));
+        } else {
+            // Roll back GDP-3 state to exact snapshot after `accepted + 1` tokens
+            self.state.restore_gdp_snap(accepted, &self.stream)?;
+        }
+
+        self.state.pos = old_pos + accepted + 1;
+        let h = self.cfg.hidden_size;
+        // Refresh MTP KV for any accepted draft positions with exact target h_tgt[0..accepted]
+        if accepted >= 1 {
+            if let Some(ref mtp) = self.weights.mtp {
+                let acc_toks: Vec<i32> = drafts[..accepted].iter().map(|&t| t as i32).collect();
+                self.scratch.mtp_tok.upload_async(0, &acc_toks, &self.stream)?;
+                self.enqueue_mtp_prime(mtp, self.scratch.h_tgt.raw(), accepted, old_pos)?;
+            }
+        }
+        // Save target hidden state h_tgt[accepted] for the next round's draft step 0
+        unsafe { memcpy_async(self.scratch.h_last.raw(), self.scratch.h_tgt.ptr_at(accepted * h), h * 2, MEMCPY_DEVICE_TO_DEVICE, &self.stream) }?;
+        Ok((committed, accepted))
     }
 
     fn run_chunk_internal(&mut self, tokens: &[u32], prof: Option<&mut ProfileStats>) -> Result<()> {
@@ -568,7 +908,7 @@ impl NemoChonkEngine {
 
         let tok_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
         self.scratch.tokens.upload_async(0, &tok_i32, &self.stream)?;
-        self.enqueue_forward_body(m, start_pos, std::ptr::null(), dsa_kv_cap, prof)?;
+        self.enqueue_forward_body(m, start_pos, std::ptr::null(), dsa_kv_cap, false, false, false, prof)?;
         self.state.pos += m;
         Ok(())
     }
@@ -626,7 +966,7 @@ impl NemoChonkEngine {
             if self.decode_graph_full.is_none() {
                 let pos_ptr = self.scratch.pos_dev.raw() as *const c_void;
                 self.stream.begin_capture()?;
-                let res = self.enqueue_forward_body(1, 0, pos_ptr, 0, None);
+                let res = self.enqueue_forward_body(1, 0, pos_ptr, 0, false, false, false, None);
                 let graph = self.stream.end_capture()?;
                 res?;
                 self.decode_graph_full = Some(graph);
@@ -637,7 +977,7 @@ impl NemoChonkEngine {
             if !self.decode_graphs_dsa.contains_key(&bucket) {
                 let pos_ptr = self.scratch.pos_dev.raw() as *const c_void;
                 self.stream.begin_capture()?;
-                let res = self.enqueue_forward_body(1, 0, pos_ptr, bucket, None);
+                let res = self.enqueue_forward_body(1, 0, pos_ptr, bucket, false, false, false, None);
                 let graph = self.stream.end_capture()?;
                 res?;
                 self.decode_graphs_dsa.insert(bucket, graph);

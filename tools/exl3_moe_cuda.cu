@@ -732,12 +732,12 @@ void prefill_launch(const void* x0, const void* x1, const int64_t* tp0, const in
                     const int* k2_1, const int* uids, const int* ucount, const int* members, float* z, int K, int N,
                     int P, int slots, int nblocks, int mats, int bm, int nt, int warps, int pf, int lo, int hi,
                     cudaStream_t stream) {
-    EXL3_CHECK(lo >= 4 && hi <= 6, "prefill kernel is built for 2- and 3-bit trellis (K2 4..6)");
+    EXL3_CHECK(lo >= 2 && hi <= 8, "prefill kernel is built for 1- to 4-bit trellis (K2 2..8)");
     const int ntiles = N / 16;
 #define EXL3_PLAUNCH(NT_, W_, PF_, MT_)                                                                         \
     {                                                                                                           \
         dim3 grid((unsigned)((ntiles + NT_ * W_ - 1) / (NT_ * W_)), (unsigned)nblocks, (unsigned)mats);         \
-        pdl_launch(prefill_kernel<CB, NT_, W_, PF_, MT_, 4, 6>, grid, W_ * 32, 0, stream,                               \
+        pdl_launch(prefill_kernel<CB, NT_, W_, PF_, MT_, 2, 8>, grid, W_ * 32, 0, stream,                               \
             (const half*)x0, (const half*)x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, slots);  \
     }
     if (bm == 64 && nt == 4 && warps == 4 && pf == 2) EXL3_PLAUNCH(4, 4, 2, 4)
@@ -1131,7 +1131,7 @@ void prefill_smem_launch(const void* x0, const void* x1, const int64_t* tp0, con
                          const int* k2_1, const int* uids, const int* ucount, const int* members, float* z, int K,
                          int N, int P, int slots, int nblocks, int mats, int warps, int mtw, int ntb, int pf, int lo,
                          int hi, cudaStream_t stream) {
-    EXL3_CHECK(lo >= 4 && hi <= 6, "prefill kernel is built for 2- and 3-bit trellis (K2 4..6)");
+    EXL3_CHECK(lo >= 2 && hi <= 8, "prefill kernel is built for 1- to 4-bit trellis (K2 2..8)");
     const int ntiles = N / 16;
     EXL3_CHECK(ntiles % ntb == 0, "N must be a multiple of 16 * NTB");
 #define EXL3_SLAUNCH(W_, MTW_, NTB_, PF_)                                                                       \
@@ -1139,7 +1139,7 @@ void prefill_smem_launch(const void* x0, const void* x1, const int64_t* tp0, con
         constexpr int KS_ = (W_ >= NTB_) ? W_ / NTB_ : 1;                                                       \
         EXL3_CHECK((K / 16) % KS_ == 0, "K must be a multiple of 16 * KS");                                     \
         dim3 grid((unsigned)(ntiles / NTB_), (unsigned)nblocks, (unsigned)mats);                                \
-        pdl_launch(prefill_smem_kernel<CB, W_, MTW_, NTB_, PF_, 4, 6>, grid, W_ * 32, 0, stream,                        \
+        pdl_launch(prefill_smem_kernel<CB, W_, MTW_, NTB_, PF_, 2, 8>, grid, W_ * 32, 0, stream,                        \
             (const half*)x0, (const half*)x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, slots);  \
     }
     if (warps == 8 && mtw == 1 && ntb == 8 && pf == 2) EXL3_SLAUNCH(8, 1, 8, 2)
@@ -1171,7 +1171,7 @@ void prefill_smem_mode_launch(const void* x0, const void* x1, const int64_t* tp0
         constexpr int KS_ = (W_ >= NTB_) ? W_ / NTB_ : 1;                                                       \
         EXL3_CHECK((K / 16) % KS_ == 0, "K must be a multiple of 16 * KS");                                     \
         dim3 grid((unsigned)(ntiles / NTB_), (unsigned)nblocks, (unsigned)mats);                                \
-        pdl_launch(prefill_smem_kernel<CB, W_, MTW_, NTB_, 2, 4, 6, MODE_>, grid, W_ * 32, 0, stream,                   \
+        pdl_launch(prefill_smem_kernel<CB, W_, MTW_, NTB_, 2, 2, 8, MODE_>, grid, W_ * 32, 0, stream,                   \
             (const half*)x0, (const half*)x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, slots);  \
     }
 #define EXL3_MODES(W_, MTW_, NTB_)                                                                              \
@@ -1201,7 +1201,7 @@ void prefill_smem_cb_launch(const void* x0, const void* x1, const int64_t* tp0, 
     EXL3_CHECK((N / 16) % NTB == 0, "N must be a multiple of 16 * NTB");
     EXL3_CHECK((K / 16) % KS == 0, "K must be a multiple of 16 * KS");
     dim3 grid((unsigned)((N / 16) / NTB), (unsigned)nblocks, (unsigned)mats);
-    pdl_launch(prefill_smem_kernel<CB, W, MTW, NTB, 2, 4, HI, -4>, grid, W * 32, 0, stream, 
+    pdl_launch(prefill_smem_kernel<CB, W, MTW, NTB, 2, 2, HI, -4>, grid, W * 32, 0, stream, 
         (const half*)x0, (const half*)x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, slots);
 }
 
@@ -1646,7 +1646,7 @@ __global__ void __launch_bounds__(FAT_THREADS, 2) prefill_fat_kernel(
         else                                                                                                    \
             __trap();                                                                                           \
         break;
-        EXL3_FCASE(4) EXL3_FCASE(5) EXL3_FCASE(6) EXL3_FCASE(7) EXL3_FCASE(8)
+        EXL3_FCASE(2) EXL3_FCASE(3) EXL3_FCASE(4) EXL3_FCASE(5) EXL3_FCASE(6) EXL3_FCASE(7) EXL3_FCASE(8)
 #undef EXL3_FCASE
         default:
             __trap();
@@ -1664,7 +1664,7 @@ void prefill_fat_launch(const void* x0, const void* x1, const int64_t* tp0, cons
     if (mats == 2) {
         EXL3_CHECK(N % 128 == 0, "fat prefill: N must be a multiple of 128");
         constexpr int smem = fat_smem_bytes<HI, 2, 2>();
-        auto kernel = prefill_fat_kernel<CB, 2, 2, 0, 4, HI>;
+        auto kernel = prefill_fat_kernel<CB, 2, 2, 0, 2, HI>;
         if (!set2) { cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem); set2 = true; }
         dim3 grid((unsigned)(N / 128), (unsigned)nblocks, 1);
         pdl_launch(kernel, grid, FAT_THREADS, smem, stream, (const half*)x0, (const half*)x1, tp0, tp1, k2_0, k2_1, uids,
@@ -1673,7 +1673,7 @@ void prefill_fat_launch(const void* x0, const void* x1, const int64_t* tp0, cons
     } else {
         EXL3_CHECK(N % 256 == 0, "fat prefill: N must be a multiple of 256 for one matrix");
         constexpr int smem = fat_smem_bytes<HI, 2, 1>();
-        auto kernel = prefill_fat_kernel<CB, 2, 1, FAT_WARPS, 4, HI>;
+        auto kernel = prefill_fat_kernel<CB, 2, 1, FAT_WARPS, 2, HI>;
         if (!set1) { cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem); set1 = true; }
         dim3 grid((unsigned)(N / 256), (unsigned)nblocks, 1);
         pdl_launch(kernel, grid, FAT_THREADS, smem, stream, (const half*)x0, (const half*)x0, tp0, tp0, k2_0, k2_0, uids,
@@ -1692,7 +1692,7 @@ void prefill_fat_gateup_launch(const void* x0, const void* x1, const int64_t* tp
     static bool set = false;
     constexpr int smem = fat_smem_bytes<HI, 2, 2>();
     static_assert(smem >= 16 * 256 * 4, "the epilogue's staging fits the pipeline's smem");
-    auto kernel = prefill_fat_kernel<CB, 2, 2, 0, 4, HI, true>;
+    auto kernel = prefill_fat_kernel<CB, 2, 2, 0, 2, HI, true>;
     if (!set) { cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem); set = true; }
     dim3 grid((unsigned)(N / 128), (unsigned)nblocks, 1);
     pdl_launch(kernel, grid, FAT_THREADS, smem, stream, (const half*)x0, (const half*)x1, tp0, tp1, k2_0, k2_1, uids,
@@ -1711,7 +1711,7 @@ void prefill_fat_gateup_rot_launch(const void* x, int x_stride, const void* suh0
     EXL3_CHECK(K % 128 == 0 && N % 128 == 0, "fat prefill (rot): K a multiple of 128, N of 128");
     static bool set = false;
     constexpr int smem = fat_smem_bytes<HI, 2, 2>();
-    auto kernel = prefill_fat_kernel<CB, 2, 2, 0, 4, HI, true, false, true>;
+    auto kernel = prefill_fat_kernel<CB, 2, 2, 0, 2, HI, true, false, true>;
     if (!set) { cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem); set = true; }
     dim3 grid((unsigned)(N / 128), (unsigned)nblocks, 1);
     pdl_launch(kernel, grid, FAT_THREADS, smem, stream, (const half*)nullptr, (const half*)nullptr, tp0, tp1, k2_0, k2_1,
@@ -1732,7 +1732,7 @@ void prefill_fat_gateup8_launch(const void* x0, const void* x1, const float* xs0
     static bool set = false;
     constexpr int smem = fat_smem_bytes<HI, 2, 2>();
     static_assert(FAT_STAGES * (2 * FAT_MB * 16 * FAT8_RS) <= FAT_STAGES * (2 * FAT_MB * 16 * FAT_TILE_K * 2), "e4m3 A fits");
-    auto kernel = prefill_fat_kernel<CB, 2, 2, 0, 4, HI, true, true>;
+    auto kernel = prefill_fat_kernel<CB, 2, 2, 0, 2, HI, true, true>;
     if (!set) { cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem); set = true; }
     dim3 grid((unsigned)(N / 128), (unsigned)nblocks, 1);
     pdl_launch(kernel, grid, FAT_THREADS, smem, stream, (const half*)x0, (const half*)x1, tp0, tp1, k2_0, k2_1, uids,
@@ -2048,19 +2048,26 @@ __global__ void __launch_bounds__(1024) rot_in8_kernel(const TIN* __restrict__ x
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = p / slots;
     __shared__ float wmax[32];
-    float v[4] = {0.f, 0.f, 0.f, 0.f};
-    const bool on = w * 128 < K;
-    if (on) {
-        float s4[4];
-        ld4f<TIN>(x + (size_t)row * x_stride + w * 128 + 4 * lane, v);
-        ld4f<half>((mat ? suh1 : suh0) + (size_t)e * K + w * 128 + 4 * lane, s4);
+    constexpr int MAX_BLKS = 2; // up to 64 * 128 = 8192 (covers DSV4.1 H = 5120)
+    float v[MAX_BLKS][4];
+    float m = 0.f;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) v[j] = v[j] * s4[j];
-        fwht128(v, lane);
+    for (int b = 0; b < MAX_BLKS; ++b) {
+        const int off = (w + b * 32) * 128;
+        if (off < K) {
+            float s4[4];
+            ld4f<TIN>(x + (size_t)row * x_stride + off + 4 * lane, v[b]);
+            ld4f<half>((mat ? suh1 : suh0) + (size_t)e * K + off + 4 * lane, s4);
 #pragma unroll
-        for (int j = 0; j < 4; ++j) v[j] = __half2float(__float2half_rn(v[j] * HAD_SCALE));
+            for (int j = 0; j < 4; ++j) v[b][j] = v[b][j] * s4[j];
+            fwht128(v[b], lane);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                v[b][j] = __half2float(__float2half_rn(v[b][j] * HAD_SCALE));
+                m = fmaxf(m, fabsf(v[b][j]));
+            }
+        }
     }
-    float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
     for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
     if (lane == 0) wmax[w] = m;
     __syncthreads();
@@ -2071,14 +2078,18 @@ __global__ void __launch_bounds__(1024) rot_in8_kernel(const TIN* __restrict__ x
     }
     __syncthreads();
     const float mx = wmax[0], sc = mx > 0.f ? mx / 448.f : 1.f, inv = 1.f / sc;
-    if (on) {
-        // lane holds K positions 4 lane .. 4 lane + 3 of the block: 4 bytes of one 16-half of a 32-chunk
-        uint8_t* o = (mat ? out1 : out0) + (size_t)p * K + w * 128;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int P = 4 * lane + j, c = P & ~31, q = P & 15, hi = (P & 16) ? 16 : 0;
-            const int L = c + hi + (q < 8 ? 4 * (q >> 1) + (q & 1) : 4 * ((q - 8) >> 1) + 2 + (q & 1));
-            o[L] = (uint8_t)__nv_cvt_float_to_fp8(v[j] * inv, __NV_SATFINITE, __NV_E4M3);
+    for (int b = 0; b < MAX_BLKS; ++b) {
+        const int off = (w + b * 32) * 128;
+        if (off < K) {
+            // lane holds K positions 4 lane .. 4 lane + 3 of the block: 4 bytes of one 16-half of a 32-chunk
+            uint8_t* o = (mat ? out1 : out0) + (size_t)p * K + off;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int P = 4 * lane + j, c = P & ~31, q = P & 15, hi = (P & 16) ? 16 : 0;
+                const int L = c + hi + (q < 8 ? 4 * (q >> 1) + (q & 1) : 4 * ((q - 8) >> 1) + 2 + (q & 1));
+                o[L] = (uint8_t)__nv_cvt_float_to_fp8(v[b][j] * inv, __NV_SATFINITE, __NV_E4M3);
+            }
         }
     }
     if (threadIdx.x == 0) (mat ? xs1 : xs0)[p] = sc;
@@ -2570,7 +2581,7 @@ void exl3m_rot_in(const void* x, int x_stride, const int* pick, const void* suh0
 void exl3m_rot_in8(const void* x, int x_stride, const int* pick, const void* suh0, const void* suh1, void* out0,
                    void* out1, int rows, int K, int slots, int x_bf16, cudaStream_t s) {
     const int P = rows * slots;
-    EXL3_CHECK(K % 128 == 0 && K <= 4096, "rot_in8: K a multiple of 128, at most 4096");
+    EXL3_CHECK(K % 128 == 0 && K <= 8192, "rot_in8: K a multiple of 128, at most 8192");
     uint8_t* o0 = static_cast<uint8_t*>(out0);
     uint8_t* o1 = static_cast<uint8_t*>(out1);
     float* xs0 = reinterpret_cast<float*>(o0 + (size_t)P * K);

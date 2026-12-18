@@ -13,6 +13,7 @@ use tidelm_cuda::{memcpy_async, DeviceBuffer, PinnedBuffer, Stream, MEMCPY_HOST_
 use tidelm_model::{aligned_len, Checkpoint, TensorMeta};
 
 use crate::config::Config;
+use crate::exl3::Lin;
 use crate::Result;
 
 /// Pinned staging + the stream uploads are ordered on.
@@ -215,9 +216,9 @@ pub struct Layer {
     pub attn_sink: DeviceBuffer<f32>,
     /// Stacked `[q_lora_rank + head_dim, dim]`: `wq_a` then `wkv` (32-row aligned).
     pub wqkv: Fp8,
-    pub wq_b: Fp8,
+    pub wq_b: Lin,
     pub wo_a: Fp8,
-    pub wo_b: Fp8,
+    pub wo_b: Lin,
     pub hc_attn_fn: DeviceBuffer<f32>,
     pub hc_attn_base: DeviceBuffer<f32>,
     pub hc_attn_scale: DeviceBuffer<f32>,
@@ -229,8 +230,8 @@ pub struct Layer {
     /// the selection bias of image rows (model.py moe's image_mask), where the checkpoint has one
     pub gate_bias_vl: Option<DeviceBuffer<f32>>,
     /// Stacked `[2 * il, dim]`: this rank's `sh_w1` then `sh_w3` (32-row aligned).
-    pub sh_w13: Fp8,
-    pub sh_w2: Fp8,
+    pub sh_w13: Lin,
+    pub sh_w2: Lin,
     pub compressor: Option<Compressor>,
     pub indexer: Option<Indexer>,
     pub engram: Option<EngramW>,
@@ -334,13 +335,13 @@ impl Layer {
                                     &attn("wkv"), cfg.head_dim, 0, cfg.head_dim, d)?,
             wq_b: {
                 let n = cfg.n_heads * cfg.head_dim;
-                ld.fp8_rows(&attn("wq_b"), n, cfg.q_lora_rank, t.rows(n).0, t.rows(n).1)?
+                Lin::load_rows(ld, &attn("wq_b"), n, cfg.q_lora_rank, t.rows(n).0, t.rows(n).1, 1)?
             },
             wo_a: {
                 let n = cfg.o_groups * cfg.o_lora_rank;
                 ld.fp8_rows(&attn("wo_a"), n, cfg.n_heads * cfg.head_dim / cfg.o_groups, t.rows(n).0, t.rows(n).1)?
             },
-            wo_b: ld.fp8_rows(&attn("wo_b"), d, cfg.o_groups * cfg.o_lora_rank, t.rows(d).0, t.rows(d).1)?,
+            wo_b: Lin::load_rows(ld, &attn("wo_b"), d, cfg.o_groups * cfg.o_lora_rank, t.rows(d).0, t.rows(d).1, 2)?,
             hc_attn_fn: ld.f32(&format!("{p}hc_attn_fn"), &[hcw, cfg.hc_mult * d])?,
             hc_attn_base: ld.f32(&format!("{p}hc_attn_base"), &[hcw])?,
             hc_attn_scale: ld.f32(&format!("{p}hc_attn_scale"), &[3])?,
@@ -356,10 +357,10 @@ impl Layer {
             sh_w13: {
                 let n = cfg.moe_inter_dim;
                 let (r0, rows) = t.rows(n);
-                ld.fp8_rows_stack(&format!("{p}ffn.shared_experts.w1"), n, r0, rows,
-                                  &format!("{p}ffn.shared_experts.w3"), n, r0, rows, d)?
+                Lin::load_rows_stack(ld, &format!("{p}ffn.shared_experts.w1"),
+                                     &format!("{p}ffn.shared_experts.w3"), n, r0, rows, d, 2)?
             },
-            sh_w2: ld.fp8_rows(&format!("{p}ffn.shared_experts.w2"), d, cfg.moe_inter_dim, t.rows(d).0, t.rows(d).1)?,
+            sh_w2: Lin::load_rows(ld, &format!("{p}ffn.shared_experts.w2"), d, cfg.moe_inter_dim, t.rows(d).0, t.rows(d).1, 2)?,
             compressor,
             indexer,
             engram,

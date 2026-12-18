@@ -13,6 +13,7 @@ pub mod adapt;
 pub mod config;
 pub mod copy;
 pub mod decode;
+pub mod exl3;
 pub mod draft_vocab;
 pub mod expert_map;
 pub mod forward;

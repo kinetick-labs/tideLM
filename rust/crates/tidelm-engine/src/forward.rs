@@ -41,6 +41,8 @@ use tidelm_model::{Checkpoint, ExpertReader, STAGE_BYTES};
 
 use crate::config::Config;
 use crate::rope;
+use tidelm_kernels::blas::Blas;
+use crate::exl3::{self, Exl3ExpertSet, Exl3Mat, Exl3MoeScratch, Exl3Scratch, Lin, Members as Exl3Members};
 use crate::weights::{DsparkW, Fp8, Layer, Loader, Tp};
 use crate::Result;
 
@@ -1293,6 +1295,8 @@ struct Resident {
     draft_head: Option<Fp8>,
     experts: ExpertSet,
     dspark_experts: Option<ExpertSet>,
+    exl3_experts: Option<Exl3ExpertSet>,
+    exl3_dspark_experts: Option<Exl3ExpertSet>,
     ids: DeviceBuffer<i32>,
 }
 
@@ -1390,6 +1394,10 @@ pub struct Engine {
     hot: Option<Hot>,
     /// prefill loads (Options::pf_load > 0): crate::pfload (not the pf_* L2 prefetch below)
     pf_loads: Option<PfLoads>,
+    exl3_blas: Option<Blas>,
+    exl3_members: Option<Exl3Members>,
+    exl3_scratch: Option<Exl3Scratch>,
+    exl3_moe: Option<Exl3MoeScratch>,
     /// rank 1: rank 0's hot-read state digest for the step being replayed
     peer_hot: Option<u64>,
     /// the RAM prefix cache's snapshots, by (lane, id) (decode.rs decides; both ranks hold
@@ -1533,11 +1541,19 @@ impl Resident {
         // the routed experts (most of the bytes) stream in on their own workers while this
         // thread loads the dense weights: the two waited on each other, 1.7 s of dense first
         std::thread::scope(|sc| -> Result<Self> {
-        let experts_h = sc.spawn(|| -> Result<(ExpertSet, f64)> {
+        let is_exl3_exp = exl3::checkpoint_has_exl3_experts(ckpt);
+        let experts_h = sc.spawn(move || -> Result<(ExpertSet, Option<Exl3ExpertSet>, f64)> {
             tidelm_cuda::set_device(0)?;
-            let set = ExpertSet::load(ckpt, "layers.", n_layers, cfg.n_routed_experts, opts.keep.as_deref(), opts.tp,
-                                      opts.hot_ring + opts.pf_slots)?;
-            Ok((set, t0.elapsed().as_secs_f64()))
+            if is_exl3_exp {
+                let exl3_set = Exl3ExpertSet::load(ckpt, "layers.", n_layers, cfg.n_routed_experts, opts.keep.as_deref(),
+                                                   opts.tp, cfg.dim, cfg.moe_inter_dim, opts.hot_ring + opts.pf_slots)?;
+                let empty_fp4 = ExpertSet::load(ckpt, "layers.", 0, cfg.n_routed_experts, None, opts.tp, 0)?;
+                Ok((empty_fp4, Some(exl3_set), t0.elapsed().as_secs_f64()))
+            } else {
+                let set = ExpertSet::load(ckpt, "layers.", n_layers, cfg.n_routed_experts, opts.keep.as_deref(), opts.tp,
+                                          opts.hot_ring + opts.pf_slots)?;
+                Ok((set, None, t0.elapsed().as_secs_f64()))
+            }
         });
         let mut ld = Loader::new(ckpt, stream)?;
         let mut layers = Vec::with_capacity(n_layers);
@@ -1546,7 +1562,15 @@ impl Resident {
         }
         let t_layers = t0.elapsed().as_secs_f64();
         let embed = ld.bf16("embed.weight", &[v, d])?;
-        let full_head = ld.bf16("head.weight", &[v, d])?;
+        let full_head = if exl3::has_exl3_linear(ckpt, "head") {
+            let hmat = Exl3Mat::load(&mut ld, &["head"], v, d, 0, v, 1)?;
+            let blas = Blas::new(stream.raw())?;
+            let hsc = Exl3Scratch::new(512.min(d), d, d * v, 512.min(d) * v)?;
+            eprintln!("head: dequantizing EXL3 head ({v} x {d}, K2={}) at boot", hmat.k2[0]);
+            hmat.dequant_bf16(stream, &blas, &hsc)?
+        } else {
+            ld.bf16("head.weight", &[v, d])?
+        };
         let draft_head = if opts.spec && std::env::var("TIDELM_DRAFT_HEAD_FMT").as_deref() != Ok("bf16") {
             // the rows in draft-vocabulary order: a contiguous run is read in place, a listed
             // one gathered first. Quantized in 32-row blocks, so a rank's whole-block run gets
@@ -1605,17 +1629,24 @@ impl Resident {
         };
         let t_head = t0.elapsed().as_secs_f64();
         // the drafter's experts split like the backbone's under a split drafter, whole otherwise
-        let dspark_experts = if opts.spec {
-            Some(ExpertSet::load(ckpt, "mtp.", cfg.n_mtp_layers, cfg.dspark_n_routed_experts, opts.dspark_keep.as_deref(),
-                                 draft_tp, 0)?)
+        let (dspark_experts, exl3_dspark_experts) = if opts.spec {
+            if is_exl3_exp {
+                let ds = Exl3ExpertSet::load(ckpt, "mtp.", cfg.n_mtp_layers, cfg.dspark_n_routed_experts,
+                                             opts.dspark_keep.as_deref(), draft_tp, cfg.dim, cfg.moe_inter_dim, 0)?;
+                (None, Some(ds))
+            } else {
+                (Some(ExpertSet::load(ckpt, "mtp.", cfg.n_mtp_layers, cfg.dspark_n_routed_experts,
+                                      opts.dspark_keep.as_deref(), draft_tp, 0)?), None)
+            }
         } else {
-            None
+            (None, None)
         };
         let t_draft = t0.elapsed().as_secs_f64();
-        let (experts, t_experts) = experts_h.join().map_err(|_| "expert load thread panicked")??;
-        eprintln!("resident load: layers {t_layers:.1} s, embed + head by {t_head:.1} s, drafter experts by {t_draft:.1} s; \
-                   {} experts by {t_experts:.1} s (in parallel)", experts.owner.len());
-        Ok(Resident { layers, embed, head, draft_head, experts, dspark_experts, ids: DeviceBuffer::zeroed(prefill_rows())? })
+        let (experts, exl3_experts, t_experts) = experts_h.join().map_err(|_| "expert load thread panicked")??;
+        let n_res_exp = exl3_experts.as_ref().map(|x| x.owner.len()).unwrap_or(experts.owner.len());
+        eprintln!("resident load: layers {t_layers:.1} s, embed + head by {t_head:.1} s, drafter experts by {t_draft:.1} s; {n_res_exp} experts by {t_experts:.1} s (in parallel)");
+        Ok(Resident { layers, embed, head, draft_head, experts, dspark_experts, exl3_experts, exl3_dspark_experts,
+                      ids: DeviceBuffer::zeroed(prefill_rows())? })
         })
     }
 }
@@ -2014,7 +2045,10 @@ impl Engine {
         // (The Python engine ran one decode path a lane, hence its DSV41_MAX_CONCURRENCY=1.)
         // the spare slots: the ring's first, then the prefill loads' scratch
         let spare: Vec<usize> = match &resident {
-            Some(res) => (0..res.experts.owner.len()).filter(|&i| res.experts.owner[i].is_none()).collect(),
+            Some(res) => match &res.exl3_experts {
+                Some(ex) => (0..ex.owner.len()).filter(|&i| ex.owner[i].is_none()).collect(),
+                None => (0..res.experts.owner.len()).filter(|&i| res.experts.owner[i].is_none()).collect(),
+            },
             None => vec![],
         };
         if resident.is_some() && spare.len() != opts.hot_ring + opts.pf_slots {
@@ -2024,6 +2058,9 @@ impl Engine {
         let hot = match (&resident, opts.hot_ring) {
             (_, 0) => None,
             (Some(res), ring) => {
+                if res.exl3_experts.is_some() {
+                    return Err("EXL3 experts: hot_ring is not supported (full DSV4.1 1.55bpw fits 100% resident in ~108 GiB)".into());
+                }
                 if opts.keep.is_none() {
                     return Err("hot reads need pruned residency (a keep mask)".into());
                 }
@@ -2033,6 +2070,9 @@ impl Engine {
             (None, _) => return Err("hot reads need resident mode".into()),
         };
         let pf_loads = if opts.pf_load > 0.0 {
+            if resident.as_ref().and_then(|r| r.exl3_experts.as_ref()).is_some() {
+                return Err("EXL3 experts: pf_load is not supported (full DSV4.1 1.55bpw fits 100% resident in ~108 GiB)".into());
+            }
             if resident.is_none() || opts.keep.is_none() || opts.pf_slots == 0 {
                 return Err("prefill loads need resident mode, pruned residency (a keep mask) and scratch slots".into());
             }
@@ -2080,6 +2120,28 @@ impl Engine {
             fp4::fp4_moe_cuda_set_pdl(pdl as i32);
             tidelm_comm::roce::set_pdl(pdl);
         }
+        let has_exl3_exp = exl3::checkpoint_has_exl3_experts(&ckpt);
+        let has_exl3_lin = exl3::has_exl3_linear(&ckpt, "layers.0.attn.wq_b")
+            || exl3::has_exl3_linear(&ckpt, "layers.0.attn.wo_b")
+            || exl3::has_exl3_linear(&ckpt, "layers.0.ffn.shared_experts.w1");
+        let has_exl3_any = has_exl3_exp || has_exl3_lin;
+        let exl3_blas = if has_exl3_any {
+            Some(Blas::new(stream.raw())?)
+        } else { None };
+        let exl3_members = if has_exl3_lin { Some(Exl3Members::new()?) } else { None };
+        let exl3_scratch = if has_exl3_lin {
+            let max_k = (cfg.o_groups * cfg.o_lora_rank).max(d);
+            let max_kn = (cfg.q_lora_rank * cfg.n_heads * cfg.head_dim)
+                .max(cfg.o_groups * cfg.o_lora_rank * d)
+                .max(d * cfg.moe_inter_dim);
+            let max_n = (cfg.n_heads * cfg.head_dim).max(d).max(cfg.moe_inter_dim);
+            let max_zn = (pmax * max_n).max(2 * 4 * exl3::MAX_DECODE_ROWS * max_n);
+            Some(Exl3Scratch::new(pmax.max(2 * exl3::MAX_DECODE_ROWS), max_k, max_kn, max_zn)?)
+        } else { None };
+        let exl3_moe = if has_exl3_exp {
+            let max_slots = resident.as_ref().and_then(|r| r.exl3_experts.as_ref()).map(|x| x.arena.slots).unwrap_or(1);
+            Some(Exl3MoeScratch::new(pmax, cfg.n_activated_experts, d, cfg.moe_inter_dim, max_slots)?)
+        } else { None };
         let mut engine = Engine {
             arena: Arena::new(ARENA_SLOTS + 1, None)?,
             expert_stage: PinnedBuffer::uninit(STAGE_BYTES)?,
@@ -2182,6 +2244,10 @@ impl Engine {
             seed_pos: PinnedBuffer::zeroed(t)?,
             seed_lane: PinnedBuffer::zeroed(t)?,
             pf_loads,
+            exl3_blas,
+            exl3_members,
+            exl3_scratch,
+            exl3_moe,
         };
         engine.stream.synchronize()?;
         // GLM_DRAFTER=dflash2: the drafter's own checkpoint, attached once. Everything it needs to
@@ -4275,6 +4341,20 @@ impl Engine {
     /// hc_pre with the final pre_mix + `norm` over the step's `t` rows, then the head over
     /// the rows act.head_rows names (`gather`: how many) or over all `t`, into act.logits
     /// `[rows][V]` bf16 (streamed from NVMe unless resident).
+    #[allow(clippy::too_many_arguments)]
+    fn lin_gemm(&self, st: &Stream, part: &DeviceBuffer<f32>, x: *mut c_void, ldx: usize, w: &Lin,
+                t: usize, out: *mut c_void, out_f32: bool, ldy: usize) -> Result<()> {
+        match w {
+            Lin::Fp8(fp8) => gemm(st.raw(), part, x, ldx, Wt::Fp8(fp8), t, out, out_f32, ldy),
+            Lin::Exl3(mat) => {
+                let blas = self.exl3_blas.as_ref().ok_or("EXL3 linear without Blas")?;
+                let mem = self.exl3_members.as_ref().ok_or("EXL3 linear without Members")?;
+                let sc = self.exl3_scratch.as_ref().ok_or("EXL3 linear without Scratch")?;
+                mat.run(st, blas, mem, sc, x as *const c_void, ldx, t, out, ldy, !out_f32)
+            }
+        }
+    }
+
     fn head_dev(&mut self, t: usize, gather: Option<usize>, norm: *mut c_void, draft: bool) -> Result<()> {
         let th = Instant::now();
         let cfg = &self.cfg;
@@ -4773,7 +4853,7 @@ impl Engine {
         }
         let (d, hd, rd) = (cfg.dim, cfg.head_dim, cfg.rope_head_dim);
         // this rank's heads (all of them on one box and in the drafter's blocks)
-        let h = w.wq_b.n / hd;
+        let h = w.wq_b.n() / hd;
         let bsz = cfg.dspark_block_size;
         let ti = t as i32;
         {
@@ -4785,7 +4865,7 @@ impl Engine {
             let qkv_ld = cfg.q_lora_rank + hd;
             gemm(sr, part, np(&a.y), d, Wt::Fp8(&w.wqkv), t, np(&a.qkv), false, qkv_ld)?;
             ck(unsafe { ds_rmsnorm(sr, np(&a.qkv), qkv_ld as i64, np(&w.q_norm), np(&a.qr), cfg.q_lora_rank as i64, ti, cfg.q_lora_rank as i32, cfg.norm_eps) }, "q_norm")?;
-            gemm(sr, part, np(&a.qr), cfg.q_lora_rank, Wt::Fp8(&w.wq_b), t, np(&a.q), false, h * hd)?;
+            self.lin_gemm(st, part, np(&a.qr), cfg.q_lora_rank, &w.wq_b, t, np(&a.q), false, h * hd)?;
             ck(unsafe { ds_rope(sr, np(&a.q), (h * hd) as i64, ti, h as i32, hd as i64, (hd - rd) as i32, rd as i32, np(&a.pos), np(table), 0) }, "q rope")?;
             ck(unsafe { ds_rmsnorm(sr, a.qkv.ptr_at(cfg.q_lora_rank), qkv_ld as i64, np(&w.kv_norm), np(&a.kv), hd as i64, ti, hd as i32, cfg.norm_eps) }, "kv_norm")?;
             ck(unsafe { ds_rope(sr, np(&a.kv), hd as i64, ti, 1, hd as i64, (hd - rd) as i32, rd as i32, np(&a.pos), np(table), 0) }, "kv rope")?;
@@ -4876,16 +4956,18 @@ impl Engine {
         let og = cfg.o_groups;
         let gk = cfg.n_heads * hd / og;
         gemm_grouped(sr, &a.mma_part, np(&a.o), h * hd, gk, cfg.o_lora_rank, &w.wo_a, t, np(&a.oa), w.wo_a.n)?;
-        if w.wo_b.n == d {
-            return gemm(sr, &a.mma_part, np(&a.oa), og * cfg.o_lora_rank, Wt::Fp8(&w.wo_b), t, np(&a.attn_out), false, d);
+        if w.wo_b.n() == d {
+            return self.lin_gemm(&self.stream, &a.mma_part, np(&a.oa), og * cfg.o_lora_rank, &w.wo_b, t, np(&a.attn_out), false, d);
         }
         // tensor parallel: this rank's heads made its wo_a groups; gather them whole, then
         // this rank's rows of wo_b, then gather those
-        self.side_prefetch(&L2Prefetch::ranges(span(&w.wo_b.w, PF_WOB), (0, 0)))?;
+        if let Some(fp8) = w.wo_b.as_fp8() {
+            self.side_prefetch(&L2Prefetch::ranges(span(&fp8.w, PF_WOB), (0, 0)))?;
+        }
         self.tp_gather(np(&a.oa), t, w.wo_a.n, np(&a.oa_full))?;
-        gemm(sr, &a.mma_part, np(&a.oa_full), og * cfg.o_lora_rank, Wt::Fp8(&w.wo_b), t, np(&a.attn_local), false, w.wo_b.n)?;
+        self.lin_gemm(&self.stream, &a.mma_part, np(&a.oa_full), og * cfg.o_lora_rank, &w.wo_b, t, np(&a.attn_local), false, w.wo_b.n())?;
         self.side_prefetch(&L2Prefetch::ranges(span(&w.hc_ffn_fn, usize::MAX), span(&w.gate_w, PF_GATE)))?;
-        self.tp_gather(np(&a.attn_local), t, w.wo_b.n, np(&a.attn_out))
+        self.tp_gather(np(&a.attn_local), t, w.wo_b.n(), np(&a.attn_out))
     }
 
     /// model.py::_indexer at an index-source layer: which compressed positions this layer
@@ -5084,16 +5166,16 @@ impl Engine {
                 _ => None,
             };
             ar.is_some_and(|a| a.inter < cfg.moe_inter_dim)
-        }) && !self.eager_step && t <= TMAX;
+        }) && !self.eager_step && t <= TMAX && w.sh_w13.as_fp8().is_some() && w.sh_w2.as_fp8().is_some();
         if sh_overlapped {
             // Overlap shared expert gate+up + SwiGLU on sh_stream while the main stream runs
             // router + top-k + routing + routed up (disjoint writes: hcat[0..t*il] vs hcat[t*il..]).
             self.sh_fork.record(&self.stream)?;
             self.sh_stream.wait_event(&self.sh_fork)?;
             let sh_sr = self.sh_stream.raw();
-            let il = w.sh_w13.n / 2;
+            let il = w.sh_w13.n() / 2;
             let a = &self.act;
-            gemm(sh_sr, &self.sh_mma_part, np(&a.y), d, Wt::Fp8(&w.sh_w13), t, np(&a.gu), false, 2 * il)?;
+            gemm(sh_sr, &self.sh_mma_part, np(&a.y), d, Wt::Fp8(w.sh_w13.as_fp8().unwrap()), t, np(&a.gu), false, 2 * il)?;
             ck(unsafe {
                 ds_swiglu(sh_sr, np(&a.gu), (2 * il) as i64, a.gu.ptr_at(il), (2 * il) as i64,
                           np(&a.hcat), il as i64, ti, il as i32, cfg.swiglu_limit)
@@ -5161,6 +5243,28 @@ impl Engine {
             if let (Some(_), Some((topp, min_k))) = (layer, self.expert_topp) {
                 ck(unsafe { ds_expert_topp(sr, np(&a.idx), np(&a.rw), ti, k as i32, topp, min_k, e as i32, np(&a.decode_rows)) }, "expert top-p")?;
             }
+        }
+        // EXL3 routed experts (SAGE-REXL3 1.55bpw): LUT -> shared expert -> EXL3 MoE + combine.
+        let exl3_set = match (&self.resident, layer, block) {
+            (Some(res), Some(l), _) => res.exl3_experts.as_ref().map(|x| (x, l)),
+            (Some(res), _, Some(b)) => res.exl3_dspark_experts.as_ref().map(|x| (x, b)),
+            _ => None,
+        };
+        if let Some((eset, bi)) = exl3_set {
+            let a = &self.act;
+            let live = if layer.is_some() { np(&a.live_pairs) } else { nul() };
+            ck(unsafe { ds_lut_slots(sr, np(&a.idx), eset.lut.ptr_at(bi * (e + 1)), p as i32, np(&a.keys), live) }, "exl3 lut slots")?;
+            let inter = cfg.moe_inter_dim;
+            self.lin_gemm(&self.stream, &a.mma_part, np(&a.y), d, &w.sh_w13, t, np(&a.gu), false, 2 * inter)?;
+            ck(unsafe {
+                ds_swiglu(sr, np(&a.gu), (2 * inter) as i64, a.gu.ptr_at(inter), (2 * inter) as i64,
+                          np(&a.hs), inter as i64, ti, inter as i32, cfg.swiglu_limit)
+            }, "shared swiglu (exl3)")?;
+            self.lin_gemm(&self.stream, &a.mma_part, np(&a.hs), inter, &w.sh_w2, t, np(&a.sh), false, d)?;
+            let sc = self.exl3_moe.as_ref().ok_or("EXL3 MoE without scratch")?;
+            exl3::run_exl3_moe(&self.stream, &eset.arena, sc, np(&a.y), np(&a.keys), np(&a.rw),
+                               np(&a.sh), np(&a.moe_out), t, k, cfg.swiglu_limit)?;
+            return Ok(());
         }
         let set = match (&self.resident, layer, block) {
             (Some(res), Some(l), _) => Some((&res.experts, l)),
@@ -5297,9 +5401,9 @@ impl Engine {
         let ti = t as i32;
         let a = &self.act;
         let part = &a.mma_part;
-        gemm(sr, part, np(&a.y), d, Wt::Fp8(&w.sh_w13), t, np(&a.gu), false, 2 * inter)?;
+        self.lin_gemm(&self.stream, part, np(&a.y), d, &w.sh_w13, t, np(&a.gu), false, 2 * inter)?;
         ck(unsafe { ds_swiglu(sr, np(&a.gu), (2 * inter) as i64, a.gu.ptr_at(inter), (2 * inter) as i64, np(&a.hs), inter as i64, ti, inter as i32, cfg.swiglu_limit) }, "shared swiglu")?;
-        gemm(sr, part, np(&a.hs), inter, Wt::Fp8(&w.sh_w2), t, np(&a.sh), false, d)?;
+        self.lin_gemm(&self.stream, part, np(&a.hs), inter, &w.sh_w2, t, np(&a.sh), false, d)?;
         ck(unsafe { ds_moe_combine(sr, np(&a.parts), k as i32, ti, np(&a.sh), np(&a.moe_out), d as i32) }, "moe combine")
     }
 
@@ -5339,7 +5443,7 @@ impl Engine {
         if sh_overlapped {
             self.stream.wait_event(&self.sh_join)?;
         } else {
-            gemm(sr, part, np(&a.y), d, Wt::Fp8(&w.sh_w13), t, np(&a.gu), false, 2 * il)?;
+            self.lin_gemm(&self.stream, part, np(&a.y), d, &w.sh_w13, t, np(&a.gu), false, 2 * il)?;
             ck(unsafe {
                 ds_swiglu(sr, np(&a.gu), (2 * il) as i64, a.gu.ptr_at(il), (2 * il) as i64, np(&a.hcat), il as i64, ti,
                           il as i32, cfg.swiglu_limit)
@@ -5350,7 +5454,7 @@ impl Engine {
         if sh_overlapped {
             self.sh_fork.record(&self.stream)?;
             self.sh_stream.wait_event(&self.sh_fork)?;
-            gemm(self.sh_stream.raw(), &self.sh_mma_part, np(&a.hcat_full), inter, Wt::Fp8(&w.sh_w2), t, np(&a.sh), false, dl)?;
+            gemm(self.sh_stream.raw(), &self.sh_mma_part, np(&a.hcat_full), inter, Wt::Fp8(w.sh_w2.as_fp8().unwrap()), t, np(&a.sh), false, dl)?;
             self.sh_join.record(&self.sh_stream)?;
         }
         if b.prefill {
@@ -5377,7 +5481,7 @@ impl Engine {
         if sh_overlapped {
             self.stream.wait_event(&self.sh_join)?;
         } else {
-            gemm(sr, part, np(&a.hcat_full), inter, Wt::Fp8(&w.sh_w2), t, np(&a.sh), false, dl)?;
+            self.lin_gemm(&self.stream, part, np(&a.hcat_full), inter, &w.sh_w2, t, np(&a.sh), false, dl)?;
         }
         ck(unsafe { ds_moe_combine(sr, np(&a.parts), k as i32, ti, np(&a.sh), np(&a.moe_local), dl as i32) }, "moe combine (tp)")?;
         self.side_prefetch(&self.pf_next)?;

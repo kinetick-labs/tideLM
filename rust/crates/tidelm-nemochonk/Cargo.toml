@@ -10,7 +10,6 @@ default = ["cuda"]
 cuda = ["dep:tidelm-cuda", "dep:tidelm-kernels"]
 
 [dependencies]
-tidelm-core = { path = "../tidelm-core" }
 tidelm-model = { path = "../tidelm-model" }
 tidelm-cuda = { path = "../tidelm-cuda", optional = true }
 tidelm-kernels = { path = "../tidelm-kernels", optional = true }

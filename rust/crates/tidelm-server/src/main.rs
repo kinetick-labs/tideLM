@@ -25,6 +25,7 @@ mod convlog;
 mod expert_map;
 mod glm;
 mod glm_main;
+mod nemochonk_main;
 mod http;
 mod output;
 #[cfg(test)]
@@ -243,6 +244,9 @@ fn main() -> tidelm_engine::Result<()> {
     }
     let args: Vec<String> = std::env::args().collect();
     if let Some(dir) = arg(&args, "--model-dir").map(PathBuf::from) {
+        if nemochonk_main::is_nemochonk(&dir) {
+            return nemochonk_main::main(&args, dir);
+        }
         if glm_main::is_glm(&dir) {
             return glm_main::main(&args, dir);
         }

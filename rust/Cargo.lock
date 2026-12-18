@@ -1177,6 +1177,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tidelm-nemochonk"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tidelm-cuda",
+ "tidelm-kernels",
+ "tidelm-model",
+]
+
+[[package]]
 name = "tidelm-server"
 version = "0.1.0"
 dependencies = [
@@ -1190,6 +1201,7 @@ dependencies = [
  "tidelm-engine",
  "tidelm-glm",
  "tidelm-image",
+ "tidelm-nemochonk",
  "tidelm-text",
  "ureq",
 ]

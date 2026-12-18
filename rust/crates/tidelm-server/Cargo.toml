@@ -7,6 +7,7 @@ description = "OpenAI- and Anthropic-compatible HTTP routes for the Rust engines
 
 [dependencies]
 tidelm-glm = { path = "../tidelm-glm" }
+tidelm-nemochonk = { path = "../tidelm-nemochonk" }
 tidelm-comm = { path = "../tidelm-comm" }
 tidelm-core = { path = "../tidelm-core" }
 tidelm-cuda = { path = "../tidelm-cuda" }

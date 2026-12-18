@@ -2,11 +2,12 @@
 
 use std::os::raw::c_void;
 use tidelm_cuda::{DeviceBuffer, Stream};
-use tidelm_kernels::ds41::{ds_linear_bf16, ds_mma_bf16};
+use tidelm_kernels::ds41::{ds_linear_bf16, ds_mma_bf16, ds_route_blocks, ds_route_large};
 use tidelm_kernels::exl3::{
     exl3m_dense_out, exl3m_dense_prefill_fat, exl3m_dense_rot, exl3m_down_combine_bf,
-    exl3m_group, exl3m_grouped, exl3m_grouped_cap, exl3m_rot_in, MAX_MEMBERS,
+    exl3m_group, exl3m_grouped, exl3m_grouped_cap, exl3m_prefill_fat, exl3m_rot_in, MAX_MEMBERS,
 };
+use tidelm_kernels::glm::{glm_count_live, glm_member_codes};
 use tidelm_kernels::nemochonk::*;
 
 use crate::config::{MixerKind, NemoChonkConfig};
@@ -71,6 +72,10 @@ struct Scratch {
     exl3_uids: DeviceBuffer<i32>,
     exl3_ucount: DeviceBuffer<i32>,
     exl3_members: DeviceBuffer<i32>,
+    exl3_block_slot: DeviceBuffer<i32>,
+    exl3_block_pair: DeviceBuffer<i32>,
+    exl3_block_route: DeviceBuffer<i32>,
+    exl3_route_work: DeviceBuffer<i32>,
     exl3_single_uid: DeviceBuffer<i32>,
     exl3_single_cnt: DeviceBuffer<i32>,
     exl3_single_mem: DeviceBuffer<i32>,
@@ -85,6 +90,8 @@ impl Scratch {
         let gdp_out = cfg.gdp_out_dim();
         let topk = cfg.moe_num_experts_per_tok;
         let max_p = max_m * topk;
+        let max_blocks = unsafe { ds_route_blocks(max_p as i32, cfg.moe_num_experts as i32, 64) } as usize;
+        let mem_len = (cfg.moe_num_experts * MAX_MEMBERS as usize).max(max_blocks * 64);
         let single_mem: Vec<i32> = (0..EXL3_DECODE_MAX_M as i32).map(|r| r * 32).collect();
         Ok(Self {
             max_m,
@@ -123,9 +130,13 @@ impl Scratch {
             exl3_xh: DeviceBuffer::zeroed(max_p * cfg.intermediate_size.max(cfg.moe_expert_latent_dim))?,
             exl3_xd: DeviceBuffer::zeroed(max_p * cfg.moe_expert_hidden_dim)?,
             exl3_z: DeviceBuffer::zeroed(max_p * cfg.moe_expert_hidden_dim.max(cfg.vocab_size / 64))?,
-            exl3_uids: DeviceBuffer::zeroed(cfg.moe_num_experts)?,
-            exl3_ucount: DeviceBuffer::zeroed(cfg.moe_num_experts)?,
-            exl3_members: DeviceBuffer::zeroed(cfg.moe_num_experts * MAX_MEMBERS as usize)?,
+            exl3_uids: DeviceBuffer::zeroed(cfg.moe_num_experts.max(max_blocks))?,
+            exl3_ucount: DeviceBuffer::zeroed(cfg.moe_num_experts.max(1))?,
+            exl3_members: DeviceBuffer::zeroed(mem_len)?,
+            exl3_block_slot: DeviceBuffer::zeroed(max_blocks.max(1))?,
+            exl3_block_pair: DeviceBuffer::zeroed(max_blocks.max(1) * 64)?,
+            exl3_block_route: DeviceBuffer::zeroed(max_blocks.max(1) * 64)?,
+            exl3_route_work: DeviceBuffer::zeroed(3 * cfg.moe_num_experts.max(1))?,
             exl3_single_uid: DeviceBuffer::from_slice(&[0i32])?,
             exl3_single_cnt: DeviceBuffer::from_slice(&[1i32])?,
             exl3_single_mem: DeviceBuffer::from_slice(&single_mem)?,
@@ -206,40 +217,83 @@ impl NemoChonkEngine {
         let e = bank.num_experts as i32;
         let p = (rows as i32) * slots;
         unsafe {
-            exl3m_group(
-                self.scratch.moe_ids.raw(), self.scratch.exl3_uids.raw(),
-                self.scratch.exl3_ucount.raw(), self.scratch.exl3_members.raw(),
-                rows as i32, slots, e, MAX_MEMBERS, st,
-            );
             exl3m_rot_in(
                 self.scratch.moe_z.raw(), bank.latent_dim as i32, self.scratch.moe_ids.raw(),
                 bank.up_suh.raw(), bank.up_suh.raw(),
                 self.scratch.exl3_xh.raw(), self.scratch.exl3_xh.raw(),
                 rows as i32, bank.latent_dim as i32, slots, e, 1, st,
             );
-            exl3m_grouped(
-                self.scratch.exl3_xh.raw(), self.scratch.exl3_xh.raw(),
-                bank.up_ptrs.raw(), bank.up_ptrs.raw(),
-                bank.k2_table.raw(), bank.k2_table.raw(),
-                self.scratch.exl3_uids.raw(), self.scratch.exl3_ucount.raw(),
-                self.scratch.exl3_members.raw(), self.scratch.exl3_z.raw(),
-                bank.latent_dim as i32, bank.hidden_dim as i32, p, 1, MAX_MEMBERS,
-                slots, e, 1, 8, 4, -2, 2, bank.k2, bank.cb, st,
-            );
-            ck(nc_moe_up_clamped_relu2_rot_in(
-                st, self.scratch.exl3_z.raw(), self.scratch.moe_ids.raw(),
-                bank.up_svh.raw(), bank.dn_suh.raw(), self.scratch.exl3_xd.raw(),
-                p, bank.hidden_dim as i32, 1, self.cfg.activation_clamp_scale,
-            ), "nc_moe_up_clamped_relu2_rot_in")?;
-            exl3m_grouped(
-                self.scratch.exl3_xd.raw(), self.scratch.exl3_xd.raw(),
-                bank.dn_ptrs.raw(), bank.dn_ptrs.raw(),
-                bank.k2_table.raw(), bank.k2_table.raw(),
-                self.scratch.exl3_uids.raw(), self.scratch.exl3_ucount.raw(),
-                self.scratch.exl3_members.raw(), self.scratch.exl3_z.raw(),
-                bank.hidden_dim as i32, bank.latent_dim as i32, p, 1, MAX_MEMBERS,
-                slots, e, 1, 8, 4, -2, 2, bank.k2, bank.cb, st,
-            );
+            if p <= 64 {
+                exl3m_group(
+                    self.scratch.moe_ids.raw(), self.scratch.exl3_uids.raw(),
+                    self.scratch.exl3_ucount.raw(), self.scratch.exl3_members.raw(),
+                    rows as i32, slots, e, MAX_MEMBERS, st,
+                );
+                exl3m_grouped(
+                    self.scratch.exl3_xh.raw(), self.scratch.exl3_xh.raw(),
+                    bank.up_ptrs.raw(), bank.up_ptrs.raw(),
+                    bank.k2_table.raw(), bank.k2_table.raw(),
+                    self.scratch.exl3_uids.raw(), self.scratch.exl3_ucount.raw(),
+                    self.scratch.exl3_members.raw(), self.scratch.exl3_z.raw(),
+                    bank.latent_dim as i32, bank.hidden_dim as i32, p, 1, MAX_MEMBERS,
+                    slots, e, 1, 8, 4, -2, 2, bank.k2, bank.cb, st,
+                );
+                ck(nc_moe_up_clamped_relu2_rot_in(
+                    st, self.scratch.exl3_z.raw(), self.scratch.moe_ids.raw(),
+                    bank.up_svh.raw(), bank.dn_suh.raw(), self.scratch.exl3_xd.raw(),
+                    p, bank.hidden_dim as i32, 1, self.cfg.activation_clamp_scale,
+                ), "nc_moe_up_clamped_relu2_rot_in")?;
+                exl3m_grouped(
+                    self.scratch.exl3_xd.raw(), self.scratch.exl3_xd.raw(),
+                    bank.dn_ptrs.raw(), bank.dn_ptrs.raw(),
+                    bank.k2_table.raw(), bank.k2_table.raw(),
+                    self.scratch.exl3_uids.raw(), self.scratch.exl3_ucount.raw(),
+                    self.scratch.exl3_members.raw(), self.scratch.exl3_z.raw(),
+                    bank.hidden_dim as i32, bank.latent_dim as i32, p, 1, MAX_MEMBERS,
+                    slots, e, 1, 8, 4, -2, 2, bank.k2, bank.cb, st,
+                );
+            } else {
+                let nb = ds_route_blocks(p, e, 64);
+                ck(ds_route_large(
+                    st, self.scratch.moe_ids.raw(), p, slots, e,
+                    self.scratch.exl3_route_work.raw(),
+                    self.scratch.exl3_block_slot.raw(),
+                    self.scratch.exl3_block_pair.raw(),
+                    self.scratch.exl3_block_route.raw(),
+                    64,
+                ), "nc_moe_route_large")?;
+                ck(glm_member_codes(
+                    st, self.scratch.exl3_block_pair.raw(), nb * 64, slots,
+                    self.scratch.exl3_members.raw(),
+                ), "nc_moe_member_codes")?;
+                ck(glm_count_live(
+                    st, self.scratch.exl3_block_slot.raw(), nb,
+                    self.scratch.exl3_ucount.raw(),
+                ), "nc_moe_count_live")?;
+                exl3m_prefill_fat(
+                    self.scratch.exl3_xh.raw(), self.scratch.exl3_xh.raw(),
+                    bank.up_ptrs.raw(), bank.up_ptrs.raw(),
+                    bank.k2_table.raw(), bank.k2_table.raw(),
+                    self.scratch.exl3_block_slot.raw(), self.scratch.exl3_ucount.raw(),
+                    self.scratch.exl3_members.raw(), self.scratch.exl3_z.raw(),
+                    bank.latent_dim as i32, bank.hidden_dim as i32, p, slots, nb, 1,
+                    bank.cb, bank.k2, st,
+                );
+                ck(nc_moe_up_clamped_relu2_rot_in(
+                    st, self.scratch.exl3_z.raw(), self.scratch.moe_ids.raw(),
+                    bank.up_svh.raw(), bank.dn_suh.raw(), self.scratch.exl3_xd.raw(),
+                    p, bank.hidden_dim as i32, 1, self.cfg.activation_clamp_scale,
+                ), "nc_moe_up_clamped_relu2_rot_in")?;
+                exl3m_prefill_fat(
+                    self.scratch.exl3_xd.raw(), self.scratch.exl3_xd.raw(),
+                    bank.dn_ptrs.raw(), bank.dn_ptrs.raw(),
+                    bank.k2_table.raw(), bank.k2_table.raw(),
+                    self.scratch.exl3_block_slot.raw(), self.scratch.exl3_ucount.raw(),
+                    self.scratch.exl3_members.raw(), self.scratch.exl3_z.raw(),
+                    bank.hidden_dim as i32, bank.latent_dim as i32, p, slots, nb, 1,
+                    bank.cb, bank.k2, st,
+                );
+            }
             exl3m_down_combine_bf(
                 self.scratch.exl3_z.raw(), self.scratch.moe_ids.raw(), bank.dn_svh.raw(),
                 self.scratch.moe_wts.raw(), std::ptr::null(), self.scratch.moe_m.raw(),

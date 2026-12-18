@@ -12,8 +12,9 @@ use tidelm_kernels::blas::Blas;
 use tidelm_kernels::ds41::{ds_quant_fp8_block32, ds_route_blocks, ds_route_large};
 use tidelm_kernels::exl3::{
     exl3m_dense_out, exl3m_dense_prefill_fat, exl3m_dense_rot, exl3m_down_combine,
-    exl3m_down_combine_bf, exl3m_gateup, exl3m_group, exl3m_grouped_cap, exl3m_grouped_gateup,
-    exl3m_grouped_out, exl3m_prefill_fat, exl3m_prefill_fat_gateup, exl3m_prefill_fat_gateup8,
+    exl3m_down_combine_bf, exl3m_down_combine_prerot, exl3m_down_combine_prerot_bf, exl3m_gateup,
+    exl3m_group, exl3m_grouped_cap, exl3m_grouped_gateup, exl3m_grouped_out, exl3m_prefill_fat,
+    exl3m_prefill_fat_down, exl3m_prefill_fat_gateup, exl3m_prefill_fat_gateup8,
     exl3m_prefill_fat_gateup_rot, exl3m_rot_in, exl3m_rot_in8, CB_MCG, CB_MUL1, MAX_MEMBERS,
 };
 use tidelm_kernels::glm::{glm_count_live, glm_member_codes};
@@ -863,7 +864,8 @@ impl Exl3MoeScratch {
             decode_p * dim
         };
         let zup_len = 2 * sk_up * decode_p * inter;
-        let zdn_len = (sk_dn * decode_p * dim).max(max_p * dim);
+        // Prefill w2 uses exl3m_prefill_fat_down (fused fwht128 * svh2 -> bf16), halving prefill zdn RAM (-40 MiB).
+        let zdn_len = (sk_dn * decode_p * dim).max((max_p * dim).div_ceil(2));
         Ok(Exl3MoeScratch {
             uids: DeviceBuffer::new(max_p.max(max_blocks).max(1))?,
             ucount: DeviceBuffer::new(1)?,
@@ -1008,21 +1010,35 @@ pub fn run_exl3_moe(
                 );
             }
         }
-        exl3m_prefill_fat(
-            sc.xh2.raw(), sc.xh2.raw(), arena.tp2.raw(), arena.tp2.raw(), arena.k2_2.raw(), arena.k2_2.raw(),
-            sc.block_slot.raw(), sc.ucount.raw(), sc.members.raw(), sc.zdn.raw(),
-            inter as i32, d as i32, p as i32, k as i32, nexp, 1, arena.cb, hi, sr,
-        );
-        if sh.is_null() {
-            exl3m_down_combine(
-                sc.zdn.raw(), pick, arena.svh2.raw(), wts, out,
-                t as i32, p as i32, d as i32, 1, k as i32, slots, sr,
+        if (arena.cb == CB_MUL1 || arena.cb == CB_MCG) && hi <= 8 && d % 256 == 0 {
+            exl3m_prefill_fat_down(
+                sc.xh2.raw(), arena.tp2.raw(), arena.k2_2.raw(),
+                sc.block_slot.raw(), sc.ucount.raw(), sc.members.raw(),
+                inter as i32, d as i32, p as i32, k as i32, nexp, arena.cb, hi,
+                arena.svh2.raw(), sc.zdn.raw(), sr,
             );
+            if sh.is_null() {
+                exl3m_down_combine_prerot(sc.zdn.raw(), pick, wts, out, t as i32, d as i32, k as i32, sr);
+            } else {
+                exl3m_down_combine_prerot_bf(sc.zdn.raw(), pick, wts, sh, out, t as i32, d as i32, k as i32, sr);
+            }
         } else {
-            exl3m_down_combine_bf(
-                sc.zdn.raw(), pick, arena.svh2.raw(), wts, sh, out,
-                t as i32, p as i32, d as i32, 1, k as i32, slots, sr,
+            exl3m_prefill_fat(
+                sc.xh2.raw(), sc.xh2.raw(), arena.tp2.raw(), arena.tp2.raw(), arena.k2_2.raw(), arena.k2_2.raw(),
+                sc.block_slot.raw(), sc.ucount.raw(), sc.members.raw(), sc.zdn.raw(),
+                inter as i32, d as i32, p as i32, k as i32, nexp, 1, arena.cb, hi, sr,
             );
+            if sh.is_null() {
+                exl3m_down_combine(
+                    sc.zdn.raw(), pick, arena.svh2.raw(), wts, out,
+                    t as i32, p as i32, d as i32, 1, k as i32, slots, sr,
+                );
+            } else {
+                exl3m_down_combine_bf(
+                    sc.zdn.raw(), pick, arena.svh2.raw(), wts, sh, out,
+                    t as i32, p as i32, d as i32, 1, k as i32, slots, sr,
+                );
+            }
         }
     }
     ck(unsafe { tidelm_cuda::ffi::cudaGetLastError() }, "exl3 moe prefill")

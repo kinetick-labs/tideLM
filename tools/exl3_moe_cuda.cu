@@ -264,7 +264,17 @@ __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], 
 }
 
 __device__ __forceinline__ uint32_t load_pair(const half* x, bool ok) {
-    return ok ? *reinterpret_cast<const uint32_t*>(x) : 0u;
+    if (!ok) return 0u;
+    uint32_t v;
+    asm volatile("ld.global.nc.L1::evict_last.b32 %0, [%1];\n" : "=r"(v) : "l"(x));
+    return v;
+}
+
+__device__ __forceinline__ uint4 ld_gmem_u4_ef(const uint4* p) {
+    uint4 v;
+    asm volatile("ld.global.nc.L1::evict_first.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
 }
 
 // cp.async (sm_80+): one 4-byte word global -> shared, bypassing the register file. Used by the
@@ -353,7 +363,7 @@ __device__ __forceinline__ uint64_t l2_evict_first() {
 // runs 61 KB apart then reads at ~200 GB/s with one step in flight and ~180 with more (more requests,
 // not more bytes, in flight), against ~230 for the same runs as 16-byte loads.
 // The words, the decode and the mma chain are warp_tiles' exactly: the outputs are bit-identical.
-template <int CB, int K2, int NT, int S, bool SKIP_HI = false>
+template <int CB, int K2, int NT, int S, bool SKIP_HI = false, bool ALLOW_L2_HINT = true>
 __device__ __forceinline__ void warp_tiles_cp(const uint32_t* __restrict__ T, int NTILES, int kt0, int nkt, int nt0,
                                               const half* x0, const half* x1, bool ok0, bool ok1, int lane,
                                               float (&acc)[NT][2][4], uint32_t* ring) {
@@ -362,7 +372,44 @@ __device__ __forceinline__ void warp_tiles_cp(const uint32_t* __restrict__ T, in
     const LaneMap<K2> map(lane);
     const size_t kstride = (size_t)NTILES * TW;
     const uint32_t* tp = T + ((size_t)kt0 * NTILES + nt0) * TW;
-    const bool ef = c_evict_first != 0;
+    if constexpr ((K2 == 2 || K2 == 4) && NT == 8) {
+        // Wave 3 fast path for K2=2 (CH=16) and K2=4 (CH=32): 128-bit uint4 L1::evict_first loads
+        // register-double-buffered (at most 1 uint4 per lane) + hoisted lane_start (hi0/lo0/sh0).
+        const int hi0 = map.hi[0], lo0 = map.lo[0], sh0 = map.sh[0];
+        uint4 cur = (nkt > 0 && lane < CH) ? ld_gmem_u4_ef(reinterpret_cast<const uint4*>(tp) + lane)
+                                           : make_uint4(0u, 0u, 0u, 0u);
+        for (int it = 0; it < nkt; ++it) {
+            uint4 nxt = (it + 1 < nkt && lane < CH)
+                            ? ld_gmem_u4_ef(reinterpret_cast<const uint4*>(tp + (size_t)(it + 1) * kstride) + lane)
+                            : make_uint4(0u, 0u, 0u, 0u);
+            if (lane < CH) reinterpret_cast<uint4*>(ring)[lane] = cur;
+            __syncwarp();
+            const int k = (kt0 + it) * 16;
+            uint32_t a[4] = {load_pair(x0 + k, ok0), SKIP_HI ? 0u : load_pair(x1 + k, ok1),
+                             load_pair(x0 + k + 8, ok0), SKIP_HI ? 0u : load_pair(x1 + k + 8, ok1)};
+#pragma unroll
+            for (int i = 0; i < NT; ++i) {
+                const uint32_t* sw = ring + i * TW;
+                const uint32_t whi = sw[hi0], wlo = sw[lo0];
+                const uint32_t lo32 = __funnelshift_r(whi, wlo, sh0);
+                const uint32_t hi32 = wlo >> sh0;
+                uint32_t st[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int off = Fmt<K2>::off(j);
+                    st[j] = (off <= 16 ? (lo32 >> off) : __funnelshift_r(lo32, hi32, off)) & 0xffffu;
+                }
+                uint32_t b0[2] = {cb_pair<CB>(st[0], st[1]), cb_pair<CB>(st[2], st[3])};
+                uint32_t b1[2] = {cb_pair<CB>(st[4], st[5]), cb_pair<CB>(st[6], st[7])};
+                mma16816(acc[i][0], a, b0);
+                mma16816(acc[i][1], a, b1);
+            }
+            cur = nxt;
+            __syncwarp();
+        }
+        return;
+    }
+    const bool ef = ALLOW_L2_HINT && (c_evict_first != 0);
     const uint64_t pol = ef ? l2_evict_first() : 0;
     auto issue = [&](int it) {
         const uint4* src = reinterpret_cast<const uint4*>(tp + (size_t)it * kstride);
@@ -640,7 +687,7 @@ __global__ void __launch_bounds__(W * 32) grouped_gateup_kernel(
     case K2_:                                                                                                       \
         if constexpr (K2_ >= LO && K2_ <= HI) {                                                                     \
             if constexpr (PF < 0)                                                                                   \
-                warp_tiles_cp<CB, K2_, 8, -PF, (RMAX <= 8)>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0 >= 0,         \
+                warp_tiles_cp<CB, K2_, 8, -PF, (RMAX <= 8), false>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0 >= 0,  \
                                                             r1 >= 0, lane, acc, dyn_sh + warp * ring_words);        \
             else                                                                                                    \
                 warp_tiles<CB, K2_, 8, PF>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0 >= 0, r1 >= 0, lane, acc);     \
@@ -1804,6 +1851,46 @@ __global__ void __launch_bounds__(FAT_THREADS, 2) prefill_fat_kernel(
             }
             return;
         }
+        if constexpr (!EPI && NB_STRIDE == FAT_WARPS) {
+            if (svh_g != nullptr) {
+                __syncthreads();
+                float* sh_c = reinterpret_cast<float*>(fat_smem);   // [16][256]
+#pragma unroll
+                for (int m = 0; m < NMB; ++m) {
+#pragma unroll
+                    for (int s = 0; s < NS; ++s)
+#pragma unroll
+                        for (int h = 0; h < 2; ++h) {
+                            const int col = s * 128 + warp * 16 + h * 8 + 2 * t;
+                            *reinterpret_cast<float2*>(sh_c + g * 256 + col) = make_float2(acc[s][m][h][0], acc[s][m][h][1]);
+                            *reinterpret_cast<float2*>(sh_c + (g + 8) * 256 + col) = make_float2(acc[s][m][h][2], acc[s][m][h][3]);
+                        }
+                    __syncthreads();
+#pragma unroll
+                    for (int rr = 0; rr < 2; ++rr) {
+                        const int r = warp + rr * FAT_WARPS;
+                        const int p = rows_sh[m * 16 + r];
+                        if (p >= 0) {
+#pragma unroll
+                            for (int s = 0; s < NS; ++s) {
+                                const int n = (nb0 + s * FAT_WARPS) * 16 + 4 * lane;
+                                const float4 q = *reinterpret_cast<const float4*>(sh_c + r * 256 + s * 128 + 4 * lane);
+                                float v[4] = {q.x, q.y, q.z, q.w};
+                                fwht128(v, lane);
+                                uint2 u;
+                                __nv_bfloat16* eb = reinterpret_cast<__nv_bfloat16*>(&u);
+#pragma unroll
+                                for (int j = 0; j < 4; ++j)
+                                    eb[j] = __float2bfloat16_rn(v[j] * HAD_SCALE * __half2float(svh_g[(size_t)e * N + n + j]));
+                                *reinterpret_cast<uint2*>(reinterpret_cast<__nv_bfloat16*>(xd) + (size_t)p * N + n) = u;
+                            }
+                        }
+                    }
+                    __syncthreads();
+                }
+                return;
+            }
+        }
 #pragma unroll
         for (int s = 0; s < NS; ++s) {
             float* Zs = Z + (NB_STRIDE ? 0 : (size_t)s * P * N);
@@ -1871,6 +1958,24 @@ void prefill_fat_launch(const void* x0, const void* x1, const int64_t* tp0, cons
                    ucount, members, z, K, N, P, slots, (const half*)nullptr, (const half*)nullptr, (const half*)nullptr, 0,
                    0.f, (half*)nullptr, (const float*)nullptr, (const float*)nullptr, (const __nv_bfloat16*)nullptr, 0, (const half*)nullptr, (const half*)nullptr);
     }
+}
+
+// down (w2) with fused fwht128 * svh_d epilogue writing bf16 into zd_bf [P][N] (reuses mats=1 kernel, 0 extra instantiations).
+template <int CB, int HI>
+void prefill_fat_down_launch(const void* x0, const int64_t* tp0, const int* k2_0, const int* uids, const int* ucount,
+                             const int* members, int K, int N, int P, int slots, int nblocks, const void* svh_d,
+                             void* zd_bf, cudaStream_t stream) {
+    EXL3_CHECK(K % FAT_TILE_K == 0 && N % 256 == 0, "fat prefill down: K a multiple of 32, N of 256");
+    static bool set = false;
+    constexpr int smem = fat_smem_bytes<HI, 2, 1>();
+    static_assert(smem >= 16 * 256 * 4, "the down epilogue staging fits the pipeline smem");
+    auto kernel = prefill_fat_kernel<CB, 2, 1, FAT_WARPS, 2, HI>;
+    if (!set) { cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem); set = true; }
+    dim3 grid((unsigned)(N / 256), (unsigned)nblocks, 1);
+    pdl_launch(kernel, grid, FAT_THREADS, smem, stream, (const half*)x0, (const half*)x0, tp0, tp0, k2_0, k2_0, uids,
+               ucount, members, (float*)nullptr, K, N, P, slots, (const half*)svh_d, (const half*)nullptr,
+               (const half*)nullptr, 0, 0.f, (half*)zd_bf, (const float*)nullptr, (const float*)nullptr,
+               (const __nv_bfloat16*)nullptr, 0, (const half*)nullptr, (const half*)nullptr);
 }
 
 // gate / up with the fused epilogue: xd [P][N] fp16 as exl3m_gateup writes it from the fat tile's Z.
@@ -2721,6 +2826,56 @@ __global__ void down_combine_bf_kernel(const float* __restrict__ Z, const int* _
     }
 }
 
+// Lightweight top-k weighted combine over pre-rotated bf16 expert outputs from exl3m_prefill_fat_down.
+__global__ void down_combine_prerot_kernel(const __nv_bfloat16* __restrict__ Z, const int* __restrict__ pick,
+                                           const float* __restrict__ wts, float* __restrict__ out, int D, int slots) {
+    pdl_enter();
+    const int r = blockIdx.x, blk = blockIdx.y, lane = threadIdx.x;
+    const int n = blk * 128 + 4 * lane;
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int q = 0; q < slots; ++q) {
+        const int p = r * slots + q;
+        if (pick[p] < 0) continue;
+        const float w = wts[p];
+        const uint2 u = *reinterpret_cast<const uint2*>(Z + (size_t)p * D + n);
+        const __nv_bfloat16* eb = reinterpret_cast<const __nv_bfloat16*>(&u);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[j] = fmaf(w, __bfloat162float(eb[j]), acc[j]);
+    }
+    *reinterpret_cast<float4*>(out + (size_t)r * D + n) = make_float4(acc[0], acc[1], acc[2], acc[3]);
+}
+
+__global__ void down_combine_prerot_bf_kernel(const __nv_bfloat16* __restrict__ Z, const int* __restrict__ pick,
+                                              const float* __restrict__ wts, const float* __restrict__ sh,
+                                              __nv_bfloat16* __restrict__ out, int D, int slots) {
+    pdl_enter();
+    const int r = blockIdx.x, blk = blockIdx.y, lane = threadIdx.x;
+    const int n = blk * 128 + 4 * lane;
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int q = 0; q < slots; ++q) {
+        const int p = r * slots + q;
+        if (pick[p] < 0) continue;
+        const float w = wts[p];
+        const uint2 u = *reinterpret_cast<const uint2*>(Z + (size_t)p * D + n);
+        const __nv_bfloat16* eb = reinterpret_cast<const __nv_bfloat16*>(&u);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[j] = fmaf(w, __bfloat162float(eb[j]), acc[j]);
+    }
+    uint2 ou;
+    __nv_bfloat16* ob = reinterpret_cast<__nv_bfloat16*>(&ou);
+    if (sh) {
+        const float4 s4 = *reinterpret_cast<const float4*>(sh + (size_t)r * D + n);
+        ob[0] = __float2bfloat16_rn(acc[0] + s4.x);
+        ob[1] = __float2bfloat16_rn(acc[1] + s4.y);
+        ob[2] = __float2bfloat16_rn(acc[2] + s4.z);
+        ob[3] = __float2bfloat16_rn(acc[3] + s4.w);
+    } else {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) ob[j] = __float2bfloat16_rn(acc[j]);
+    }
+    *reinterpret_cast<uint2*>(out + (size_t)r * D + n) = ou;
+}
+
 // down_combine_kernel for an exlr8 pack, one rotation a row instead of one a pick. exlr8's down has
 // svh = signs.out (the layer's) x one scale a 128-block (the expert's, either sign), so
 // sum_k w_k ((z_k @ H) * svh_k) = ((sum_k w_k c_k z_k) @ H) * sign(svh of the first pick), c_k the pick's
@@ -3261,6 +3416,34 @@ void exl3m_down_combine_shared(const float* Z, const int* pick, const void* svh_
                                int rows, int P, int D, int SK, int slots, int E, cudaStream_t s) {
     dim3 grid((unsigned)rows, (unsigned)(D / 128));
     pdl_launch(exl3::down_combine_shared_kernel, grid, 32, 0, s, Z, pick, (const half*)svh_d, wts, out, P, D, SK, E, slots);
+}
+
+void exl3m_prefill_fat_down(const void* X0, const int64_t* tp0, const int* k2_0, const int* uids, const int* ucount,
+                            const int* members, int K, int N, int P, int slots, int nblocks, int cb, int hi,
+                            const void* svh_d, void* zd_bf, cudaStream_t s) {
+    if (cb == 1 && hi <= 6)
+        exl3::prefill_fat_down_launch<1, 6>(X0, tp0, k2_0, uids, ucount, members, K, N, P, slots, nblocks, svh_d, zd_bf, s);
+    else if (cb == 1 && hi <= 8)
+        exl3::prefill_fat_down_launch<1, 8>(X0, tp0, k2_0, uids, ucount, members, K, N, P, slots, nblocks, svh_d, zd_bf, s);
+    else if (cb == 2 && hi <= 6)
+        exl3::prefill_fat_down_launch<2, 6>(X0, tp0, k2_0, uids, ucount, members, K, N, P, slots, nblocks, svh_d, zd_bf, s);
+    else if (cb == 2 && hi <= 8)
+        exl3::prefill_fat_down_launch<2, 8>(X0, tp0, k2_0, uids, ucount, members, K, N, P, slots, nblocks, svh_d, zd_bf, s);
+    else
+        EXL3_CHECK(false, "prefill_fat_down: codebook mul1 or mcg, hi <= 8");
+}
+
+void exl3m_down_combine_prerot(const void* Z_bf, const int* pick, const float* wts, float* out,
+                               int rows, int D, int slots, cudaStream_t s) {
+    dim3 grid((unsigned)rows, (unsigned)(D / 128));
+    pdl_launch(exl3::down_combine_prerot_kernel, grid, 32, 0, s, (const __nv_bfloat16*)Z_bf, pick, wts, out, D, slots);
+}
+
+void exl3m_down_combine_prerot_bf(const void* Z_bf, const int* pick, const float* wts, const float* sh, void* y,
+                                  int rows, int D, int slots, cudaStream_t s) {
+    dim3 grid((unsigned)rows, (unsigned)(D / 128));
+    pdl_launch(exl3::down_combine_prerot_bf_kernel, grid, 32, 0, s, (const __nv_bfloat16*)Z_bf, pick, wts, sh,
+               (__nv_bfloat16*)y, D, slots);
 }
 
 void exl3m_grouped_gateup(const void* X0, const void* X1, const int64_t* tp0, const int64_t* tp1, const int* k2_0,

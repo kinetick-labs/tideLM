@@ -15,12 +15,53 @@ exactly what it says: the defaults are not settled and the measurements are inco
 
 ## Unreleased
 
+- **Must-rescue, on by default** (`GLM_HOT_MUST=0.3`, GLM engine): in a decode pass every missed pick
+  with at least 0.3 of its row's routed weight is read before its layer's MoE, with no budget
+  (`GLM_HOT_RESCUE` reads two a pass), into the prefill loads' 32 scratch slots, and kept over a victim
+  after. bit280, serving settings, six texts switching topic mid-answer, one boot an arm (boots are
+  deterministic): off, the error rate goes 27% -> 77% / 71% / 44% / 33% at 0-8 / 8-16 / 16-32 / 32-64
+  tokens after the switch and back by 64; at 0.3, tokens 8-32 -8.3 points [-13.2, -3.5] (NLL -0.16),
+  0-64 -4.4 [-7.3, -1.3], 64-256 -1.6; 0.4 / 0.5 / 0.6 cut less (-2.9 / -0.5 / -0.5 over 0-64) and
+  cost 1.3-1.9 points before the switch, which 0.3 does not. Steady texts unchanged (NLL within
+  +-0.004); 2.0 must reads a pass after switches, 1.3 on steady text; bench time 224 s against 221
+  (switches), 187 against 187 (steady). Decode tok/s with `bench/bench.py` not measured. The GLM
+  bench gained topic switches (`{"then": TEXT, "cut": N}` lines, a per-line `"skip"`, each dumped
+  token's position from the switch).
+- **Prefill loads in every engine, on by default** (`DSV41_PF_LOAD=4` on DeepSeek, new in
+  `rust/crates/tidelm-engine/src/pfload.rs`; `GLM_PF_LOAD=4` now on Inkling 2 and GLM-5.3-Flash too).
+  DeepSeek: in a prompt's eager steps each backbone layer routes exactly first; its heavy missing
+  experts are read into 32 scratch slots past the hot-read ring (taken out of `RUST_BUDGET`), or
+  routed to their ring slot when the ring holds them, and none are loaded in the adaptation probe's
+  steps. The DeepSeek server gained `--bench-nll` (and `--bench-nll-ab pfload`) for the A/B. Same
+  protocol as GLM-5.3's below: Inkling 2 NLL 1.6564 -> 1.6596 (paired +0.003 [-0.019, +0.026]) for
+  21% more prefill, DeepSeek 1.5771 -> 1.5885 (+0.011 [-0.011, +0.033]) for 7%, in both some texts
+  better (Japanese, history) and others worse (Chinese physics, biology; chemistry on Inkling): on
+  there by the author's choice, not a measured gain. GLM-5.3-Flash at TP=1 gained as GLM-5.3 did:
+  1.8129 -> 1.7374 (-0.076 [-0.102, -0.049]) for 23% more prefill. With every expert resident
+  (GLM-5.3-Flash at TP=2, a DeepSeek boot without `--budget`) they turn themselves off.
+- **GLM-5.3 prefill loads, on by default** (`GLM_PF_LOAD=4`, `GLM_PF_LOAD_SLOTS=32`;
+  `rust/crates/tidelm-glm/src/pfload.rs`): per MoE layer and prefill sub-chunk, the missing experts
+  carrying at least 4 tokens' worth of the chunk's routing are read into 32 scratch slots before the
+  layer's MoE and computed exactly, not on substitutes. One boot, `--bench-nll-ab pfload`, `bit280`, ten
+  3,584-token prompts far from the routing history, the 512 tokens after each scored, adaptation and
+  hot reads off: the prompts' routing weight on substitutes ~30% -> ~5%, NLL 1.6562 -> 1.5876 (paired
+  -0.069, 95% [-0.102, -0.038]; code and maths unchanged, chemistry +0.09 on one text), prefill ~10%
+  slower (~1.5 s a 3.5K prompt). The scratch comes out of `GLM_SLOTS`: 13,226 residents on `bit280`
+  against 13,264. Off for GLM-5.3-Flash and Inkling 2, where it has not run; `GLM_PF_LOAD=0` turns it
+  off. The README's first-token times were taken without it and have not been re-measured.
 - **GLM-5.3 serves exlr8 `bit322`** (`configs/glm53-exlr8-bit322.env.example`, replacing
   `glm53-exlr8-home`): release 0.6 of `kindlingai/glm-5.3-exlr8-k2-k3-k4` re-encoded every expert in the
   mul1 codebook and removed `home`; 0.7's `bit322` (3.22 bpw) holds 11,543 experts at `GLM_SLOTS=12400`
   and decodes prose 20.35 / code 25.36 tok/s, 8K first token 17.09 s (`home`: 20.38 / 23.91, 17.18 s;
   `results/rust-glm53-exlr8-bit322-20261118`). Held-out NLL at fixed residents 1.907, against 1.855 for
   the old `bit260` with 2,800 more residents (docs/exlr8.md).
+- **GLM-5.3 exlr8 `bit280`, the alternative** (`configs/glm53-exlr8-bit280.env.example`): 2.80 bpw
+  from the same 0.7 release and dense directory as `bit322`, one more fetch and pack beside it. It holds
+  13,264 experts at `GLM_SLOTS=12400` (`bit322` 11,543), held-out NLL at fixed residents 1.890 against
+  1.907 (paired 95% [-0.029, -0.006]; that test favours residency), the release's KL with every expert
+  loaded higher (0.086 against 0.058), prose 22.06 / code 27.65 tok/s against 20.35 / 25.36 on
+  `bench/bench.py` (8K first token 17.09 s for both; `results/rust-glm53-exlr8-bit280-20261121`), hard
+  to tell apart in use. `bit322` stays the default (docs/exlr8.md, `bit280`).
 - **`GLM_HOT_RESCUE` 0.4 -> 0.3 in the GLM-5.3 examples** (exlr8 `bit322` and EXL3): on `bit322` it
   rescues 0.6-1.0 picks a pass for ~0.15 and `bench/bench.py` stays within noise. Its NLL A/B is still
   owed. Inkling-2-Small's example too, from serving with it (not measured there), and GLM-5.3-Flash's on

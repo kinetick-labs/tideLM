@@ -8,7 +8,7 @@
 //!                 [--hot 1] [--hot-async 0] [--hot-keep 32] [--hot-rescue 0.4] [--depth 7] [--cal 0.36 | --dyn 0.9] [--lookup 8] [--copy 1]
 //!                 [--adapt 1] [--adapt-every 200] [--adapt-prefill 512] [--adapt-decode 256]
 //!                 [--bg-every 2] [--loop-break 12] [--two-pass 512] [--two-pass-miss 0.15] [--preload 512]
-//!                 [--lanes 1] [--lane-chunk 1024]
+//!                 [--lanes 1] [--lane-chunk 1024] [--pf-load 4] [--pf-load-slots 32] [--hot-must 0.3]
 //!                 [--state-db FILE] [--host 0.0.0.0] [--port 8000] [--served-model-name glm-5.3]
 //!                 [--thinking-budget N] [--thinking-reserve N]
 //!
@@ -41,67 +41,12 @@ pub fn is_glm(model_dir: &std::path::Path) -> bool {
 }
 
 pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
-    const VALUED: [&str; 59] = [
-        "--exlr8-round",
-        "--kv-tokens",
-        "--bench-nll-ab",
-        "--bench-nll-adapt",
-        "--hot-predict",
-        "--hot-victim",
-        "--hot-rescue",
-        "--bench-prefill-ab",
-        "--bench-ab",
-        "--bench-ab-rounds",
-        "--bench-nll-skip",
-        "--bench-nll-rows",
-        "--bench-nll-max",
-        "--lanes",
-        "--lane-chunk",
-        "--bench-nll-out",
-        "--bench-nll",
-        "--bench-widths",
-        "--copy",
-        "--hot-async",
-        "--bench-width",
-        "--bench-ctx",
-        "--model-dir",
-        "--pack",
-        "--db",
-        "--state-db",
-        "--world",
-        "--rank",
-        "--addr",
-        "--slots",
-        "--max-seq",
-        "--chunk",
-        "--hot",
-        "--hot-keep",
-        "--depth",
-        "--cal",
-        "--dyn",
-        "--lookup",
-        "--adapt",
-        "--adapt-every",
-        "--adapt-prefill",
-        "--adapt-decode",
-        "--bg-every",
-        "--loop-break",
-        "--two-pass",
-        "--two-pass-miss",
-        "--host",
-        "--port",
-        "--served-model-name",
-        "--moe-rows",
-        "--kv-split",
-        "--reduce",
-        "--warmup",
-        "--prefix-disk",
-        "--prefix-disk-gb",
-        "--prefix-min",
-        "--preload",
-        "--thinking-budget",
-        "--thinking-reserve",
-    ];
+    const VALUED: [&str; 62] = ["--thinking-budget", "--thinking-reserve", "--hot-must", "--pf-load", "--pf-load-slots", "--exlr8-round", "--kv-tokens", "--bench-nll-ab", "--bench-nll-adapt", "--hot-predict", "--hot-victim", "--hot-rescue", "--bench-prefill-ab", "--bench-ab", "--bench-ab-rounds", "--bench-nll-skip", "--bench-nll-rows", "--bench-nll-max", "--lanes", "--lane-chunk", "--bench-nll-out", "--bench-nll", "--bench-widths", "--copy", "--hot-async", "--bench-width", "--bench-ctx", "--model-dir", "--pack", "--db", "--state-db", "--world", "--rank", "--addr", "--slots",
+                                "--max-seq", "--chunk", "--hot", "--hot-keep", "--depth", "--cal", "--dyn", "--lookup",
+                                "--adapt", "--adapt-every", "--adapt-prefill", "--adapt-decode", "--bg-every", "--loop-break",
+                                "--two-pass", "--two-pass-miss", "--host", "--port", "--served-model-name", "--moe-rows",
+                                "--kv-split", "--reduce", "--warmup", "--prefix-disk", "--prefix-disk-gb",
+                                "--prefix-min", "--preload"];
     const FLAGS: [&str; 1] = ["--graphs"];
     let mut i = 1;
     while i < args.len() {
@@ -135,6 +80,36 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
         Some("exact") => true,
         Some(v) => return Err(format!("--exlr8-round {v}: fast or exact").into()),
     };
+    let cfg = tidelm_glm::config::GlmConfig::load(&model_dir)?;
+    // --pf-load TH (GLM_PF_LOAD): a prefill chunk's missing experts whose summed share over a MoE
+    // sub-chunk's rows reaches TH tokens' worth read in before the layer's MoE (tidelm_glm::pfload), into
+    // --pf-load-slots scratch slots (GLM_PF_LOAD_SLOTS, 32) taken out of the --slots budget; 0 off. In
+    // the guard. On at 4 for every family. Measured on GLM-5.3 (bit280, 2026-11-23: ten far-domain
+    // 3,584-token prompts, the 512 tokens after each scored, NLL 1.6562 -> 1.5876, paired -0.069 [-0.102,
+    // -0.038], the prompts' routing weight on substitutes ~30% -> ~5%, prefill ~10% slower). On Inkling 2
+    // the same protocol bought nothing (11,833 residents, 89% of the prompts' missed weight read in: NLL
+    // 1.6564 -> 1.6596, paired +0.003 [-0.019, +0.026] - Japanese science and history -0.09 / -0.10,
+    // Chinese physics, chemistry and biology +0.09 / +0.10 / +0.09, all five outside 0 - for 21% more
+    // prefill); it is on there by the author's choice, to judge sudden changes of topic in use.
+    // GLM-5.3-Flash at TP=1 gained as GLM-5.3 did (7,250 residents, 81% of the prompts' missed weight
+    // read in: NLL 1.8129 -> 1.7374, paired -0.076 [-0.102, -0.049], no text worse outside its interval,
+    // for 23% more prefill); at TP=2 every expert is resident and they are off (below).
+    let mut pf_load = num("--pf-load", 4.0)? as f32;
+    let mut pf_slots = if pf_load > 0.0 { num("--pf-load-slots", 32.0)? as usize } else { 0 };
+    if pf_load > 0.0 && pf_slots == 0 {
+        return Err("--pf-load-slots 0: prefill loads need scratch slots (--pf-load 0 turns them off)".into());
+    }
+    // nothing to load where --slots holds every decoder expert (GLM-5.3-Flash at TP=2): off, so the
+    // scratch takes no residents. From the records' widths, the same on both ranks.
+    if pf_slots > 0 {
+        let p = tidelm_glm::arena::Pack::open(std::path::Path::new(&pack), cfg.hidden, cfg.moe_inter)?;
+        let size = |bits| tidelm_glm::arena::record_sizes(bits, world, cfg.hidden, cfg.moe_inter).iter().sum::<usize>();
+        let all: usize = p.records.iter().filter(|((l, _), _)| *l < cfg.layers && !cfg.dense[*l]).map(|(_, r)| size(r.bits)).sum();
+        if num("--slots", 12500.0)? as usize * size([3; 3]) >= all {
+            eprintln!("[glm] prefill loads off: --slots holds every expert");
+            (pf_load, pf_slots) = (0.0, 0);
+        }
+    }
     let opt = Options {
         max_seq: num("--max-seq", 262144.0)? as usize,
         chunk: num("--chunk", 4096.0)? as usize,
@@ -143,18 +118,22 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
         kv_tokens: num("--kv-tokens", 0.0)? as usize,
         prefill_reduce_bf16: arg(args, "--reduce").as_deref() != Some("fp32"),
         moe_rows: num("--moe-rows", 2048.0)? as usize,
+        pf_slots: pf_slots,
         pack: PathBuf::from(&pack),
         lanes: num("--lanes", 1.0)? as usize,
-        guard_extra: format!("graphs {} hot {} async {} predict {} victim {} rescue {} oracle {} prefix {} gb {} preload {} exlr8-round {}",
+        guard_extra: format!("graphs {} hot {} async {} predict {} victim {} rescue {} oracle {} prefix {} gb {} preload {} exlr8-round {} pf-load {pf_load} must {} draft-vocab {}:{} db {}",
                              args.iter().any(|a| a == "--graphs"),
                              arg(args, "--hot").unwrap_or_else(|| "1".into()), arg(args, "--hot-async").unwrap_or_default(),
                              arg(args, "--hot-predict").unwrap_or_default(), arg(args, "--hot-victim").unwrap_or_default(),
                              arg(args, "--hot-rescue").unwrap_or_default(),
                              tidelm_glm::adapt::HotOracle::guard(rank)?, arg(args, "--prefix-disk").is_some(), arg(args, "--prefix-disk-gb").unwrap_or_default(),
-                             arg(args, "--preload").unwrap_or_default(), if exlr8_exact { "exact" } else { "fast" }),
+                             arg(args, "--preload").unwrap_or_default(), if exlr8_exact { "exact" } else { "fast" },
+                             arg(args, "--hot-must").unwrap_or_else(|| "0.3".into()),
+                             std::env::var("GLM_DRAFT_VOCAB").unwrap_or_default(),
+                             std::env::var("GLM_DRAFT_VOCAB_ROWS").unwrap_or_default(),
+                             std::env::var("TIDELM_GLM_DOORBELL").unwrap_or_else(|_| "1".into())),
     };
     tidelm_cuda::set_device(0)?;
-    let cfg = tidelm_glm::config::GlmConfig::load(&model_dir)?;
     let e = cfg.experts;
     let mut pair = None;
     if world == 2 {
@@ -190,23 +169,20 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
         eprintln!("boot: routing history {} ", db.display());
         // the expert memory is --slots 3-bit experts' worth: a pack of narrower experts holds more
         let pack = tidelm_glm::arena::Pack::open(&opt.pack, cfg.hidden, cfg.moe_inter)?;
-        let unit: usize = tidelm_glm::arena::record_sizes([3; 3], world, cfg.hidden, cfg.moe_inter)
-            .iter()
-            .sum();
-        let cost = |l: usize, x: usize| {
-            pack.records
-                .get(&(l, x))
-                .map(|r| r.nbytes)
-                .unwrap_or(usize::MAX)
-        };
-        let r = tidelm_glm::residency::placement_bytes(
-            &m,
-            e,
-            &swap,
-            opt.slots * unit,
-            2 * cfg.topk,
-            &cost,
-        );
+        let unit: usize = tidelm_glm::arena::record_sizes([3; 3], world, cfg.hidden, cfg.moe_inter).iter().sum();
+        let cost = |l: usize, x: usize| pack.records.get(&(l, x)).map(|r| r.nbytes).unwrap_or(usize::MAX);
+        // GLM_PF_LOAD's scratch slots come out of it: each as wide as the widest expert of the MoE layers
+        let mut wide = [0usize; 3];
+        for (&(l, _), r) in &pack.records {
+            if swap.contains(&l) {
+                for i in 0..3 {
+                    wide[i] = wide[i].max(r.bits[i]);
+                }
+            }
+        }
+        let scratch = opt.pf_slots * tidelm_glm::arena::record_sizes(wide, world, cfg.hidden, cfg.moe_inter).iter().sum::<usize>();
+        let budget = (opt.slots * unit).checked_sub(scratch).ok_or("--pf-load-slots: the scratch is over the --slots budget")?;
+        let r = tidelm_glm::residency::placement_bytes(&m, e, &swap, budget, 2 * cfg.topk, &cost);
         if let Some(p) = pair.as_mut() {
             let mut msg = tidelm_comm::Msg::default();
             msg.u32s(
@@ -258,6 +234,45 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
             Some("slow") => true,
             Some(v) => return Err(format!("--hot-victim {v}: score or slow").into()),
         };
+    }
+    if pf_load > 0.0 {
+        eng.enable_pf_load(pf_load, pf_slots)?;
+        log(&format!("[glm] prefill loads on: a missing expert with {pf_load} tokens' worth of a prefill sub-chunk's routing read \
+                      in before its layer's MoE, {pf_slots} scratch slots"));
+    }
+    // --hot-must TH (GLM_HOT_MUST): must-rescue, every missed decode pick with at least TH of its row's
+    // routed weight read before its layer's MoE, no budget (tidelm_glm::pfload must_point), into the
+    // prefill loads' scratch slots, kept over a victim after; 0 off. It rides on async hot reads and
+    // needs the scratch slots: without either it is off (an explicit --hot-must without async hot reads
+    // is refused). 0.3 by default, GLM_HOT_RESCUE's threshold, whose two reads a pass it then lifts.
+    // bit280, 2026-11-24, serving settings (adaptation, async hot reads, rescue 0.3, prefill loads) but
+    // one lane, one boot an arm from the same history (boots are deterministic: a repeat of the off arm
+    // gave the same dump byte for byte). Six texts switching topic mid-answer (English code / an ML
+    // report -> Japanese, Chinese, English law; history -> code; Japanese -> English), scored 64 tokens
+    // before the switch to 1,087 after; error = top-1 disagreement with the text, against off:
+    //   TH    8-32 after        0-64 after          64-256    before   steady texts   reads a pass
+    //   0.3   -8.3 pts, NLL -0.16 [-0.31, -0.04]   -4.4 [-7.3, -1.3]   -1.6     +0.3     -0.003         2.0 / 1.3
+    //   0.4   -3.5               -2.9 [-5.5, -0.3]   -1.1     +1.6     -0.001         0.43 / 0.31
+    //   0.5   -2.1               -0.5                -0.8     +1.3     +0.004         0.12 / 0.08
+    //   0.6   -1.4               -0.5                 0.0     +1.9     -0.001         0.03 / 0.03
+    // Off, the error went 27% before the switch -> 77% (0-8) -> 71% (8-16) -> 44% (16-32) -> 33% (32-64)
+    // -> 27% by 64; no setting moves the first 8 tokens (the new text itself is unpredictable). Steady
+    // texts: the ten far-domain prompts' 512 tokens, NLL within +-0.004 at every TH. Bench time 187 s
+    // against 187 off (steady), 224 against 221 (switches); decode tok/s not measured with bench.py.
+    // Switching topic inside the prompt (answer in the new text) showed no spike to cut (23% error,
+    // every arm): prefill loads and the post-prefill adaptation already cover it.
+    let must_arg = arg(args, "--hot-must");
+    let must: f32 = must_arg.as_deref().unwrap_or("0.3").trim().parse().map_err(|e| format!("--hot-must: {e}"))?;
+    if must > 0.0 {
+        let asynch = eng.hot.as_ref().is_some_and(|h| h.asynch.is_some());
+        if eng.pf.is_none() {
+            log("[glm] must rescue off: no prefill-load scratch slots to read into");
+        } else if !asynch && must_arg.is_none() {
+            log("[glm] must rescue off: it rides on async hot reads");
+        } else {
+            eng.enable_must(must)?;
+            log(&format!("[glm] must rescue on: every missed decode pick with share >= {must} read before its layer's MoE"));
+        }
     }
     // GLM-5.3-Flash's image input (GLM_VISION=1): the tower and a request's features on demand
     if eng.cfg.is_flash() && std::env::var("GLM_VISION").as_deref() == Ok("1") {
@@ -970,9 +985,9 @@ fn bench_nll(
     );
     // TIDELM_GLM_PREFILL_CHECK=N (debug): text N's prefill computed twice, through the prefill
     // path and as decode passes of 8 rows (no hot reads planned between), the last row compared
-    let check: Option<usize> = std::env::var("TIDELM_GLM_PREFILL_CHECK")
-        .ok()
-        .and_then(|v| v.parse().ok());
+    let check: Option<usize> = std::env::var("TIDELM_GLM_PREFILL_CHECK").ok().and_then(|v| v.parse().ok());
+    // GLM_PF_LOAD's counters (the texts' prefills: the skipped rows each text starts with)
+    let pf0 = eng.res.stats.pf.clone();
     let mut ntext = 0usize;
     for line in std::fs::read_to_string(path)?
         .lines()
@@ -980,9 +995,21 @@ fn bench_nll(
     {
         let v: serde_json::Value = serde_json::from_str(line)?;
         let cat = v["category"].as_str().unwrap_or("all").to_string();
-        let ids = text
-            .encode(v["text"].as_str().unwrap_or(""))
-            .map_err(|e| format!("{path}: {e:?}"))?;
+        let mut ids = text.encode(v["text"].as_str().unwrap_or("")).map_err(|e| format!("{path}: {e:?}"))?;
+        // a sudden change of topic: {"then": TEXT, "cut": N} continues the text's first N tokens with
+        // TEXT's, and each dumped token carries its position from the switch; "skip" sets the line's
+        // own prefill (so a switch can fall inside the prompt or inside the scored passes)
+        let switch = match v["then"].as_str() {
+            Some(then) => {
+                let cut = v["cut"].as_u64().ok_or(format!("{path}: \"then\" needs \"cut\""))? as usize;
+                ids.truncate(cut);
+                let at = ids.len();
+                ids.extend(text.encode(then).map_err(|e| format!("{path}: {e:?}"))?);
+                Some(at)
+            }
+            None => None,
+        };
+        let skip = &v["skip"].as_u64().map(|x| x as usize).unwrap_or(*skip);
         if ids.len() < skip + 16 {
             continue;
         }
@@ -990,7 +1017,7 @@ fn bench_nll(
         eng.set_pos(0)?;
         eng.forward(&ids[..*skip], false)?;
         if check.is_some_and(|c| c == ntext) {
-            prefill_check(eng, &ids, *skip, ntext)?;
+            prefill_check(eng, ids, *skip, ntext)?;
         }
         ntext += 1;
         if adapt {
@@ -1027,12 +1054,11 @@ fn bench_nll(
                 let nll = m as f64 + z.ln() - zt;
                 if let Some(f) = dump.as_mut() {
                     use std::io::Write;
-                    writeln!(
-                        f,
-                        "{} {nll:.6} {}",
-                        v["category"].as_str().unwrap_or("all"),
-                        (am[r] == t) as u8
-                    )?;
+                    match switch {
+                        Some(at) => writeln!(f, "{} {nll:.6} {} {}", v["category"].as_str().unwrap_or("all"), (am[r] == t) as u8,
+                                             (i + r + 1) as i64 - at as i64)?,
+                        None => writeln!(f, "{} {nll:.6} {}", v["category"].as_str().unwrap_or("all"), (am[r] == t) as u8)?,
+                    }
                 }
                 a.0 += nll;
                 a.1 += nll * nll;
@@ -1080,6 +1106,12 @@ fn bench_nll(
                {} unkept, {} inline rescues, {:.2} s waited)", 100.0 * miss[1] / miss[0].max(1.0), 100.0 * miss[3] / miss[2].max(1e-20),
               reads as f64 / npass.max(1) as f64, reads as f64 / tn.max(1) as f64, st.hot_unkept - s0.1, st.hot_rescue - s0.3,
               st.hot_wait_s - s0.2);
+    if eng.pf.is_some() {
+        eprintln!("bench-nll: {}", st.pf.bench_line(&pf0));
+        if eng.pf.as_ref().is_some_and(|p| p.must_boot.is_some()) {
+            eprintln!("bench-nll: {}", st.pf.must_line(&pf0));
+        }
+    }
     if last {
         eng.stop_follower()?;
     }

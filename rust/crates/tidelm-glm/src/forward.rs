@@ -81,12 +81,14 @@ const OP_FORWARD_PART: u32 = 11;
 const OP_BENCH_KNOB: u32 = 12;
 const OP_SNAP_WANT: u32 = 13;
 const OP_SNAP_COMMIT: u32 = 14;
+const OP_NAN_SCAN: u32 = 15;
+const OP_DRAFT_PASS: u32 = 16;
 
 /// Schedule knobs a benchmark can switch on both ranks inside one boot (Engine::bench_knob): each
 /// moves no value, only when and where kernels run.
-pub const BENCH_KNOBS: [&str; 20] = ["l2pf", "pdl", "evict_first", "evict_kvb", "evict_skinny", "mla_half", "index_side", "fat",
+pub const BENCH_KNOBS: [&str; 22] = ["l2pf", "pdl", "evict_first", "evict_kvb", "evict_skinny", "mla_half", "index_side", "fat",
                                       "split", "osplit", "qsplit", "rot1", "round", "hot_plan", "rescue", "hc_fused", "flash_pf", "flash_both", "draft_vocab",
-                                      "ink_fuse"];
+                                      "ink_fuse", "pfload", "must"];
 
 /// Lanes a pass may carry (glm.cu kMaxLanes).
 pub const MAX_LANES: usize = 4;
@@ -111,6 +113,9 @@ pub struct Options {
     pub prefill_reduce_bf16: bool,
     /// MoE prefill in sub-chunks of this many rows (bounds the per-pair scratch)
     pub moe_rows: usize,
+    /// GLM_PF_LOAD's scratch slots (pfload.rs): the transient class's slots below the hot reads' one,
+    /// out of the GLM_SLOTS budget (0: prefill loads off)
+    pub pf_slots: usize,
     pub pack: std::path::PathBuf,
     /// sequences served at once (GLM_LANES), sharing the KV pool max_seq positions fill
     pub lanes: usize,
@@ -129,10 +134,10 @@ impl Options {
         let cfg = std::fs::read(model_dir.join("config.json"))?;
         let exe = std::fs::read(std::env::current_exe()?)?;
         let s = format!(
-            "glm-boot v1\nconfig {:x}\nexe {:x}\nmax_seq {}\nchunk {}\nslots {}\nkv_split {}\nreduce_bf16 {}\nmoe_rows {}\n\
+            "glm-boot v1\nconfig {:x}\nexe {:x}\nmax_seq {}\nchunk {}\nslots {}\nkv_split {}\nreduce_bf16 {}\nmoe_rows {}\npf_slots {}\n\
              lanes {}\nkv_tokens {}\npack_source {}\nablit {}\nenv {}\nflags {}\n",
             sha2::Sha256::digest(&cfg), sha2::Sha256::digest(&exe), self.max_seq, self.chunk, self.slots, self.kv_split,
-            self.prefill_reduce_bf16, self.moe_rows, self.lanes, self.kv_tokens, pack.source_sha256, crate::ablit::digest()?,
+            self.prefill_reduce_bf16, self.moe_rows, self.pf_slots, self.lanes, self.kv_tokens, pack.source_sha256, crate::ablit::digest()?,
             ["TIDELM_GLM_HOT", "TIDELM_GLM_WIDE_DECODE_FROM", "NCCL_PROTO", "TIDELM_GLM_MLA_HALF", "TIDELM_GLM_FAT", "GLM_FLASH_DENSE", "TIDELM_FLASH_HC_FUSED", "GLM_INK_DENSE", "TIDELM_INK_PF_FLASH", "TIDELM_INK_FLASH_DECODE", "TIDELM_INK_FUSE", "GLM_INK_KV"].iter().map(|k| format!("{k}={}", std::env::var(k).unwrap_or_default()))
                 .collect::<Vec<_>>().join(" "), self.guard_extra);
         Ok(s.into_bytes())
@@ -474,6 +479,8 @@ pub struct Engine {
     graphs_map: std::collections::HashMap<GraphKey, tidelm_cuda::GraphExec>,
     /// synchronous hot reads between a decode pass's segments (None: off)
     pub hot: Option<crate::adapt::Hot>,
+    /// GLM_PF_LOAD: missing experts read in a prefill chunk's MoE layers (None: off)
+    pub pf: Option<crate::pfload::PfLoad>,
     /// wide_decode_from(), read once at load
     wide_from: usize,
     pub res: crate::adapt::Res,
@@ -581,6 +588,7 @@ impl Engine {
             tidelm_kernels::ds41::ds_set_pdl(pdl);
             tidelm_kernels::flash::flash_set_pdl(pdl);
             tidelm_kernels::inkling::ink_set_pdl(pdl);
+            tidelm_comm::roce::set_pdl(pdl != 0);
             tidelm_kernels::exl3::exl3m_set_evict_first(ef);
             tidelm_kernels::glm::glm_set_stream_loads(ef);
             tidelm_kernels::ds41::ds_set_stream_weights(ef);
@@ -600,9 +608,10 @@ impl Engine {
         let nl = cfg.n_layers();
         let e = cfg.experts;
         // the decoder arena: a class of slots for each width triple among the residents and a
-        // transient slot as wide as any (sync hot reads); the MTP layer's, every expert resident
+        // transient class as wide as any (sync hot reads' slot, last, and GLM_PF_LOAD's scratch
+        // slots below it); the MTP layer's, every expert resident
         let moe_all: Vec<usize> = (0..cfg.layers).filter(|&l| !cfg.dense[l]).collect();
-        let (mut arena, slot_of) = class_arena(&pack, residents, Some(&moe_all), world, cfg.hidden, cfg.moe_inter)?;
+        let (mut arena, slot_of) = class_arena(&pack, residents, Some((&moe_all, 1 + opt.pf_slots)), world, cfg.hidden, cfg.moe_inter)?;
         arena.prefill_tiled = true;
         let mut lut_h = vec![-1i32; nl * e];
         for (&(l, ex), &slot) in residents.iter().zip(&slot_of) {
@@ -611,7 +620,8 @@ impl Engine {
         let t1 = std::time::Instant::now();
         let placed: Vec<(usize, usize, usize)> = residents.iter().zip(&slot_of).map(|(&(l, ex), &s)| (s, l, ex)).collect();
         load_slots(&pack, &arena, &placed)?;
-        let widths: Vec<String> = arena.classes.iter().filter(|c| c.n > 1 || arena.classes.len() == 1)
+        // the transient class (the last) is not residents
+        let widths: Vec<String> = arena.classes[..arena.classes.len() - 1].iter()
             .map(|c| format!("{}/{}/{} x{}", c.bits[0], c.bits[1], c.bits[2], c.n)).collect();
         log(&format!("{tag} {} routed experts resident ({:.1} GB; {}) in {:.0} s", residents.len(), arena.bytes() as f64 / 1e9,
                      widths.join(", "), t1.elapsed().as_secs_f64()));
@@ -804,6 +814,7 @@ impl Engine {
             hot_plan_on: true,
             graphs_map: std::collections::HashMap::new(),
             hot: None,
+            pf: None,
             wide_from: wide_decode_from(),
             res: crate::adapt::Res::new(nl, e, n_slots, moe_layers_res, &placed),
             adapt_bg: None,
@@ -942,7 +953,13 @@ impl Engine {
             unsafe { tidelm_cuda::memcpy_async(full, local, m * n * esz, tidelm_cuda::ffi::MEMCPY_DEVICE_TO_DEVICE, &self.st)? };
             return Ok(());
         }
-        self.gather(local, m * n * esz, np(&self.act.gs), big)?;
+        let nbytes = m * n * esz;
+        if let Some(p) = &self.pair {
+            if !big && nbytes <= ROCE_BYTES {
+                return p.roce.gather_unshard(local, full, m, n * esz, &self.st);
+            }
+        }
+        self.gather(local, nbytes, np(&self.act.gs), big)?;
         ck(unsafe { glm_unshard(self.st.raw(), np(&self.act.gs), 0, full, m as i32, n as i32, self.world as i32, esz as i32) },
            "unshard")
     }
@@ -962,6 +979,9 @@ impl Engine {
             }
             p.comm.allreduce_f32(buf, n, &self.st)?;
             return ck(unsafe { glm_f32_bf16(st, buf, out, n as i64) }, "f32 -> bf16");
+        }
+        if n * 4 <= ROCE_BYTES && self.world == 2 {
+            return p.roce.gather_sum2(buf, out, n, true, &self.st);
         }
         self.gather(buf, n * 4, np(&self.act.gs), false)?;
         ck(unsafe { glm_sum2(st, np(&self.act.gs), n as i64, out, std::ptr::null_mut()) }, "sum2")
@@ -1647,9 +1667,10 @@ impl Engine {
                                         uids, np(&a.ucount), np(&a.members), np(&a.zup), h as i32, il as i32, p as i32,
                                         k as i32, nexp, 2, 4, 1, 8, -4, st);
             } else {
-                exl3m_grouped(np(&a.xh0), np(&a.xh1), np(&arena.t1p), np(&arena.t3p), np(&arena.k2g), np(&arena.k2u), uids,
-                              np(&a.ucount), np(&a.members), np(&a.zup), h as i32, il as i32, p as i32, sk_up, maxm, k as i32,
-                              nexp, 2, 8, 4, if decode { DECODE_PF_ROUTED } else { 2 }, 2, 10, arena.cb, st);
+                exl3m_grouped_cap(np(&a.xh0), np(&a.xh1), np(&arena.t1p), np(&arena.t3p), np(&arena.k2g), np(&arena.k2u), uids,
+                                  np(&a.ucount), np(&a.members), np(&a.zup), h as i32, il as i32, p as i32, sk_up, maxm, k as i32,
+                                  nexp, 2, 8, 4, if decode { DECODE_PF_ROUTED } else { 2 }, 2, arena.max_k2.max(8), arena.cb,
+                                  n as i32, st);
             }
             if !(up_tiled && self.fat && !soft) {
                 let suh2 = (arena.pool(5) as *mut u16).add(self.rank * il) as *const c_void;
@@ -1723,9 +1744,10 @@ impl Engine {
                                         uids, np(&a.ucount), np(&a.members), np(&a.zd), kd as i32, dn as i32, p as i32,
                                         k as i32, nexp, 1, 4, 1, 8, -4, st);
             } else {
-                exl3m_grouped(xdf_p, xdf_p, np(&arena.t2p), np(&arena.t2p), np(&arena.k2d), np(&arena.k2d), uids,
-                              np(&a.ucount), np(&a.members), np(&a.zd), kd as i32, dn as i32, p as i32, sk_dn, maxm, k as i32,
-                              nexp, 1, 8, 4, if decode { DECODE_PF_ROUTED } else { 2 }, 2, 10, arena.cb, st);
+                exl3m_grouped_cap(xdf_p, xdf_p, np(&arena.t2p), np(&arena.t2p), np(&arena.k2d), np(&arena.k2d), uids,
+                                  np(&a.ucount), np(&a.members), np(&a.zd), kd as i32, dn as i32, p as i32, sk_dn, maxm, k as i32,
+                                  nexp, 1, 8, 4, if decode { DECODE_PF_ROUTED } else { 2 }, 2, arena.max_k2.max(8), arena.cb,
+                                  n as i32, st);
             }
             if !shared && !decode && !side && self.world == 1 && moe_out_fuse() {
                 // the combine stores the layer's bf16 output (moe_out's arithmetic) where the gather would copy it
@@ -1928,6 +1950,46 @@ impl Engine {
         self.final_norm(t)
     }
 
+    /// A prefill chunk's decoder layers: layers(t, true), or with GLM_PF_LOAD each MoE layer's
+    /// sub-chunks routed exactly, their missing experts read in (pfload.rs), then computed.
+    fn layers_prefill(&mut self, t: usize) -> Result<()> {
+        if self.pf.is_none() {
+            return self.layers(t, true);
+        }
+        self.positions(t, false)?;
+        self.embed(t, false, np(&self.act.h), true)?;
+        for l in 0..self.cfg.layers {
+            self.layer_pre(l, t, true)?;
+            if matches!(self.w.layers[l].mlp, Mlp::Dense { .. }) {
+                self.mlp(l, t, true)?;
+                continue;
+            }
+            // mlp()'s MoE sub-chunks, a load point between each one's exact routing and the rest
+            let sub = self.opt.moe_rows;
+            let mut r0 = 0;
+            while r0 < t {
+                let n = sub.min(t - r0);
+                self.moe_exact(l, r0, n)?;
+                self.pf_load_point(l, n)?;
+                self.moe_rest(l, r0, n, true)?;
+                r0 += n;
+            }
+            self.pf_release()?;
+        }
+        self.prefetch_join()?;
+        self.final_norm(t)
+    }
+
+    /// The exact top-k moe_exact left for its `n` rows (expert ids, weights) to the host, the
+    /// stream waited for (a prefill load point).
+    pub(crate) fn pf_routing(&self, n: usize, ids: &mut [i32], ws: &mut [f32]) -> Result<()> {
+        let m = n * self.cfg.topk;
+        self.act.eids.download_async(0, &mut ids[..m], &self.st)?;
+        self.act.ew.download_async(0, &mut ws[..m], &self.st)?;
+        self.st.synchronize()?;
+        Ok(())
+    }
+
     /// The decoder's last MLP output added and the final norm into hn (mHC: the streams' mean).
     fn final_norm(&self, t: usize) -> Result<()> {
         if self.cfg.hc.is_some() {
@@ -1963,7 +2025,22 @@ impl Engine {
             self.layer_pre(end, t, false)?;
             self.moe_exact(end, 0, t)?;
             self.prefetch_join()?;
-            if let Some(h) = self.hot.as_ref().filter(|h| h.asynch.is_none() || h.rescue.is_some()) {
+            if self.use_doorbell() {
+                // Single-graph mapped coherent doorbell: keep shared_up overlapping with routed gate+up
+                // and only ring host NVMe readers on the ~0.2% of layers with a miss >= must_thr.
+                let pf = self.pf.as_ref().unwrap();
+                let db = pf.doorbell.as_ref().unwrap();
+                let thr = pf.must.unwrap();
+                ck(unsafe {
+                    glm_must_doorbell(self.st.raw(), self.hot_region(end), np(&self.lut), np(&self.allowed),
+                                      np(&db.pending_dev), np(&self.arena.k2g), np(&self.arena.k2u),
+                                      np(&self.arena.k2d), db.dev_ptr(), end as i32, t as i32,
+                                      self.cfg.topk as i32, self.cfg.experts as i32, thr)
+                }, "must doorbell")?;
+                return Ok(());
+            }
+            let must = self.pf.as_ref().is_some_and(|p| p.must.is_some());
+            if let Some(h) = self.hot.as_ref().filter(|h| h.asynch.is_none() || h.rescue.is_some() || must) {
                 // a segment its own graph (synchronous or rescue hot reads): its side work ends inside it
                 self.shared_join()?;
                 unsafe {
@@ -2031,9 +2108,12 @@ impl Engine {
     fn head_dev(&self, x: *const c_void, t: usize, mtp: bool) -> Result<()> {
         let a = &self.act;
         let st = self.st.raw();
-        // an MTP pass's drafts over the listed vocabulary: the draft head's columns (ids on the host)
+        // an MTP pass's drafts over the listed vocabulary: the draft head's columns (sharded across TP ranks)
         let (head, vl, off) = match self.draft_head(mtp) {
-            Some(d) => (&d.head, d.ids.len(), 0),
+            Some(d) => {
+                let dvl = d.ids.len() / self.world;
+                (&d.head, dvl, self.rank * dvl)
+            }
             None => (&self.w.head, self.vl, self.rank * self.vl),
         };
         self.lin(head, x, self.cfg.hidden, t, np(&a.head), false)?;
@@ -2080,10 +2160,16 @@ impl Engine {
         self.w.draft.as_ref().is_none_or(|d| d.listed.get(id as usize).copied().unwrap_or(false))
     }
 
-    /// The MTP passes from here on: over the listed vocabulary (`listed`) or over every id. One
-    /// box's choice (a pair holds no draft head), so nothing is mirrored.
-    pub fn set_draft_pass(&mut self, listed: bool) {
-        self.draft_pass = listed;
+    /// The MTP passes from here on: over the listed vocabulary (`listed`) or over every id.
+    /// Mirrored to rank 1 when changed so both ranks stay in lockstep on the sharded draft head.
+    pub fn set_draft_pass(&mut self, listed: bool) -> Result<()> {
+        if self.draft_pass != listed {
+            self.mirror(|m| {
+                m.u32(OP_DRAFT_PASS).u32(listed as u32);
+            })?;
+            self.draft_pass = listed;
+        }
+        Ok(())
     }
 
     /// Row `row` of the last sampled pass: its candidates over the pair's vocabulary.
@@ -2099,7 +2185,10 @@ impl Engine {
                 if id >= 0 {
                     rc.vals.push(r[2 + i]);
                     rc.ids.push(match self.w.draft.as_ref().filter(|_| self.cand_listed) {
-                        Some(d) => d.ids.get(id as usize).copied().unwrap_or(id as u32),
+                        Some(d) => {
+                            let dvl = d.ids.len() / self.world;
+                            d.ids.get(id as usize + w * dvl).copied().unwrap_or(id as u32)
+                        }
                         None => (id as usize + w * self.vl) as u32,
                     });
                 }
@@ -2137,10 +2226,17 @@ impl Engine {
 
     fn full_row_local(&mut self, row: usize) -> Result<Vec<f32>> {
         if let Some(d) = self.w.draft.as_ref().filter(|_| self.cand_listed) {
-            // a draft pass's row: its listed columns, every other id at -inf (q = 0 there)
+            // a draft pass's row: its listed columns (sharded across TP ranks), every other id at -inf
             let n = d.ids.len();
+            let dvl = n / self.world;
             let mut cols = vec![0f32; n];
-            self.act.head.download_async(row * n, &mut cols, &self.st)?;
+            if self.world > 1 {
+                self.gather(at(&self.act.head, row * dvl), dvl * 4, np(&self.act.gs), false)?;
+                self.act.gs.download_async(0, unsafe { std::slice::from_raw_parts_mut(cols.as_mut_ptr() as *mut u8, n * 4) },
+                                           &self.st)?;
+            } else {
+                self.act.head.download_async(row * n, &mut cols, &self.st)?;
+            }
             self.st.synchronize()?;
             let mut out = vec![f32::NEG_INFINITY; self.cfg.vocab];
             for (&i, &z) in d.ids.iter().zip(&cols) {
@@ -2271,6 +2367,10 @@ impl Engine {
             return g.launch(&self.st).map_err(Into::into);
         }
         work(self)?;
+        // Wait for the eager pass to finish before beginning capture/instantiation: if the eager
+        // pass rings the mapped must-rescue doorbell, cudaGraphInstantiate holding the driver lock
+        // can deadlock against the host NVMe reader thread's cudaMemcpyAsync.
+        self.st.synchronize()?;
         self.st.begin_capture()?;
         let recorded = work(self);
         let g = self.st.end_capture();
@@ -2294,8 +2394,8 @@ pub struct RowCands {
 /// serves any split of t rows into nl lanes), and an MTP pass's hidden source.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum GraphKey {
-    /// decoder rows t, the whole pass
-    Target { t: usize, nl: usize, sampled: bool },
+    /// decoder rows t, the whole pass (doorbell: mapped coherent must-rescue inside the single graph)
+    Target { t: usize, nl: usize, sampled: bool, doorbell: bool },
     /// decoder rows t, one segment between hot-read points
     Segment { t: usize, nl: usize, seg: usize, sampled: bool },
     Mtp { t: usize, nl: usize, logits: bool, hidden: u16, sampled: bool, listed: bool },
@@ -2481,9 +2581,10 @@ impl Act {
 }
 
 /// An arena for `items` (layer, expert): a class for each width triple among them in sorted order,
-/// slots handed out in item order within a class; with `transient` (the decoder's MoE layers), one
-/// more slot as wide as any of those layers' records. Returns each item's slot.
-pub fn class_arena(pack: &Pack, items: &[(usize, usize)], transient: Option<&[usize]>, world: usize, hidden: usize,
+/// slots handed out in item order within a class; with `transient` (the decoder's MoE layers and a
+/// count), that many more slots as wide as any of those layers' records, the last class. Returns each
+/// item's slot.
+pub fn class_arena(pack: &Pack, items: &[(usize, usize)], transient: Option<(&[usize], usize)>, world: usize, hidden: usize,
                    inter: usize) -> Result<(Arena, Vec<usize>)> {
     let bits: Vec<crate::arena::Bits> = items.iter().map(|&(l, x)| pack.record(l, x).map(|r| r.bits)).collect::<Result<_>>()?;
     let mut counts: std::collections::BTreeMap<crate::arena::Bits, usize> = std::collections::BTreeMap::new();
@@ -2491,7 +2592,7 @@ pub fn class_arena(pack: &Pack, items: &[(usize, usize)], transient: Option<&[us
         *counts.entry(*b).or_default() += 1;
     }
     let mut classes: Vec<(crate::arena::Bits, usize)> = counts.into_iter().collect();
-    if let Some(layers) = transient {
+    if let Some((layers, count)) = transient {
         let mut w = [0usize; 3];
         for (&(l, _), r) in &pack.records {
             if layers.contains(&l) {
@@ -2500,7 +2601,7 @@ pub fn class_arena(pack: &Pack, items: &[(usize, usize)], transient: Option<&[us
                 }
             }
         }
-        classes.push((w, 1));
+        classes.push((w, count));
     }
     let arena = Arena::new(&classes, pack.cb, world, hidden, inter)?;
     let mut next: Vec<usize> = arena.classes.iter().map(|c| c.first).collect();
@@ -2754,7 +2855,7 @@ impl Engine {
             }
             let part = &ids[c0..c0 + n];
             self.stage(part, &[(lane, n, self.pos)], false)?;
-            self.layers(n, true)?;
+            self.layers_prefill(n)?;
             self.flash_commit(&[(lane, n, self.pos)]);
             self.last_rows = n;
             if next.is_some() {
@@ -2798,6 +2899,7 @@ impl Engine {
         let t = ids.len();
         let nl = groups.len();
         self.stage(ids, groups, false)?;
+        let mut doorbell_armed = false;
         if t <= MAX_ROWS && self.graphs && self.act_debug_now() {
             // TIDELM_GLM_ACT_PLAN (debug): this pass's graph run as its segments, eagerly, with
             // the residual stream's statistics between them
@@ -2807,8 +2909,11 @@ impl Engine {
             }
         } else if t <= MAX_ROWS && self.graphs {
             // segments with host points when hot reads are synchronous, or GLM_HOT_RESCUE reads
-            // inline beside the async plan; else the whole pass one graph (its table copy inside)
-            if self.hot.as_ref().is_some_and(|h| h.asynch.is_none() || h.rescue.is_some()) {
+            // inline beside the async plan (unless covered by the single-graph mapped doorbell);
+            // else the whole pass one graph (its table copy inside)
+            let doorbell = self.use_doorbell();
+            let must = self.pf.as_ref().is_some_and(|p| p.must.is_some());
+            if !doorbell && self.hot.as_ref().is_some_and(|h| h.asynch.is_none() || h.rescue.is_some() || must) {
                 self.hot_begin();
                 let n = self.moe_layers.len();
                 for seg in 0..=n {
@@ -2819,9 +2924,20 @@ impl Engine {
                 }
                 self.hot_release()?;
             } else {
+                if doorbell {
+                    self.doorbell_arm()?;
+                    doorbell_armed = true;
+                }
                 let nseg = self.moe_layers.len() + 1;
-                self.replay(GraphKey::Target { t, nl, sampled: self.sampled },
-                            |e| (0..nseg).try_for_each(|seg| e.decode_segment(seg, t)))?;
+                let res = self.replay(GraphKey::Target { t, nl, sampled: self.sampled, doorbell },
+                                      |e| (0..nseg).try_for_each(|seg| e.decode_segment(seg, t)));
+                if let Err(err) = res {
+                    if doorbell_armed {
+                        let _ = self.st.synchronize();
+                        let _ = self.doorbell_finish();
+                    }
+                    return Err(err);
+                }
             }
         } else {
             self.layers(t, false)?;
@@ -2831,6 +2947,9 @@ impl Engine {
         self.last_rows = t;
         self.flash_commit(groups);
         let out = self.read_tokens(t)?;
+        if doorbell_armed {
+            self.doorbell_finish()?;
+        }
         if t <= MAX_ROWS {
             self.route_record(ids, groups); // the expert map's routes, from the table hot_plan reads
             self.hot_plan(ids, groups[0].2)?; // wider passes leave no candidates (moe_exact)
@@ -2911,11 +3030,7 @@ impl Engine {
                 m.u32(g.lane as u32).u32(kind).u32(from).u32(g.pos0 as u32).u32s(g.ids);
             }
         })?;
-        let r = self.mtp_core(groups, logits)?;
-        if !logits {
-            self.st.synchronize()?;
-        }
-        Ok(r)
+        self.mtp_core(groups, logits)
     }
 
     /// Keep row `row` of the last forward's post-norm hidden as the selected lane's next MTP input.
@@ -2931,6 +3046,107 @@ impl Engine {
         let h = self.cfg.hidden;
         self.act.hlast.copy_from(lane * h, &self.act.hn, row * h, h, &self.st)?;
         Ok(())
+    }
+
+    /// `lane`'s caches and kept hidden scanned for non-finite values on both ranks, each its own
+    /// copies (rank 1 logs its line): by layer, cache and position. Read only, the stream waited
+    /// for: changes nothing either rank computes. For a pass that came back with no finite logit
+    /// (Server::nan_scan), whose cause no log has shown.
+    pub fn nan_scan(&mut self, lane: usize) -> Result<String> {
+        self.mirror(|m| {
+            m.u32(OP_NAN_SCAN).u32(lane as u32);
+        })?;
+        self.nan_scan_local(lane)
+    }
+
+    fn nan_scan_local(&self, lane: usize) -> Result<String> {
+        // a cache's element: FP8 e4m3 (NaN S.1111.111, no infinity), BF16, or FP32 (its high half
+        // a BF16's bits); every buffer is u16 elements
+        #[derive(Clone, Copy)]
+        enum Ty {
+            Fp8,
+            Bf16,
+            F32,
+        }
+        fn bad(ty: Ty, row: &[u16]) -> bool {
+            let nf = |x: u16| x & 0x7f80 == 0x7f80;
+            match ty {
+                Ty::Fp8 => row.iter().any(|&x| x & 0x7f == 0x7f || (x >> 8) & 0x7f == 0x7f),
+                Ty::Bf16 => row.iter().copied().any(nf),
+                Ty::F32 => row.iter().skip(1).step_by(2).copied().any(nf),
+            }
+        }
+        // positions as ranges, a gap of one row's positions or less inside one
+        fn ranges(ps: &[usize], step: usize) -> String {
+            let mut out: Vec<(usize, usize)> = vec![];
+            for &p in ps {
+                match out.last_mut() {
+                    Some(r) if p <= r.1 + step => r.1 = p,
+                    _ => out.push((p, p)),
+                }
+            }
+            let shown: Vec<String> = out.iter().take(6).map(|&(a, b)| if a == b { format!("{a}") } else { format!("{a}-{b}") }).collect();
+            let more = if out.len() > 6 { format!(" and {} more ranges", out.len() - 6) } else { String::new() };
+            format!("{}{more}", shown.join(", "))
+        }
+        const KEEP: usize = 4096; // positions listed a cache (the count is every one)
+        const BLOCK: usize = 8192; // rows a download
+        self.st.synchronize()?;
+        let p = self.lane_pos(lane);
+        let h = self.cfg.hidden;
+        let mut hv = vec![0u16; h];
+        self.act.hlast.download_async(lane * h, &mut hv, &self.st)?;
+        self.st.synchronize()?;
+        let hbad = hv.iter().filter(|&&x| x & 0x7f80 == 0x7f80).count();
+        let mtp = self.cfg.mtp.then(|| self.cfg.mtp_layer());
+        let (mut layers, mut found) = (0usize, vec![]);
+        let mut buf: Vec<u16> = vec![];
+        for (l, kv) in self.kv.iter().enumerate() {
+            let Some(kv) = kv.as_ref() else { continue };
+            layers += 1;
+            // this rank's positions of the lane: every one, or a split layer's j * world + rank
+            let (stride, off) = if kv.split { (self.world, self.rank) } else { (1, 0) };
+            let npos = if p > off { (p - off).div_ceil(stride) } else { 0 };
+            let mut caches: Vec<(&str, KvBuf, Ty)> = vec![("latent", kv.cq, Ty::Fp8), ("latent scale", kv.cs, Ty::F32)];
+            caches.extend(kv.cr.map(|c| ("rope key", c, Ty::Bf16)));
+            if let (Some(iq), Some(is)) = (kv.iq, kv.is) {
+                caches.push(("index key", iq, Ty::Fp8));
+                caches.push(("index scale", is, Ty::F32));
+            }
+            let mut parts = vec![];
+            for ((name, b, ty), &(rb, ppr)) in caches.into_iter().zip(&kv.rows) {
+                let (w, nrows) = (rb / 2, npos.div_ceil(ppr.max(1)));
+                let base = lane * kv.lane_rows * w;
+                let (mut n, mut at) = (0usize, vec![]);
+                let mut r0 = 0;
+                while r0 < nrows {
+                    let r1 = (r0 + BLOCK).min(nrows);
+                    buf.resize((r1 - r0) * w, 0);
+                    b.download_async(base + r0 * w, &mut buf, &self.st)?;
+                    self.st.synchronize()?;
+                    for (j, row) in buf.chunks_exact(w).enumerate() {
+                        if bad(ty, row) {
+                            n += 1;
+                            if at.len() < KEEP {
+                                at.push((r0 + j) * ppr * stride + off);
+                            }
+                        }
+                    }
+                    r0 = r1;
+                }
+                if n > 0 {
+                    parts.push(format!("{name} {n} of {nrows} rows at {}", ranges(&at, ppr * stride)));
+                }
+            }
+            if !parts.is_empty() {
+                let tag = if mtp == Some(l) { " (MTP)" } else { "" };
+                found.push(format!("layer {l}{tag}: {}", parts.join(", ")));
+            }
+        }
+        let hidden = if hbad > 0 { format!("{hbad} of {h} values non-finite") } else { "finite".to_string() };
+        let caches = if found.is_empty() { format!("every one of {layers} layers' caches finite") }
+                     else { format!("{} of {layers} layers non-finite: {}", found.len(), found.join("; ")) };
+        Ok(format!("lane {lane} at {p}: kept hidden {hidden}; {caches}"))
     }
 
     /// What a prompt that shares `keep` positions with `lane`'s sequence can keep of it: `keep` for
@@ -3109,6 +3325,9 @@ impl Engine {
         if name == "rescue" {
             return self.bench_knob(name, true); // a rescue A/B boots with it on
         }
+        if name == "pfload" || name == "must" {
+            return self.bench_knob(name, true); // as rescue: an A/B boots with it on
+        }
         if name == "round" {
             let boot = self.exlr8_boot_exact;
             return self.bench_knob(name, boot);
@@ -3150,6 +3369,7 @@ impl Engine {
                 exl3m_set_pdl(on as i32);
                 tidelm_kernels::ds41::ds_set_pdl(on as i32);
                 tidelm_kernels::flash::flash_set_pdl(on as i32);
+                tidelm_comm::roce::set_pdl(on);
             },
             2 => unsafe {
                 tidelm_kernels::exl3::exl3m_set_evict_first(on as i32);
@@ -3201,6 +3421,16 @@ impl Engine {
                 s.fuse = on;
                 unsafe { tidelm_kernels::inkling::ink_set_mix_v(on as i32) };
             }
+            // GLM_PF_LOAD: off still measures (the coverage counters), it reads nothing
+            20 => match self.pf.as_mut() {
+                Some(p) => p.on = on,
+                None => return Err("bench knob pfload: boot with GLM_PF_LOAD".into()),
+            },
+            // GLM_HOT_MUST between the boot's threshold and off
+            21 => match self.pf.as_mut() {
+                Some(p) if p.must_boot.is_some() => p.must = if on { p.must_boot } else { None },
+                _ => return Err("bench knob must: boot with GLM_HOT_MUST".into()),
+            },
             _ => return Err(format!("bench knob {code}").into()),
         }
         self.graphs_map.clear();
@@ -3257,11 +3487,19 @@ impl Engine {
                     let groups: Vec<MtpRows> = raw.iter().map(|(lane, h, pos0, ids)| MtpRows { lane: *lane, ids, hidden: *h, pos0: *pos0 })
                         .collect();
                     self.mtp_core(&groups, logits)?;
-                    self.st.synchronize()?;
                 }
                 OP_KEEP_HIDDEN => {
                     let (lane, row) = (r.u32()? as usize, r.u32()? as usize);
                     self.keep_hidden_local(lane, row)?;
+                }
+                OP_NAN_SCAN => {
+                    let lane = r.u32()? as usize;
+                    let t0 = std::time::Instant::now();
+                    let s = self.nan_scan_local(lane)?;
+                    eprintln!("[nan-scan] rank 1 {s} ({:.2} s)", t0.elapsed().as_secs_f64());
+                }
+                OP_DRAFT_PASS => {
+                    self.draft_pass = r.u32()? != 0;
                 }
                 OP_SET_POS => {
                     self.select(r.u32()? as usize)?;

@@ -19,20 +19,26 @@ tokens share.*
 
 | Profile | Model | Sparks | Routed experts | Resident | Context | Prose | Code | 8K-token prompt, first token |
 | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| `ds41-mxfp4` | DeepSeek-V4.1-Flash-1017 | 2 | native MXFP4 | 10,000 / 15,360 (65.1%) | 1M (2 lanes, 1.5M shared) | **33.5 tok/s** | **51.8 tok/s** | 4.3 s |
+| `ds41-mxfp4` | DeepSeek-V4.1-Flash-1214 | 2 | native MXFP4 | 10,400 / 15,360 (67.7%) | 1M (2 lanes, 1.5M shared) | **35.4 tok/s** | **57.9 tok/s** | 4.3 s |
 | `glm53-exlr8-bit322` | GLM-5.3 | 2 | exlr8 `bit322` (3.22 bpw: 2, 3 or 4 bits by layer) | 11,543 / 19,200 (60.1%) | 320K (2 lanes) | **20.4 tok/s** | **25.4 tok/s** | 17.1 s |
+| `glm53-exlr8-bit280` | GLM-5.3 | 2 | exlr8 `bit280` (2.80 bpw: 2, 3 or 4 bits by layer) | 13,875 / 19,200 (72.3%) | 320K (2 lanes) | **23.2 tok/s** | **29.1 tok/s** | 17.1 s |
 | `glm53-flash-40-tp1` | GLM-5.3-Flash | **1** | EXL3 4 bpw (4 bits a projection) | 7,282 / 12,096 (60.2%) | 320K (2 lanes) | **22.1 tok/s** | **26.4 tok/s** | 12.1 s |
 | `glm53-flash-40-tp2` | GLM-5.3-Flash | 2 | EXL3 4 bpw (4 bits a projection) | 12,096 / 12,096 (100%) | 1M (2 lanes, 2M shared) | **36.8 tok/s** | **46.6 tok/s** | 7.6 s |
 | `inkling2-small-40-tp2` | Inkling-2-Small | 2 | EXL3 4 bpw (4 bits a projection) | 11,865 / 18,432 (64.4%) | 768K (3 lanes) | **29.4 tok/s** | **42.3 tok/s** | 7.6 s |
 
-*Medians of three `bench/bench.py` runs after a warmup, 1,024 tokens at temperature 0.6, each on
-the build of its day (raw runs: [DeepSeek](results/rust-ds41-20261028-pdl/README.md), 2026-10-28;
-[GLM-5.3 `bit322`](results/rust-glm53-exlr8-bit322-20261118/README.md), 2026-11-18; GLM-5.3-Flash
-[on one Spark](results/rust-glm53-flash-40-tp1-20261114/README.md) and
-[on two](results/rust-glm53-flash-40-tp2-20261114/README.md), 2026-11-14;
-[Inkling-2-Small](results/rust-inkling2-40-tp2-20261116-512k/README.md), 2026-11-16, at a 512K context
-with 11,967 experts resident: the profile has served 768K with 102 fewer since 2026-11-17, not
-measured again).*
+*`bench/bench.py` medians, 1,024 tokens at temperature 0.6, each on the build of its day: DeepSeek
+`ds41-mxfp4` (2026-12-14, 2 runs after warmup on headless Sparks at `RUST_BUDGET=10400` /
+`KEEP_FREE_GB=3`, FP8 `lm_head`; 8K first-token time from
+[2026-10-28](results/rust-ds41-20261028-pdl/README.md), not re-measured); GLM-5.3 `bit280`
+(2026-12-14, 2 runs after warmup on headless Sparks at `GLM_SLOTS=13000` / `KEEP_FREE_GB=3`,
+mapped doorbell + 65K FP8 draft head; 8K first-token time from
+[2026-11-21](results/rust-glm53-exlr8-bit280-20261121/README.md), not re-measured);
+[GLM-5.3 `bit322`](results/rust-glm53-exlr8-bit322-20261118/README.md) (2026-11-18, 3 runs);
+GLM-5.3-Flash [on one Spark](results/rust-glm53-flash-40-tp1-20261114/README.md) and
+[on two](results/rust-glm53-flash-40-tp2-20261114/README.md) (2026-11-14, 3 runs);
+[Inkling-2-Small](results/rust-inkling2-40-tp2-20261116-512k/README.md) (2026-11-16, 3 runs at a
+512K context with 11,967 experts resident: the profile has served 768K with 102 fewer since
+2026-11-17, not measured again).*
 
 GLM-5.3 is served from the `bit322` profile (3.22 bpw: by layer block, 2, 3 or 4 bits a projection) of
 [kindlingai/glm-5.3-exlr8-k2-k3-k4](https://huggingface.co/kindlingai/glm-5.3-exlr8-k2-k3-k4), release
@@ -45,6 +51,14 @@ residents its held-out NLL is 1.907 against 1.855 for the older 2.6 bpw `bit260`
 experts, in step with the residents each held ([`bit322` on the pair](docs/exlr8.md#bit322-322-bpw-2026-11-18)).
 `bit340`, tried first, held 10,946 and was dropped for its answers. The EXL3 2.75 bpw profile before
 exlr8 is still served: its setup is in the [install guide](docs/install.md).
+
+`bit280` (2.80 bpw) is the alternative, from the same release and dense weights, and beside `bit322`
+it is one more fetch and pack ([`bit280`](#glm-53-exlr8-bit280-glm53-exlr8-bit280)). It holds 13,264
+experts in the same memory and decodes 8-9% faster on prose and code (a decode step 3-5% shorter, the
+rest the text's tokens a step; the 8K prompt's first token the same). Its held-out NLL at fixed
+residents is lower (1.890 against 1.907), while the release measures it further from the unquantized
+model with every expert loaded. In use the two were hard to tell apart; `bit322` stays the default
+([`bit280` on the pair](docs/exlr8.md#bit280-280-bpw-2026-11-21)).
 
 GLM-5.3-Flash is served from Mia's AI Lab's
 [EXL3 4 bpw](https://huggingface.co/Mia-AiLab/GLM-5.3-Flash-EXL3-4bpw-TensorFold) (every routed
@@ -105,7 +119,23 @@ experts. TideLM decides which share, keeps deciding, and cheaply covers the rest
      round drafts, and serves from the round after (`GLM_HOT_ASYNC=1`, the example profiles'). A
      miss carrying ≥ 0.3 is not left to the next round: it is read before its layer's MoE runs
      and computed exactly (`GLM_HOT_RESCUE`; 0.3 since 2026-11-18, at the bench's speed of 0.4). `GLM_HOT_ASYNC=0` reads every one that way, for
-     about 5% of the decode speed.
+     about 5% of the decode speed. Must-rescue (`GLM_HOT_MUST=0.3`, the default) lifts the rescue's
+     two reads a pass: every missed pick at that share is read, into the prefill loads' scratch
+     slots. After a sudden change of topic mid-answer (English to Japanese, Chinese, law; bit280)
+     the error rate rises from 27% to 77% and is back by ~64 tokens; must-rescue took tokens 8-32
+     after the switch from 52.8% to 44.4% wrong ([-13.2, -3.5] points) and changed nothing on steady
+     text, for ~1% of the bench's time.
+   - Prefill loads, every model (`GLM_PF_LOAD`, `DSV41_PF_LOAD`, on by default): per MoE layer and
+     prompt chunk, the missing experts carrying at least 4 tokens' worth of the chunk's routing are
+     read into 32 scratch slots before the layer's MoE and computed exactly, instead of on
+     substitutes, and leave after the layer. On ten 3.5K-token prompts far from the routing history,
+     GLM-5.3 (bit280) took the prompts' routing weight on substitutes from ~30% to ~5% and the loss
+     of the 512 tokens after each from 1.656 to 1.588 (paired 95% [-0.102, -0.038]; code and maths
+     unchanged), for ~10% more prefill time, and GLM-5.3-Flash on one Spark from 1.813 to 1.737
+     ([-0.102, -0.049]) for 23%. On Inkling-2-Small and DeepSeek the same test found no gain
+     (+0.003 [-0.019, +0.026], +0.011 [-0.011, +0.033]: some texts better, others worse, for 21% / 7%
+     more prefill); they are on there by the author's choice, to judge sudden changes of topic in
+     use ([GLM](rust/crates/tidelm-glm/src/pfload.rs), [DeepSeek](rust/crates/tidelm-engine/src/pfload.rs)).
 4. **Two Sparks as one.** Both boxes hold half of every resident expert and run tensor-parallel
    over RoCE; a boot-time guard refuses to start if the two ranks disagree on any setting that
    changes the numbers.
@@ -134,6 +164,7 @@ are set up is one `scripts/tide.sh start`.
 | --- | --- | ---: | ---: |
 | [`ds41-mxfp4`](#deepseek-v41-flash-ds41-mxfp4) | DeepSeek-V4.1-Flash-1017 | 510 GB | |
 | [`glm53-exlr8-bit322`](#glm-53-exlr8-bit322-glm53-exlr8-bit322) | GLM-5.3, exlr8 `bit322` | 170 GB | 305 GB |
+| [`glm53-exlr8-bit280`](#glm-53-exlr8-bit280-glm53-exlr8-bit280) | GLM-5.3, exlr8 `bit280` (the alternative) | 150 GB (129 GB beside `bit322`) | 267 GB (107 GB beside `bit322`) |
 | [`glm53-flash-40-tp1`](#glm-53-flash-4-bpw-glm53-flash-40-tp1-glm53-flash-40-tp2) | GLM-5.3-Flash, EXL3 4 bpw, one Spark | 176 GB (one node) | |
 | [`glm53-flash-40-tp2`](#glm-53-flash-4-bpw-glm53-flash-40-tp1-glm53-flash-40-tp2) | GLM-5.3-Flash, EXL3 4 bpw | 98 GB | 156 GB |
 | [`inkling2-small-40-tp2`](#inkling-2-small-inkling2-small-40-tp2) | Inkling-2-Small, EXL3 4 bpw | 165 GB | 294 GB |
@@ -241,8 +272,28 @@ the shared experts in it changed codebook with 0.6.
 scripts/tide.sh start .env.glm53-exlr8-bit322
 ```
 
-Another profile of the release (`bit300`, `bit340`, ...) is the same steps with its `--manifest`
-and its pack in `GLM_EXL3_PACK`: the fetch adds only the bytes the mirror lacks.
+### GLM-5.3, exlr8 `bit280` (`glm53-exlr8-bit280`)
+
+The release's `bit280` profile (2.80 bpw: gate and up at 2 bits in layers 3-22, down at 2 in 3-12 and
+4 in 48-52, 3 bits elsewhere), from the same 0.7 weights as `bit322` and served with the same dense
+directory: the two name the same shared-expert widths. On a pair set up for `bit322` it is one more
+fetch (the 107 GB the mirror lacks) and a 129 GB pack on each node, with the tools and cautions of
+`bit322`'s step 4:
+
+```bash
+cp configs/glm53-exlr8-bit280.env.example .env.glm53-exlr8-bit280    # bit322's paths
+python3 tools/exlr8_fetch.py --manifest bit280 --out <exlr8 dir>
+python3 tools/glm_pack_exlr8.py --source <exlr8 dir> --manifest bit280 --rank 0 \
+    --out <packs dir>/glm-exlr8-bit280-r0of2.bin
+python3 tools/glm_pack_exlr8.py --source <exlr8 dir> --manifest bit280 --rank 1 --out - | \
+    ssh <worker> 'cat > <packs dir>/glm-exlr8-bit280-r1of2.bin'
+scripts/tide.sh start .env.glm53-exlr8-bit280
+```
+
+On its own it is `bit322`'s five steps with `--manifest bit280` (259 GB of experts to fetch), and
+either profile's dense directory serves both. Other profiles of the release (`bit300`, `bit340`, ...)
+are the same steps with their `--manifest` and their pack in `GLM_EXL3_PACK`: the fetch adds only
+the bytes the mirror lacks.
 
 ### GLM-5.3-Flash 4 bpw (`glm53-flash-40-tp1`, `glm53-flash-40-tp2`)
 
@@ -501,6 +552,7 @@ with what each setting measured.
 | `DSV41_PREFIX_CACHE=1`, `DSV41_PREFIX_DISK=1` | `GLM_PREFIX_DISK=1`, `GLM_KV_SPLIT=1` | Prompt caching; GLM's KV cache split across the ranks. |
 | — | `GLM_KV=fp8` | GLM's KV cache format, the one the Rust engine serves. The Python engine's 4-bit latent with the first and last ten layers in FP8 fits 320K in less memory and measured KL +0.004 against FP8 on the long eval, but in use the model's recall of its context was visibly worse. |
 | — | `GLM_EXLR8_ROUND=exact` | exlr8's codebook rounded to FP8 exactly as the format defines it, instead of in two instructions (the default: a decode pass ~2% shorter, held-out NLL unchanged). |
+| `DSV41_PF_LOAD=4`, `DSV41_PF_LOAD_SLOTS=32` | `GLM_PF_LOAD=4`, `GLM_PF_LOAD_SLOTS=32` | Prefill loads (above), the default; 0 turns them off. The scratch slots come out of `RUST_BUDGET` / `GLM_SLOTS` (32 fewer DeepSeek residents, 38 fewer on `bit280`); with every expert resident they are off. |
 | — | `GLM_LOOP_BREAK=12` | Stops a short cycle of tokens from repeating a 12th time (repetition loops start where experts are substituted). |
 
 ## Documentation

@@ -1565,7 +1565,7 @@ impl Resident {
         let full_head = if exl3::has_exl3_linear(ckpt, "head") {
             let hmat = Exl3Mat::load(&mut ld, &["head"], v, d, 0, v, 1)?;
             let blas = Blas::new(stream.raw())?;
-            let hsc = Exl3Scratch::new(512.min(d), d, d * v, 512.min(d) * v)?;
+            let hsc = Exl3Scratch::new(512.min(d), d, 1)?;
             eprintln!("head: dequantizing EXL3 head ({v} x {d}, K2={}) at boot", hmat.k2[0]);
             hmat.dequant_bf16(stream, &blas, &hsc)?
         } else {
@@ -2134,12 +2134,9 @@ impl Engine {
         let exl3_members = if has_exl3_lin { Some(Exl3Members::new()?) } else { None };
         let exl3_scratch = if has_exl3_lin {
             let max_k = (cfg.o_groups * cfg.o_lora_rank).max(d);
-            let max_kn = (cfg.q_lora_rank * cfg.n_heads * cfg.head_dim)
-                .max(cfg.o_groups * cfg.o_lora_rank * d)
-                .max(d * cfg.moe_inter_dim);
             let max_n = (cfg.n_heads * cfg.head_dim).max(d).max(cfg.moe_inter_dim);
-            let max_zn = (pmax * max_n).max(2 * 4 * exl3::MAX_DECODE_ROWS * max_n);
-            Some(Exl3Scratch::new(pmax.max(2 * exl3::MAX_DECODE_ROWS), max_k, max_kn, max_zn)?)
+            let max_zn = 2 * 4 * exl3::MAX_DECODE_ROWS * max_n;
+            Some(Exl3Scratch::new(pmax.max(2 * exl3::MAX_DECODE_ROWS), max_k, max_zn)?)
         } else { None };
         let exl3_moe = if has_exl3_exp {
             let max_slots = resident.as_ref().and_then(|r| r.exl3_experts.as_ref()).map(|x| x.arena.slots).unwrap_or(1);

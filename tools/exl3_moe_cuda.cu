@@ -408,6 +408,7 @@ __host__ __device__ constexpr int grouped_smem() {
 
 constexpr float HAD_SCALE = 0.08838834764831845f;   // 1 / sqrt(128)
 __device__ __forceinline__ void fwht128(float (&v)[4], int lane);
+__device__ __forceinline__ float swiglu_act(float g, float u, float svg, float svu, float limit);
 
 template <int CB, int NT, int W, int PF, int LO, int HI, int RMAX = 16>
 __global__ void __launch_bounds__(W * 32) grouped_kernel(
@@ -584,6 +585,196 @@ void grouped_launch(const void* x0, const void* x1, const int64_t* tp0, const in
 #undef EXL3_RANGES
 #undef EXL3_LAUNCH
 #undef EXL3_LAUNCH_R
+}
+
+// Fused decode gate+up+SwiGLU+rot_in (FUSE_W13, SK == 1, NT == 8 = 128 cols):
+// Runs w1 then w3 inside one CTA per (expert u, 128-col block), keeping register pressure identical
+// to grouped_kernel, then performs fwht128 + SwiGLU + suh_d + fwht128 directly into xd (fp16),
+// eliminating zup DRAM traffic and 40 exl3m_gateup launches per decode step.
+template <int CB, int W, int PF, int LO, int HI, int RMAX = 16>
+__global__ void __launch_bounds__(W * 32) grouped_gateup_kernel(
+    const half* __restrict__ X0, const half* __restrict__ X1, const int64_t* __restrict__ TP0,
+    const int64_t* __restrict__ TP1, const int* __restrict__ K2_0, const int* __restrict__ K2_1,
+    const int* __restrict__ uids, const int* __restrict__ ucount, const int* __restrict__ members,
+    int K, int N, int maxm, int slots, const half* __restrict__ svh_g, const half* __restrict__ svh_u,
+    const half* __restrict__ suh_d, int suh_d_stride, float limit, half* __restrict__ xd) {
+    pdl_enter();
+    const int u = blockIdx.x;
+    if (u >= ucount[0]) return;
+    const int e = uids[u];
+    if (e < 0) return;
+    const int mtile = blockIdx.z;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int g = lane >> 2, t = lane & 3;
+    const int KT = K >> 4, NTILES = N >> 4;
+    const int nt0 = blockIdx.y * 8;
+
+    __shared__ int rows_sh[16];
+    if (threadIdx.x < 16) {
+        const int m = mtile * 16 + threadIdx.x;
+        const int code = (threadIdx.x < RMAX && m < maxm) ? members[u * maxm + m] : -1;
+        rows_sh[threadIdx.x] = code >= 0 ? (code >> 5) * slots + (code & 31) : -1;
+    }
+    __syncthreads();
+    if (rows_sh[0] < 0) return;
+    const int r0 = rows_sh[g], r1 = (RMAX > 8) ? rows_sh[g + 8] : -1;
+    const int per_warp = KT / W;
+    const int kt0 = warp * per_warp;
+
+    extern __shared__ __align__(16) uint32_t dyn_sh[];
+    __shared__ float sum_g[RMAX][128];
+    constexpr int ring_words = PF < 0 ? -PF * 8 * 4 * HI : 0;
+
+    float acc[8][2][4];
+    auto run_mat = [&](const half* X, const uint32_t* T, int k2) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+#pragma unroll
+            for (int h = 0; h < 2; ++h)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) acc[i][h][c] = 0.f;
+        const half* x0 = X + (size_t)(r0 < 0 ? 0 : r0) * K + 2 * t;
+        const half* x1 = X + (size_t)(r1 < 0 ? 0 : r1) * K + 2 * t;
+        switch (k2) {
+#define EXL3_GU_CASE(K2_)                                                                                           \
+    case K2_:                                                                                                       \
+        if constexpr (K2_ >= LO && K2_ <= HI) {                                                                     \
+            if constexpr (PF < 0)                                                                                   \
+                warp_tiles_cp<CB, K2_, 8, -PF, (RMAX <= 8)>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0 >= 0,         \
+                                                            r1 >= 0, lane, acc, dyn_sh + warp * ring_words);        \
+            else                                                                                                    \
+                warp_tiles<CB, K2_, 8, PF>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0 >= 0, r1 >= 0, lane, acc);     \
+        } else                                                                                                      \
+            __trap();                                                                                               \
+        break;
+            EXL3_GU_CASE(2) EXL3_GU_CASE(3) EXL3_GU_CASE(4) EXL3_GU_CASE(5)
+            EXL3_GU_CASE(6) EXL3_GU_CASE(7) EXL3_GU_CASE(8)
+#undef EXL3_GU_CASE
+            default:
+                __trap();
+        }
+    };
+
+    // Pass 1: gate (w1)
+    run_mat(X0, reinterpret_cast<const uint32_t*>(TP0[e]), K2_0[e]);
+    float (*red)[RMAX][128];
+    if constexpr (PF < 0) {
+        __syncthreads();
+        red = reinterpret_cast<float (*)[RMAX][128]>(dyn_sh);
+    } else {
+        __shared__ float red_st[W][RMAX][128];
+        red = red_st;
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int col = i * 16 + h * 8 + 2 * t;
+            if (g < RMAX) {
+                red[warp][g][col] = acc[i][h][0];
+                red[warp][g][col + 1] = acc[i][h][1];
+            }
+            if constexpr (RMAX > 8) {
+                red[warp][g + 8][col] = acc[i][h][2];
+                red[warp][g + 8][col + 1] = acc[i][h][3];
+            }
+        }
+    __syncthreads();
+    for (int idx = threadIdx.x; idx < RMAX * 128; idx += W * 32) {
+        const int row = idx >> 7, col = idx & 127;
+        float s = red[0][row][col];
+#pragma unroll
+        for (int w = 1; w < W; ++w) s += red[w][row][col];
+        sum_g[row][col] = s;
+    }
+    __syncthreads();
+
+    // Pass 2: up (w3)
+    run_mat(X1, reinterpret_cast<const uint32_t*>(TP1[e]), K2_1[e]);
+    if constexpr (PF < 0) __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int col = i * 16 + h * 8 + 2 * t;
+            if (g < RMAX) {
+                red[warp][g][col] = acc[i][h][0];
+                red[warp][g][col + 1] = acc[i][h][1];
+            }
+            if constexpr (RMAX > 8) {
+                red[warp][g + 8][col] = acc[i][h][2];
+                red[warp][g + 8][col + 1] = acc[i][h][3];
+            }
+        }
+    __syncthreads();
+
+    // Fused epilogue: fwht128(g), fwht128(u), SwiGLU * suh_d, fwht128 -> xd (fp16)
+    const int n0 = nt0 * 16 + 4 * lane;
+    for (int row = warp; row < RMAX; row += W) {
+        const int p = rows_sh[row];
+        if (p < 0) continue;
+        float gv[4], uv[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int col = 4 * lane + j;
+            gv[j] = sum_g[row][col];
+            float s = red[0][row][col];
+#pragma unroll
+            for (int w = 1; w < W; ++w) s += red[w][row][col];
+            uv[j] = s;
+        }
+        fwht128(gv, lane);
+        fwht128(uv, lane);
+        float v[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float act = swiglu_act(gv[j], uv[j], __half2float(svh_g[(size_t)e * N + n0 + j]),
+                                         __half2float(svh_u[(size_t)e * N + n0 + j]), limit);
+            v[j] = __fmul_rn(act, __half2float(suh_d[(size_t)e * suh_d_stride + n0 + j]));
+        }
+        fwht128(v, lane);
+        half* o = xd + (size_t)p * N + n0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) o[j] = __float2half_rn(__fmul_rn(v[j], HAD_SCALE));
+    }
+}
+
+template <int CB>
+void grouped_gateup_launch(const void* x0, const void* x1, const int64_t* tp0, const int64_t* tp1, const int* k2_0,
+                           const int* k2_1, const int* uids, const int* ucount, const int* members, int K, int N,
+                           int maxm, int slots, int nexp_max, int pf, int hi, int row_cap, const void* svh_g,
+                           const void* svh_u, const void* suh_d, int suh_d_stride, float limit, void* xd,
+                           cudaStream_t stream) {
+    const int MT = (maxm + 15) / 16;
+    const int rmax = (MT == 1 && row_cap > 0 && row_cap <= 4) ? 4 : ((MT == 1 && row_cap > 0 && row_cap <= 8) ? 8 : 16);
+    dim3 grid((unsigned)nexp_max, (unsigned)(N / 128), (unsigned)MT);
+    EXL3_CHECK(N % 128 == 0 && (K / 16) % 4 == 0, "grouped_gateup: N % 128 == 0 and (K/16) % 4 == 0");
+#define EXL3_GGU_R(PF_, HI_, R_)                                                                                    \
+    do {                                                                                                            \
+        constexpr int smem_ = (PF_) < 0 ? grouped_smem<8, 4, -(PF_), HI_, R_>() : 0;                                \
+        auto k_ = grouped_gateup_kernel<CB, 4, PF_, 2, HI_, R_>;                                                    \
+        if constexpr (smem_ > 48 * 1024)                                                                            \
+            cudaFuncSetAttribute(k_, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_);                           \
+        pdl_launch(k_, grid, 128, smem_, stream, (const half*)x0, (const half*)x1, tp0, tp1, k2_0, k2_1, uids,      \
+                   ucount, members, K, N, maxm, slots, (const half*)svh_g, (const half*)svh_u, (const half*)suh_d,  \
+                   suh_d_stride, limit, (half*)xd);                                                                 \
+    } while (0)
+#define EXL3_GGU(PF_, HI_)                                                                                          \
+    do {                                                                                                            \
+        if constexpr ((PF_) < 0) {                                                                                  \
+            if (rmax == 4) EXL3_GGU_R(PF_, HI_, 4);                                                                 \
+            else if (rmax == 8) EXL3_GGU_R(PF_, HI_, 8);                                                            \
+            else EXL3_GGU_R(PF_, HI_, 16);                                                                          \
+        } else {                                                                                                    \
+            EXL3_GGU_R(PF_, HI_, 16);                                                                               \
+        }                                                                                                           \
+    } while (0)
+    if (pf == -2 && hi <= 8) { EXL3_GGU(-2, 8); }
+    else if (pf == -3 && hi <= 8) { EXL3_GGU(-3, 8); }
+    else if (pf == 2 && hi <= 8) { EXL3_GGU(2, 8); }
+    else { EXL3_CHECK(false, "grouped_gateup: unsupported pf or hi > 8"); }
+#undef EXL3_GGU
+#undef EXL3_GGU_R
 }
 
 // ---------------------------------------------------------------- prefill: one decode per tile, MT m-tiles
@@ -1738,6 +1929,164 @@ void prefill_fat_gateup8_launch(const void* x0, const void* x1, const float* xs0
     pdl_launch(kernel, grid, FAT_THREADS, smem, stream, (const half*)x0, (const half*)x1, tp0, tp1, k2_0, k2_1, uids,
                ucount, members, (float*)nullptr, K, N, P, slots, (const half*)svh_g, (const half*)svh_u, (const half*)suh_d,
                suh_d_stride, limit, (half*)xd, xs0, xs1, (const __nv_bfloat16*)nullptr, 0, (const half*)nullptr, (const half*)nullptr);
+}
+
+// Direct-dequant dense EXL3 prefill (64 rows x 128 cols per CTA, 4-stage cp.async, fused fwht128 * svh epilogue).
+// Eliminates FP16 DRAM weight unpack (s.wq, -80 MiB), FP32 Z round-trip (s.z, -248 MiB), and dense_out launch.
+template <int CB, int K2>
+__global__ void __launch_bounds__(FAT_THREADS, 2) dense_prefill_fat_kernel(
+    const half* __restrict__ X, const uint32_t* __restrict__ T, const half* __restrict__ svh,
+    void* __restrict__ out, int rows, int K, int N, int out_ld, int out_bf16) {
+    pdl_enter();
+    constexpr int TW = Fmt<K2>::TW, LW = Fmt<K2>::LW;
+    constexpr int A_ROWS = FAT_MB * 16;
+    constexpr int A_STAGE = A_ROWS * FAT_TILE_K;
+    constexpr int B_TC = TW / 4;
+    constexpr int B_STAGE = 2 * FAT_WARPS * TW;
+    constexpr int B_CHUNKS = 2 * FAT_WARPS * B_TC;
+    static_assert(TW % 4 == 0, "dense fat: tile is whole 16-byte chunks");
+
+    const int row0 = blockIdx.y * A_ROWS;
+    const int nb0 = blockIdx.x * FAT_WARPS;
+    const int n0 = nb0 * 16;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, tid = threadIdx.x;
+    const int g = lane >> 2, t = lane & 3;
+    const int KT = K >> 4, NTILES = N >> 4, ktiles = KT >> 1;
+
+    extern __shared__ __align__(16) unsigned char smem[];
+    half* sh_a = reinterpret_cast<half*>(smem);
+    uint32_t* sh_b = reinterpret_cast<uint32_t*>(smem + FAT_STAGES * A_STAGE * 2);
+
+    const LaneMap<K2> map(lane);
+    const bool ef = c_evict_first != 0;
+    const uint64_t pol = ef ? l2_evict_first() : 0;
+
+    float acc[FAT_MB][2][4];
+#pragma unroll
+    for (int m = 0; m < FAT_MB; ++m)
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) acc[m][h][c] = 0.f;
+
+    auto load_stage = [&](int stage, int kt) {
+        half* sa = sh_a + stage * A_STAGE;
+        const int row = tid >> 2, chunk = tid & 3;
+        const int gr = row0 + row;
+        const half* src_a = X + (size_t)(gr < rows ? gr : 0) * K + kt * FAT_TILE_K + chunk * 8;
+        cp_async16(sa + row * FAT_TILE_K + fat_swz(row, chunk) * 8, src_a);
+
+        uint32_t* sb = sh_b + stage * B_STAGE;
+        for (int c = tid; c < B_CHUNKS; c += FAT_THREADS) {
+            const int j = c / (FAT_WARPS * B_TC);
+            const int w = (c / B_TC) % FAT_WARPS;
+            const int q = c % B_TC;
+            const uint32_t* src_b = T + ((size_t)(kt * 2 + j) * NTILES + nb0 + w) * TW + q * 4;
+            cp_async16(sb + (j * FAT_WARPS + w) * TW + q * 4, src_b, ef, pol);
+        }
+    };
+
+#pragma unroll
+    for (int s = 0; s < FAT_STAGES - 1; ++s) {
+        if (s < ktiles) load_stage(s, s);
+        cp_commit();
+    }
+
+    const int a_row = (lane & 7) + 8 * ((lane >> 3) & 1), a_hi = lane >> 4;
+    for (int kt = 0; kt < ktiles; ++kt) {
+        cp_wait<FAT_STAGES - 2>();
+        __syncthreads();
+        const int nk = kt + FAT_STAGES - 1;
+        if (nk < ktiles) load_stage(nk % FAT_STAGES, nk);
+        cp_commit();
+        const int stage = kt % FAT_STAGES;
+        const half* sa = sh_a + stage * A_STAGE;
+        const uint32_t* sb = sh_b + stage * B_STAGE;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const uint32_t* wt = sb + (j * FAT_WARPS + warp) * TW;
+            uint32_t w[LW];
+#pragma unroll
+            for (int l = 0; l < LW; ++l) {
+                if constexpr ((TW % 32) == 0)
+                    w[l] = wt[l * 32 + lane];
+                else
+                    w[l] = (l * 32 + lane < TW) ? wt[l * 32 + lane] : 0u;
+            }
+            uint32_t b0[2], b1[2];
+            decode_tile<CB, K2>(w, map, lane, b0, b1);
+#pragma unroll
+            for (int mb = 0; mb < FAT_MB; ++mb) {
+                const int r = mb * 16 + a_row;
+                uint32_t a[4];
+                ldsm_x4_a(a, sa + r * FAT_TILE_K + fat_swz(r, j * 2 + a_hi) * 8);
+                mma16816(acc[mb][0], a, b0);
+                mma16816(acc[mb][1], a, b1);
+            }
+        }
+    }
+    cp_wait<0>();
+    __syncthreads();
+
+    // Fused epilogue: fwht128 * HAD_SCALE * svh -> out (bf16 or fp32)
+    float* sh_c = reinterpret_cast<float*>(smem);   // [16][128] = 8192 B (<= 16384 B A_STAGE)
+#pragma unroll
+    for (int mb = 0; mb < FAT_MB; ++mb) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int col = warp * 16 + h * 8 + 2 * t;
+            *reinterpret_cast<float2*>(sh_c + g * 128 + col) = make_float2(acc[mb][h][0], acc[mb][h][1]);
+            *reinterpret_cast<float2*>(sh_c + (g + 8) * 128 + col) = make_float2(acc[mb][h][2], acc[mb][h][3]);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int rr = 0; rr < 2; ++rr) {
+            const int r = warp + rr * FAT_WARPS;
+            const int gr = row0 + mb * 16 + r;
+            if (gr < rows) {
+                const int n = n0 + 4 * lane;
+                const float4 q = *reinterpret_cast<const float4*>(sh_c + r * 128 + 4 * lane);
+                float v[4] = {q.x, q.y, q.z, q.w};
+                fwht128(v, lane);
+                if (out_bf16) {
+                    __nv_bfloat16* dst = reinterpret_cast<__nv_bfloat16*>(out) + (size_t)gr * out_ld + n;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        dst[j] = __float2bfloat16_rn(v[j] * HAD_SCALE * __half2float(svh[n + j]));
+                } else {
+                    float* dst = reinterpret_cast<float*>(out) + (size_t)gr * out_ld + n;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        dst[j] = v[j] * HAD_SCALE * __half2float(svh[n + j]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <int CB>
+void dense_prefill_fat_launch(const void* x, const void* tr, const void* svh, void* out,
+                              int rows, int K, int N, int out_ld, int k2, int out_bf16, cudaStream_t stream) {
+    EXL3_CHECK(K % FAT_TILE_K == 0 && N % 128 == 0 && rows > 0, "dense_prefill_fat: K%32==0, N%128==0, rows>0");
+    dim3 grid((unsigned)(N / 128), (unsigned)((rows + 63) / 64), 1);
+#define EXL3_DPF(K2_)                                                                                               \
+    case K2_: {                                                                                                     \
+        constexpr int smem_ = fat_smem_bytes<K2_, 1, 1>();                                                          \
+        auto k_ = dense_prefill_fat_kernel<CB, K2_>;                                                                \
+        if constexpr (smem_ > 48 * 1024)                                                                            \
+            cudaFuncSetAttribute(k_, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_);                           \
+        pdl_launch(k_, grid, FAT_THREADS, smem_, stream, (const half*)x, (const uint32_t*)tr, (const half*)svh,     \
+                   out, rows, K, N, out_ld, out_bf16);                                                              \
+        break;                                                                                                      \
+    }
+    switch (k2) {
+        EXL3_DPF(2) EXL3_DPF(3) EXL3_DPF(4) EXL3_DPF(5) EXL3_DPF(6) EXL3_DPF(7)
+        EXL3_DPF(8) EXL3_DPF(9) EXL3_DPF(10) EXL3_DPF(11) EXL3_DPF(12) EXL3_DPF(14) EXL3_DPF(16)
+        default:
+            EXL3_CHECK(false, "dense_prefill_fat: unsupported K2");
+    }
+#undef EXL3_DPF
 }
 
 // ---------------------------------------------------------------- rotations / epilogues (TensorFold experts.cu)
@@ -2912,6 +3261,31 @@ void exl3m_down_combine_shared(const float* Z, const int* pick, const void* svh_
                                int rows, int P, int D, int SK, int slots, int E, cudaStream_t s) {
     dim3 grid((unsigned)rows, (unsigned)(D / 128));
     pdl_launch(exl3::down_combine_shared_kernel, grid, 32, 0, s, Z, pick, (const half*)svh_d, wts, out, P, D, SK, E, slots);
+}
+
+void exl3m_grouped_gateup(const void* X0, const void* X1, const int64_t* tp0, const int64_t* tp1, const int* k2_0,
+                          const int* k2_1, const int* uids, const int* ucount, const int* members, int K, int N,
+                          int maxm, int slots, int nexp_max, int pf, int hi, int cb, int row_cap, const void* svh_g,
+                          const void* svh_u, const void* suh_d, int suh_d_stride, float limit, void* xd,
+                          cudaStream_t s) {
+    if (cb == 1)
+        exl3::grouped_gateup_launch<1>(X0, X1, tp0, tp1, k2_0, k2_1, uids, ucount, members, K, N, maxm, slots,
+                                       nexp_max, pf, hi, row_cap, svh_g, svh_u, suh_d, suh_d_stride, limit, xd, s);
+    else if (cb == 2)
+        exl3::grouped_gateup_launch<2>(X0, X1, tp0, tp1, k2_0, k2_1, uids, ucount, members, K, N, maxm, slots,
+                                       nexp_max, pf, hi, row_cap, svh_g, svh_u, suh_d, suh_d_stride, limit, xd, s);
+    else
+        EXL3_CHECK(false, "grouped_gateup: unsupported codebook");
+}
+
+void exl3m_dense_prefill_fat(const void* x, const void* tr, const void* svh, void* out, int rows, int K, int N,
+                             int out_ld, int k2, int cb, int out_bf16, cudaStream_t s) {
+    if (cb == 1)
+        exl3::dense_prefill_fat_launch<1>(x, tr, svh, out, rows, K, N, out_ld, k2, out_bf16, s);
+    else if (cb == 2)
+        exl3::dense_prefill_fat_launch<2>(x, tr, svh, out, rows, K, N, out_ld, k2, out_bf16, s);
+    else
+        EXL3_CHECK(false, "dense_prefill_fat: unsupported codebook");
 }
 
 }  // extern "C"

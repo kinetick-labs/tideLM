@@ -18,6 +18,7 @@ use crate::{ck, Result};
 
 const EXL3_DECODE_MAX_M: usize = 16;
 const DSA_GRAPH_BUCKET: usize = 2048;
+const SMQA_DECODE_SPLITS: usize = 16;
 
 pub fn configure_kernels(pdl: bool, evict_first: bool) {
     unsafe {
@@ -88,6 +89,9 @@ struct Scratch {
     smqa_k: DeviceBuffer<u16>,
     smqa_v: DeviceBuffer<u16>,
     smqa_o: DeviceBuffer<u16>,
+    smqa_split_o: DeviceBuffer<f32>,
+    smqa_split_m: DeviceBuffer<f32>,
+    smqa_split_l: DeviceBuffer<f32>,
     dsa_q_in: DeviceBuffer<u16>,
     dsa_q: DeviceBuffer<u16>,
     dsa_k_raw: DeviceBuffer<u16>,
@@ -153,6 +157,9 @@ impl Scratch {
             smqa_k: DeviceBuffer::zeroed(max_m * cfg.head_dim)?,
             smqa_v: DeviceBuffer::zeroed(max_m * cfg.head_dim)?,
             smqa_o: DeviceBuffer::zeroed(max_m * cfg.num_attention_heads * cfg.head_dim)?,
+            smqa_split_o: DeviceBuffer::zeroed(EXL3_DECODE_MAX_M * SMQA_DECODE_SPLITS * cfg.num_attention_heads * cfg.head_dim)?,
+            smqa_split_m: DeviceBuffer::zeroed(EXL3_DECODE_MAX_M * SMQA_DECODE_SPLITS * cfg.num_attention_heads)?,
+            smqa_split_l: DeviceBuffer::zeroed(EXL3_DECODE_MAX_M * SMQA_DECODE_SPLITS * cfg.num_attention_heads)?,
             dsa_q_in: DeviceBuffer::zeroed(max_m * h)?,
             dsa_q: DeviceBuffer::zeroed(max_m * cfg.dsa_n_heads * cfg.dsa_head_dim)?,
             dsa_k_raw: DeviceBuffer::zeroed(max_m * cfg.dsa_head_dim)?,
@@ -166,7 +173,7 @@ impl Scratch {
             moe_z: DeviceBuffer::zeroed(max_m * cfg.moe_expert_latent_dim)?,
             moe_m: DeviceBuffer::zeroed(max_m * cfg.moe_expert_latent_dim)?,
             moe_m_norm: DeviceBuffer::zeroed(max_m * cfg.moe_expert_latent_dim)?,
-            exl3_xh: DeviceBuffer::zeroed(max_p * cfg.intermediate_size.max(cfg.moe_expert_latent_dim))?,
+            exl3_xh: DeviceBuffer::zeroed((max_m * cfg.intermediate_size).max(max_p * cfg.moe_expert_latent_dim))?,
             exl3_xd: DeviceBuffer::zeroed(max_p * cfg.moe_expert_hidden_dim)?,
             exl3_z: DeviceBuffer::zeroed(max_p * cfg.moe_expert_hidden_dim.max(cfg.vocab_size / 64))?,
             exl3_uids: DeviceBuffer::zeroed(cfg.moe_num_experts.max(max_blocks))?,
@@ -462,7 +469,11 @@ impl NemoChonkEngine {
                     if let Some(p) = prof.as_deref_mut() { p.smqa_dsa_ms += mark_end(&ev_a, &ev_b)?; }
 
                     mark_start(&ev_a)?;
-                    ck(unsafe { nc_smqa_attn_bf16(st, self.scratch.smqa_q.raw(), sstate.k_cache_fp8.raw(), sstate.v_cache_fp8.raw(), sstate.ks_cache.raw(), sstate.vs_cache.raw(), topk_ptr, self.scratch.smqa_o.raw(), m as i32, start_pos as i32, pos_dev, self.cfg.num_attention_heads as i32, self.cfg.dsa_topk as i32, 1, scale) }, "smqa_attn")?;
+                    if m <= EXL3_DECODE_MAX_M && self.cfg.num_attention_heads == 16 {
+                        ck(unsafe { nc_smqa_attn_splitkv_bf16(st, self.scratch.smqa_q.raw(), sstate.k_cache_fp8.raw(), sstate.v_cache_fp8.raw(), sstate.ks_cache.raw(), sstate.vs_cache.raw(), topk_ptr, self.scratch.smqa_o.raw(), self.scratch.smqa_split_o.raw(), self.scratch.smqa_split_m.raw(), self.scratch.smqa_split_l.raw(), m as i32, start_pos as i32, pos_dev, self.cfg.dsa_topk as i32, SMQA_DECODE_SPLITS as i32, scale) }, "smqa_attn_splitkv")?;
+                    } else {
+                        ck(unsafe { nc_smqa_attn_bf16(st, self.scratch.smqa_q.raw(), sstate.k_cache_fp8.raw(), sstate.v_cache_fp8.raw(), sstate.ks_cache.raw(), sstate.vs_cache.raw(), topk_ptr, self.scratch.smqa_o.raw(), m as i32, start_pos as i32, pos_dev, self.cfg.num_attention_heads as i32, self.cfg.dsa_topk as i32, 1, scale) }, "smqa_attn")?;
+                    }
                     if let Some(p) = prof.as_deref_mut() { p.smqa_attn_ms += mark_end(&ev_a, &ev_b)?; }
 
                     mark_start(&ev_a)?;

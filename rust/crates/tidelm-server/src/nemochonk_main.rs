@@ -41,7 +41,7 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
     };
 
     let max_seq = num("--max-seq", 32768)?;
-    let chunk = num("--chunk", 512)?;
+    let chunk = num("--chunk", 1024)?;
     let vision = num("--vision", 0)?;
     let pdl = num("--pdl", 1)?;
     let evict_first = num("--evict-first", 1)?;
@@ -105,7 +105,7 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
         let lengths: Vec<usize> = if bench_prefill > 0 {
             vec![bench_prefill]
         } else {
-            vec![512, 2048]
+            vec![512, 2048, 4096]
         };
         let dec_steps = num("--smoke-steps", 32)?;
         for &n_tok in &lengths {

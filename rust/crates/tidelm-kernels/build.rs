@@ -13,6 +13,12 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+fn up_to_date(src: &Path, obj: &Path) -> bool {
+    let Ok(sm) = std::fs::metadata(src).and_then(|m| m.modified()) else { return false; };
+    let Ok(om) = std::fs::metadata(obj).and_then(|m| m.modified()) else { return false; };
+    om >= sm
+}
+
 fn run(cmd: &mut Command) {
     let desc = format!("{cmd:?}");
     let status = cmd.status().unwrap_or_else(|e| panic!("failed to spawn {desc}: {e}"));
@@ -65,6 +71,7 @@ fn main() {
     let arch = env::var("TIDELM_CUDA_ARCH").unwrap_or_else(|_| "121a".into());
 
     let fp4_obj = out.join("fp4_moe_cuda.o");
+    if !up_to_date(&fp4_src, &fp4_obj) {
     run(Command::new(&nvcc).args([
         "-std=c++17",
         "-O3",
@@ -80,9 +87,11 @@ fn main() {
         "-o",
         fp4_obj.to_str().unwrap(),
     ]));
+    }
 
     // The Rust engine's own decode kernels: no tuning defines, same arch flags.
     let ds41_obj = out.join("ds41.o");
+    if !up_to_date(&ds41_src, &ds41_obj) {
     run(Command::new(&nvcc).args([
         "-std=c++17",
         "-O3",
@@ -95,9 +104,11 @@ fn main() {
         "-o",
         ds41_obj.to_str().unwrap(),
     ]));
+    }
 
     // the vision tower's kernels, the same way
     let vision_obj = out.join("vision.o");
+    if !up_to_date(&vision_src, &vision_obj) {
     run(Command::new(&nvcc).args([
         "-std=c++17",
         "-O3",
@@ -110,6 +121,7 @@ fn main() {
         "-o",
         vision_obj.to_str().unwrap(),
     ]));
+    }
 
     // GLM-5.3: the engine's own kernels, and the EXL3 trellis kernels exactly as
     // tools/exl3_moe_cuda.py::_library builds them (no tuning defines)
@@ -121,6 +133,7 @@ fn main() {
     for (src, name) in [(&glm_src, "glm.o"), (&exl3_src, "exl3_moe_cuda.o"), (&flash_src, "flash.o"), (&inkling_src, "inkling.o"),
                         (&inkling_draft_src, "inkling_draft.o"), (&dflash_src, "dflash.o"), (&nemochonk_src, "nemochonk.o")] {
         let obj = out.join(name);
+        if !up_to_date(src, &obj) {
         run(Command::new(&nvcc).args(if stream { &["-DEXL3_STREAM=1"][..] } else { &[][..] }).args([
             "-std=c++17",
             "-O3",
@@ -133,6 +146,7 @@ fn main() {
             "-o",
             obj.to_str().unwrap(),
         ]));
+        }
         objs.push(obj);
     }
 

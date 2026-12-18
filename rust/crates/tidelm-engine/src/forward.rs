@@ -5260,10 +5260,10 @@ impl Engine {
                 ds_swiglu(sr, np(&a.gu), (2 * inter) as i64, a.gu.ptr_at(inter), (2 * inter) as i64,
                           np(&a.hs), inter as i64, ti, inter as i32, cfg.swiglu_limit)
             }, "shared swiglu (exl3)")?;
-            self.lin_gemm(&self.stream, &a.mma_part, np(&a.hs), inter, &w.sh_w2, t, np(&a.sh), false, d)?;
             let sc = self.exl3_moe.as_ref().ok_or("EXL3 MoE without scratch")?;
+            self.lin_gemm(&self.stream, &a.mma_part, np(&a.hs), inter, &w.sh_w2, t, sc.sh_f32.raw(), true, d)?;
             exl3::run_exl3_moe(&self.stream, &eset.arena, sc, np(&a.y), np(&a.keys), np(&a.rw),
-                               np(&a.sh), np(&a.moe_out), t, k, cfg.swiglu_limit)?;
+                               sc.sh_f32.raw(), np(&a.moe_out), t, k, cfg.swiglu_limit)?;
             return Ok(());
         }
         let set = match (&self.resident, layer, block) {

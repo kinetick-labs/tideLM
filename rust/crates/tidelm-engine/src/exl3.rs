@@ -62,7 +62,7 @@ pub fn fp8_gu_enabled() -> bool {
 /// Fused decode w1+w3+SwiGLU+rot_in at SK=1 (default ON; TIDELM_EXL3_FUSE_W13=0 disables).
 fn fuse_w13_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("TIDELM_EXL3_FUSE_W13").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("TIDELM_EXL3_FUSE_W13").as_deref() == Ok("1"))
 }
 
 /// Adaptive split-K for routed EXL3 decode:

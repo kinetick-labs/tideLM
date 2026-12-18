@@ -1,0 +1,22 @@
+# systemd USER unit: NemoChonk-Nano-95B EXL3 on tideLM (Rust engine), 1M context, 6 sessions, Vision + MTP.
+# Install: cp deploy/prod/nemochonk-tidelm.service ~/.config/systemd/user/ && systemctl --user daemon-reload
+# Start:   systemctl --user enable --now nemochonk-tidelm.service
+[Unit]
+Description=NemoChonk-Nano-95B EXL3 on tideLM (1M context, 6 sessions, Pixtral Vision, MTP k=3), OpenAI API on :8083
+After=docker.service
+Wants=docker.service
+Conflicts=glm53-tidelm.service glm53-tensorfold.service qwen38-flash-next-tensorfold.service
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/tidelm-prod/nemochonk-tidelm.env
+ExecStartPre=-/usr/bin/docker rm -f glm53-prod tidelm-rank0
+ExecStart=/bin/bash -c 'cd "$TIDELM_PROD_REPO" && scripts/tide.sh start %h/.config/tidelm-prod/nemochonk-tidelm.env && exec /usr/bin/docker logs -f tidelm-rank0'
+ExecStop=/bin/bash -c 'cd "$TIDELM_PROD_REPO" && scripts/tide.sh stop %h/.config/tidelm-prod/nemochonk-tidelm.env'
+Restart=on-failure
+RestartSec=30
+TimeoutStartSec=900
+TimeoutStopSec=120
+
+[Install]
+WantedBy=default.target

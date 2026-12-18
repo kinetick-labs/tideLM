@@ -532,16 +532,22 @@ __global__ void __launch_bounds__(256) nc_layernorm_kernel(
     }
 }
 
+__device__ __forceinline__ int64_t kv_phys_pos(int j, const int32_t* __restrict__ page_table) {
+    return page_table ? ((int64_t)page_table[j >> 8] * 256 + (j & 255)) : (int64_t)j;
+}
+
 __global__ void __launch_bounds__(128) nc_dsa_write_k_fp8_kernel(
     const __nv_bfloat16* __restrict__ k_in,
     uint8_t* __restrict__ k_cache,
     float* __restrict__ ks_cache,
+    const int32_t* __restrict__ page_table,
     int start_pos, const int32_t* __restrict__ pos_dev, int M
 ) {
     const int m = (int)blockIdx.x;
     const int tid = (int)threadIdx.x;
     if (m >= M) return;
     const int sp = pos_dev ? *pos_dev : start_pos;
+    const int64_t phys = kv_phys_pos(sp + m, page_table);
     __shared__ float sh_max[4];
 
     const float v = b2f(k_in[(int64_t)m * 128 + tid]);
@@ -557,11 +563,11 @@ __global__ void __launch_bounds__(128) nc_dsa_write_k_fp8_kernel(
         float mant = frexpf(raw_s, &exp_i);
         float s = (mant > 0.5f) ? ldexpf(1.0f, exp_i) : ldexpf(1.0f, exp_i - 1);
         sh_max[0] = s;
-        ks_cache[sp + m] = s;
+        ks_cache[phys] = s;
     }
     __syncthreads();
     __nv_fp8_e4m3 q = __nv_fp8_e4m3(v / sh_max[0]);
-    k_cache[(int64_t)(sp + m) * 128 + tid] = *reinterpret_cast<uint8_t*>(&q);
+    k_cache[phys * 128 + tid] = *reinterpret_cast<uint8_t*>(&q);
 }
 
 __global__ void __launch_bounds__(128) nc_dsa_scores_kernel(
@@ -569,6 +575,7 @@ __global__ void __launch_bounds__(128) nc_dsa_scores_kernel(
     const __nv_bfloat16* __restrict__ w,
     const uint8_t* __restrict__ k_cache,
     const float* __restrict__ ks_cache,
+    const int32_t* __restrict__ page_table,
     float* __restrict__ scores_out,
     int start_pos, const int32_t* __restrict__ pos_dev, int max_kv
 ) {
@@ -582,8 +589,9 @@ __global__ void __launch_bounds__(128) nc_dsa_scores_kernel(
         return;
     }
 
-    const float ks = ks_cache[j];
-    const uint8_t* kr = k_cache + (int64_t)j * 128;
+    const int64_t phys = kv_phys_pos(j, page_table);
+    const float ks = ks_cache[phys];
+    const uint8_t* kr = k_cache + phys * 128;
     const __nv_bfloat16* qr = q + (int64_t)m * 512;
     const __nv_bfloat16* wr = w + (int64_t)m * 4;
 
@@ -629,6 +637,7 @@ __global__ void __launch_bounds__(128) nc_smqa_write_kv_fp8_kernel(
     uint8_t* __restrict__ v_cache,
     float* __restrict__ ks_cache,
     float* __restrict__ vs_cache,
+    const int32_t* __restrict__ page_table,
     int start_pos, const int32_t* __restrict__ pos_dev, int M
 ) {
     const int m = (int)blockIdx.x;
@@ -636,6 +645,7 @@ __global__ void __launch_bounds__(128) nc_smqa_write_kv_fp8_kernel(
     const int tid = (int)threadIdx.x;
     if (m >= M) return;
     const int sp = pos_dev ? *pos_dev : start_pos;
+    const int64_t phys = kv_phys_pos(sp + m, page_table);
     __shared__ float sh_k[4], sh_v[4];
 
     const int col = g * 128 + tid;
@@ -655,13 +665,13 @@ __global__ void __launch_bounds__(128) nc_smqa_write_kv_fp8_kernel(
         float sk = fmaxf(mk / 448.0f, 1e-12f);
         float sv = fmaxf(mv / 448.0f, 1e-12f);
         sh_k[0] = sk; sh_v[0] = sv;
-        ks_cache[(int64_t)(sp + m) * 2 + g] = sk;
-        vs_cache[(int64_t)(sp + m) * 2 + g] = sv;
+        ks_cache[phys * 2 + g] = sk;
+        vs_cache[phys * 2 + g] = sv;
     }
     __syncthreads();
     __nv_fp8_e4m3 qk = __nv_fp8_e4m3(kv / sh_k[0]);
     __nv_fp8_e4m3 qv = __nv_fp8_e4m3(vv / sh_v[0]);
-    const int64_t dst = (int64_t)(sp + m) * 256 + col;
+    const int64_t dst = phys * 256 + col;
     k_cache[dst] = *reinterpret_cast<uint8_t*>(&qk);
     v_cache[dst] = *reinterpret_cast<uint8_t*>(&qv);
 }
@@ -673,6 +683,7 @@ __global__ void __launch_bounds__(256) nc_smqa_attn_kernel(
     const float* __restrict__ ks_cache,
     const float* __restrict__ vs_cache,
     const int32_t* __restrict__ topk_idx,
+    const int32_t* __restrict__ page_table,
     __nv_bfloat16* __restrict__ out,
     int start_pos, const int32_t* __restrict__ pos_dev, int H, int topk, int fp8, float scale
 ) {
@@ -699,16 +710,17 @@ __global__ void __launch_bounds__(256) nc_smqa_attn_kernel(
     for (int step = 0; step < n_steps; ++step) {
         const int j = (topk_idx == nullptr) ? step : topk_idx[(int64_t)m * topk + step];
         if (j < 0 || j > pos) continue;
+        const int64_t phys = kv_phys_pos(j, page_table);
         float kv, vv;
         if (fp8) {
             __nv_fp8_e4m3 qk_e, qv_e;
-            *reinterpret_cast<uint8_t*>(&qk_e) = kc_u8[(int64_t)j * 256 + d];
-            *reinterpret_cast<uint8_t*>(&qv_e) = vc_u8[(int64_t)j * 256 + d];
-            kv = (float)qk_e * ks_cache[(int64_t)j * 2 + g];
-            vv = (float)qv_e * vs_cache[(int64_t)j * 2 + g];
+            *reinterpret_cast<uint8_t*>(&qk_e) = kc_u8[phys * 256 + d];
+            *reinterpret_cast<uint8_t*>(&qv_e) = vc_u8[phys * 256 + d];
+            kv = (float)qk_e * ks_cache[phys * 2 + g];
+            vv = (float)qv_e * vs_cache[phys * 2 + g];
         } else {
-            kv = b2f(kc_bf[(int64_t)j * 256 + d]);
-            vv = b2f(vc_bf[(int64_t)j * 256 + d]);
+            kv = b2f(kc_bf[phys * 256 + d]);
+            vv = b2f(vc_bf[phys * 256 + d]);
         }
         const float dot = block_sum_256(qv * kv, sh_sum);
         const float new_max = fmaxf(m_max, dot);
@@ -1143,6 +1155,7 @@ __global__ void __launch_bounds__(256) nc_smqa_attn_flash_kernel(
     const float* __restrict__ ks_cache,
     const float* __restrict__ vs_cache,
     const int32_t* __restrict__ topk_idx,
+    const int32_t* __restrict__ page_table,
     __nv_bfloat16* __restrict__ out,
     float* __restrict__ split_o,
     float* __restrict__ split_m,
@@ -1215,7 +1228,7 @@ __global__ void __launch_bounds__(256) nc_smqa_attn_flash_kernel(
         if (tid < 32) {
             if (tid < t_len) {
                 const int j = (topk_idx == nullptr) ? (t0 + tid) : topk_idx[(int64_t)m * topk + t0 + tid];
-                sh_idx[tid] = (j >= 0 && j <= pos) ? j : -1;
+                sh_idx[tid] = (j >= 0 && j <= pos) ? (int32_t)kv_phys_pos(j, page_table) : -1;
             } else {
                 sh_idx[tid] = -1;
             }
@@ -1817,20 +1830,22 @@ int nc_layernorm_bf16(void* stream, const void* x, const void* w, const void* b,
     NC_RET;
 }
 
-int nc_dsa_write_k_fp8(void* stream, const void* k_in, void* k_cache, void* ks_cache, int start_pos, const void* pos_dev, int M) {
+int nc_dsa_write_k_fp8(void* stream, const void* k_in, void* k_cache, void* ks_cache, const void* page_table, int start_pos, const void* pos_dev, int M) {
     if (M <= 0) return 0;
     nc_launch(nc_dsa_write_k_fp8_kernel, dim3((unsigned)M), dim3(128), 0, NC_ST,
               static_cast<const __nv_bfloat16*>(k_in), static_cast<uint8_t*>(k_cache),
-              static_cast<float*>(ks_cache), start_pos, static_cast<const int32_t*>(pos_dev), M);
+              static_cast<float*>(ks_cache), static_cast<const int32_t*>(page_table),
+              start_pos, static_cast<const int32_t*>(pos_dev), M);
     NC_RET;
 }
 
-int nc_dsa_scores_f32(void* stream, const void* q, const void* w, const void* k_cache, const void* ks_cache, void* scores_out, int M, int start_pos, const void* pos_dev, int max_kv) {
+int nc_dsa_scores_f32(void* stream, const void* q, const void* w, const void* k_cache, const void* ks_cache, const void* page_table, void* scores_out, int M, int start_pos, const void* pos_dev, int max_kv) {
     if (M <= 0 || max_kv <= 0) return 0;
     nc_launch(nc_dsa_scores_kernel, dim3((unsigned)M, (unsigned)((max_kv + 127) / 128)), dim3(128), 0, NC_ST,
               static_cast<const __nv_bfloat16*>(q), static_cast<const __nv_bfloat16*>(w),
               static_cast<const uint8_t*>(k_cache), static_cast<const float*>(ks_cache),
-              static_cast<float*>(scores_out), start_pos, static_cast<const int32_t*>(pos_dev), max_kv);
+              static_cast<const int32_t*>(page_table), static_cast<float*>(scores_out),
+              start_pos, static_cast<const int32_t*>(pos_dev), max_kv);
     NC_RET;
 }
 
@@ -1851,24 +1866,26 @@ int nc_smqa_write_kv_bf16(void* stream, const void* k, const void* v, void* k_ca
     NC_RET;
 }
 
-int nc_smqa_write_kv_fp8(void* stream, const void* k, const void* v, void* k_cache, void* v_cache, void* ks_cache, void* vs_cache, int start_pos, const void* pos_dev, int M) {
+int nc_smqa_write_kv_fp8(void* stream, const void* k, const void* v, void* k_cache, void* v_cache, void* ks_cache, void* vs_cache, const void* page_table, int start_pos, const void* pos_dev, int M) {
     if (M <= 0) return 0;
     nc_launch(nc_smqa_write_kv_fp8_kernel, dim3((unsigned)M, 2), dim3(128), 0, NC_ST,
               static_cast<const __nv_bfloat16*>(k), static_cast<const __nv_bfloat16*>(v),
               static_cast<uint8_t*>(k_cache), static_cast<uint8_t*>(v_cache),
               static_cast<float*>(ks_cache), static_cast<float*>(vs_cache),
+              static_cast<const int32_t*>(page_table),
               start_pos, static_cast<const int32_t*>(pos_dev), M);
     NC_RET;
 }
 
-int nc_smqa_attn_bf16(void* stream, const void* q, const void* k_cache, const void* v_cache, const void* ks_cache, const void* vs_cache, const void* topk_idx, void* out, int M, int start_pos, const void* pos_dev, int H, int topk, int fp8, float scale) {
+int nc_smqa_attn_bf16(void* stream, const void* q, const void* k_cache, const void* v_cache, const void* ks_cache, const void* vs_cache, const void* topk_idx, const void* page_table, void* out, int M, int start_pos, const void* pos_dev, int H, int topk, int fp8, float scale) {
     if (M <= 0) return 0;
     if (H == 16 && fp8) {
         nc_launch(nc_smqa_attn_flash_kernel, dim3((unsigned)M, 1), dim3(256), 0, NC_ST,
                   static_cast<const __nv_bfloat16*>(q),
                   static_cast<const uint8_t*>(k_cache), static_cast<const uint8_t*>(v_cache),
                   static_cast<const float*>(ks_cache), static_cast<const float*>(vs_cache),
-                  static_cast<const int32_t*>(topk_idx), static_cast<__nv_bfloat16*>(out),
+                  static_cast<const int32_t*>(topk_idx), static_cast<const int32_t*>(page_table),
+                  static_cast<__nv_bfloat16*>(out),
                   nullptr, nullptr, nullptr,
                   start_pos, static_cast<const int32_t*>(pos_dev), topk, 1, scale);
         NC_RET;
@@ -1876,18 +1893,20 @@ int nc_smqa_attn_bf16(void* stream, const void* q, const void* k_cache, const vo
     nc_launch(nc_smqa_attn_kernel, dim3((unsigned)M, (unsigned)H), dim3(256), 0, NC_ST,
               static_cast<const __nv_bfloat16*>(q), k_cache, v_cache,
               static_cast<const float*>(ks_cache), static_cast<const float*>(vs_cache),
-              static_cast<const int32_t*>(topk_idx), static_cast<__nv_bfloat16*>(out),
+              static_cast<const int32_t*>(topk_idx), static_cast<const int32_t*>(page_table),
+              static_cast<__nv_bfloat16*>(out),
               start_pos, static_cast<const int32_t*>(pos_dev), H, topk, fp8, scale);
     NC_RET;
 }
 
-int nc_smqa_attn_splitkv_bf16(void* stream, const void* q, const void* k_cache, const void* v_cache, const void* ks_cache, const void* vs_cache, const void* topk_idx, void* out, void* split_o, void* split_m, void* split_l, int M, int start_pos, const void* pos_dev, int topk, int num_splits, float scale) {
+int nc_smqa_attn_splitkv_bf16(void* stream, const void* q, const void* k_cache, const void* v_cache, const void* ks_cache, const void* vs_cache, const void* topk_idx, const void* page_table, void* out, void* split_o, void* split_m, void* split_l, int M, int start_pos, const void* pos_dev, int topk, int num_splits, float scale) {
     if (M <= 0 || num_splits <= 0) return 0;
     nc_launch(nc_smqa_attn_flash_kernel, dim3((unsigned)M, (unsigned)num_splits), dim3(256), 0, NC_ST,
               static_cast<const __nv_bfloat16*>(q),
               static_cast<const uint8_t*>(k_cache), static_cast<const uint8_t*>(v_cache),
               static_cast<const float*>(ks_cache), static_cast<const float*>(vs_cache),
-              static_cast<const int32_t*>(topk_idx), static_cast<__nv_bfloat16*>(out),
+              static_cast<const int32_t*>(topk_idx), static_cast<const int32_t*>(page_table),
+              static_cast<__nv_bfloat16*>(out),
               static_cast<float*>(split_o), static_cast<float*>(split_m), static_cast<float*>(split_l),
               start_pos, static_cast<const int32_t*>(pos_dev), topk, num_splits, scale);
     if (num_splits > 1) {
@@ -2071,5 +2090,204 @@ extern "C" int nc_mtp_chain_step(
         (const int32_t*)draft_id, (int32_t*)mtp_tok, (int32_t*)verify_tokens,
         (int32_t*)mtp_pos_dev, (const __nv_bfloat16*)mtp_h_out, (__nv_bfloat16*)mtp_h_in,
         step_idx, copy_h, H);
+    return (int)cudaGetLastError();
+}
+
+
+// =============================================================================
+// Pixtral Vision Encoder Kernels (Mistral 5 / NemoChonk)
+// =============================================================================
+
+__global__ void __launch_bounds__(256) nc_vision_rope2d_kernel(
+    __nv_bfloat16* __restrict__ q,
+    __nv_bfloat16* __restrict__ k,
+    int h_grid,
+    int w_grid,
+    int num_heads,
+    int head_dim,
+    float rope_theta
+) {
+    const int tok = (int)blockIdx.x;
+    const int head = (int)blockIdx.y;
+    const int tid = (int)threadIdx.x;
+    const int half = head_dim >> 1;
+    const int quarter = half >> 1;
+    if (tid >= half) return;
+
+    const int r = tok / w_grid;
+    const int c = tok % w_grid;
+    float angle;
+    if (tid < quarter) {
+        const float exp_f = (float)(4 * tid) / (float)head_dim;
+        angle = (float)r / powf(rope_theta, exp_f);
+    } else {
+        const int kw = tid - quarter;
+        const float exp_f = (float)(4 * kw + 2) / (float)head_dim;
+        angle = (float)c / powf(rope_theta, exp_f);
+    }
+    float sv, cv;
+    sincosf(angle, &sv, &cv);
+
+    const int64_t base = ((int64_t)tok * num_heads + head) * head_dim + 2 * tid;
+    const float q0 = b2f(q[base]);
+    const float q1 = b2f(q[base + 1]);
+    q[base]     = f2b(q0 * cv - q1 * sv);
+    q[base + 1] = f2b(q1 * cv + q0 * sv);
+
+    const float k0 = b2f(k[base]);
+    const float k1 = b2f(k[base + 1]);
+    k[base]     = f2b(k0 * cv - k1 * sv);
+    k[base + 1] = f2b(k1 * cv + k0 * sv);
+}
+
+__global__ void __launch_bounds__(128) nc_vision_attn_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v,
+    __nv_bfloat16* __restrict__ out,
+    int N,
+    int H,
+    float scale
+) {
+    const int qi = (int)blockIdx.x;
+    const int h = (int)blockIdx.y;
+    const int d = (int)threadIdx.x;
+    const int warp = d >> 5;
+    const int lane = d & 31;
+    __shared__ float sh_w[4];
+
+    const int64_t stride = (int64_t)H * 128;
+    const float qv = b2f(q[(int64_t)qi * stride + h * 128 + d]) * scale;
+
+    float m_max = -FLT_MAX;
+    float l_sum = 0.0f;
+    float acc = 0.0f;
+
+    const __nv_bfloat16* k_h = k + h * 128 + d;
+    const __nv_bfloat16* v_h = v + h * 128 + d;
+
+    for (int j = 0; j < N; ++j) {
+        const float kv = b2f(k_h[(int64_t)j * stride]);
+        float prod = qv * kv;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) prod += __shfl_xor_sync(0xffffffffu, prod, o);
+        if (lane == 0) sh_w[warp] = prod;
+        __syncthreads();
+        const float dot = sh_w[0] + sh_w[1] + sh_w[2] + sh_w[3];
+        __syncthreads();
+
+        const float new_max = fmaxf(m_max, dot);
+        const float alpha = (m_max == -FLT_MAX) ? 0.0f : expf(m_max - new_max);
+        const float p = expf(dot - new_max);
+        const float vv = b2f(v_h[(int64_t)j * stride]);
+        acc = acc * alpha + p * vv;
+        l_sum = l_sum * alpha + p;
+        m_max = new_max;
+    }
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    out[(int64_t)qi * stride + h * 128 + d] = f2b(acc * inv_l);
+}
+
+__global__ void nc_vision_swiglu_kernel(
+    const __nv_bfloat16* __restrict__ gate,
+    const __nv_bfloat16* __restrict__ up,
+    __nv_bfloat16* __restrict__ out,
+    int64_t n
+) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float g = b2f(gate[i]);
+    const float silu = g / (1.0f + expf(-g));
+    out[i] = f2b(silu * b2f(up[i]));
+}
+
+__global__ void nc_vision_patch_merge_kernel(
+    const __nv_bfloat16* __restrict__ inp,
+    __nv_bfloat16* __restrict__ out,
+    int h_grid,
+    int w_grid,
+    int d
+) {
+    const int mh = h_grid >> 1;
+    const int mw = w_grid >> 1;
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = (int64_t)mh * mw * d * 4;
+    if (idx >= total) return;
+
+    const int feat = (int)(idx % (d * 4));
+    const int blk = (int)(idx / (d * 4));
+    const int bh = blk / mw;
+    const int bw = blk % mw;
+    const int c = feat >> 2;
+    const int sub = feat & 3;
+    const int dy = sub >> 1;
+    const int dx = sub & 1;
+
+    const int r = bh * 2 + dy;
+    const int col = bw * 2 + dx;
+    out[idx] = inp[(int64_t)(r * w_grid + col) * d + c];
+}
+
+__global__ void nc_vision_gelu_tanh_kernel(__nv_bfloat16* __restrict__ x, int64_t n) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float v = b2f(x[i]);
+    constexpr float K = 0.7978845608028654f;
+    const float t = tanhf(K * (v + 0.044715f * v * v * v));
+    x[i] = f2b(0.5f * v * (1.0f + t));
+}
+
+__global__ void nc_add_residual_kernel(__nv_bfloat16* __restrict__ dst, const __nv_bfloat16* __restrict__ src, int64_t n) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    dst[i] = f2b(b2f(dst[i]) + b2f(src[i]));
+}
+
+extern "C" int nc_vision_rope2d_bf16(void* stream, void* q, void* k, int h_grid, int w_grid, int num_heads, int head_dim, float rope_theta) {
+    const int n = h_grid * w_grid;
+    if (n <= 0) return 0;
+    nc_vision_rope2d_kernel<<<dim3((unsigned)n, (unsigned)num_heads), dim3((unsigned)(head_dim / 2)), 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<__nv_bfloat16*>(q), static_cast<__nv_bfloat16*>(k),
+        h_grid, w_grid, num_heads, head_dim, rope_theta);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int nc_vision_attn_bf16(void* stream, const void* q, const void* k, const void* v, void* out, int N, int H, float scale) {
+    if (N <= 0) return 0;
+    nc_vision_attn_kernel<<<dim3((unsigned)N, (unsigned)H), dim3(128), 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __nv_bfloat16*>(q), static_cast<const __nv_bfloat16*>(k),
+        static_cast<const __nv_bfloat16*>(v), static_cast<__nv_bfloat16*>(out),
+        N, H, scale);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int nc_vision_swiglu_bf16(void* stream, const void* gate, const void* up, void* out, int64_t n) {
+    if (n <= 0) return 0;
+    nc_vision_swiglu_kernel<<<dim3((unsigned)((n + 255) / 256)), dim3(256), 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __nv_bfloat16*>(gate), static_cast<const __nv_bfloat16*>(up),
+        static_cast<__nv_bfloat16*>(out), n);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int nc_vision_patch_merge_bf16(void* stream, const void* inp, void* out, int h_grid, int w_grid, int d) {
+    const int64_t total = (int64_t)(h_grid >> 1) * (w_grid >> 1) * d * 4;
+    if (total <= 0) return 0;
+    nc_vision_patch_merge_kernel<<<dim3((unsigned)((total + 255) / 256)), dim3(256), 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __nv_bfloat16*>(inp), static_cast<__nv_bfloat16*>(out),
+        h_grid, w_grid, d);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int nc_vision_gelu_tanh_bf16(void* stream, void* x, int64_t n) {
+    if (n <= 0) return 0;
+    nc_vision_gelu_tanh_kernel<<<dim3((unsigned)((n + 255) / 256)), dim3(256), 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<__nv_bfloat16*>(x), n);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int nc_add_residual_bf16(void* stream, void* dst, const void* src, int64_t n) {
+    if (n <= 0) return 0;
+    nc_add_residual_kernel<<<dim3((unsigned)((n + 255) / 256)), dim3(256), 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<__nv_bfloat16*>(dst), static_cast<const __nv_bfloat16*>(src), n);
     return (int)cudaGetLastError();
 }

@@ -18,13 +18,13 @@ extern "C" {
     pub fn nc_gdp_recurrence_bf16(stream: CudaStream, y: *const c_void, ldy: i64, g: *const c_void, beta: *const c_void, s: *mut c_void, out: *mut c_void, t: c_int, h: c_int, dv: c_int, k_h: c_int, q_dim: c_int, k_dim: c_int) -> c_int;
     pub fn nc_gdp_gate_rmsnorm_bf16(stream: CudaStream, o: *const c_void, z: *const c_void, ldz: i64, w: *const c_void, out: *mut c_void, m: c_int, d: c_int, g: c_int, eps: f32) -> c_int;
     pub fn nc_layernorm_bf16(stream: CudaStream, x: *const c_void, w: *const c_void, b: *const c_void, out: *mut c_void, m: c_int, d: c_int, eps: f32) -> c_int;
-    pub fn nc_dsa_write_k_fp8(stream: CudaStream, k_in: *const c_void, k_cache: *mut c_void, ks_cache: *mut c_void, start_pos: c_int, pos_dev: *const c_void, m: c_int) -> c_int;
-    pub fn nc_dsa_scores_f32(stream: CudaStream, q: *const c_void, w: *const c_void, k_cache: *const c_void, ks_cache: *const c_void, scores_out: *mut c_void, m: c_int, start_pos: c_int, pos_dev: *const c_void, max_kv: c_int) -> c_int;
+    pub fn nc_dsa_write_k_fp8(stream: CudaStream, k_in: *const c_void, k_cache: *mut c_void, ks_cache: *mut c_void, page_table: *const c_void, start_pos: c_int, pos_dev: *const c_void, m: c_int) -> c_int;
+    pub fn nc_dsa_scores_f32(stream: CudaStream, q: *const c_void, w: *const c_void, k_cache: *const c_void, ks_cache: *const c_void, page_table: *const c_void, scores_out: *mut c_void, m: c_int, start_pos: c_int, pos_dev: *const c_void, max_kv: c_int) -> c_int;
     pub fn nc_dsa_topk_select_f32(stream: CudaStream, scores: *const c_void, ld_scores: i64, m: c_int, start_pos: c_int, pos_dev: *const c_void, k: c_int, out_idx: *mut c_void) -> c_int;
     pub fn nc_smqa_write_kv_bf16(stream: CudaStream, k: *const c_void, v: *const c_void, k_cache: *mut c_void, v_cache: *mut c_void, start_pos: c_int, m: c_int) -> c_int;
-    pub fn nc_smqa_write_kv_fp8(stream: CudaStream, k: *const c_void, v: *const c_void, k_cache: *mut c_void, v_cache: *mut c_void, ks_cache: *mut c_void, vs_cache: *mut c_void, start_pos: c_int, pos_dev: *const c_void, m: c_int) -> c_int;
-    pub fn nc_smqa_attn_bf16(stream: CudaStream, q: *const c_void, k_cache: *const c_void, v_cache: *const c_void, ks_cache: *const c_void, vs_cache: *const c_void, topk_idx: *const c_void, out: *mut c_void, m: c_int, start_pos: c_int, pos_dev: *const c_void, h: c_int, topk: c_int, fp8: c_int, scale: f32) -> c_int;
-    pub fn nc_smqa_attn_splitkv_bf16(stream: CudaStream, q: *const c_void, k_cache: *const c_void, v_cache: *const c_void, ks_cache: *const c_void, vs_cache: *const c_void, topk_idx: *const c_void, out: *mut c_void, split_o: *mut c_void, split_m: *mut c_void, split_l: *mut c_void, m: c_int, start_pos: c_int, pos_dev: *const c_void, topk: c_int, num_splits: c_int, scale: f32) -> c_int;
+    pub fn nc_smqa_write_kv_fp8(stream: CudaStream, k: *const c_void, v: *const c_void, k_cache: *mut c_void, v_cache: *mut c_void, ks_cache: *mut c_void, vs_cache: *mut c_void, page_table: *const c_void, start_pos: c_int, pos_dev: *const c_void, m: c_int) -> c_int;
+    pub fn nc_smqa_attn_bf16(stream: CudaStream, q: *const c_void, k_cache: *const c_void, v_cache: *const c_void, ks_cache: *const c_void, vs_cache: *const c_void, topk_idx: *const c_void, page_table: *const c_void, out: *mut c_void, m: c_int, start_pos: c_int, pos_dev: *const c_void, h: c_int, topk: c_int, fp8: c_int, scale: f32) -> c_int;
+    pub fn nc_smqa_attn_splitkv_bf16(stream: CudaStream, q: *const c_void, k_cache: *const c_void, v_cache: *const c_void, ks_cache: *const c_void, vs_cache: *const c_void, topk_idx: *const c_void, page_table: *const c_void, out: *mut c_void, split_o: *mut c_void, split_m: *mut c_void, split_l: *mut c_void, m: c_int, start_pos: c_int, pos_dev: *const c_void, topk: c_int, num_splits: c_int, scale: f32) -> c_int;
     pub fn nc_gdp_conv1d_silu_snap_bf16(stream: CudaStream, x: *const c_void, ldx: i64, w: *const c_void, state: *mut c_void, y: *mut c_void, state_snaps: *mut c_void, snap_stride: i64, t: c_int, c: c_int) -> c_int;
     pub fn nc_gdp_recurrence_snap_bf16(stream: CudaStream, y: *const c_void, ldy: i64, g: *const c_void, beta: *const c_void, s: *mut c_void, out: *mut c_void, s_snaps: *mut c_void, snap_stride: i64, t: c_int, h: c_int, dv: c_int, k_h: c_int, q_dim: c_int, k_dim: c_int) -> c_int;
     pub fn nc_mtp_concat_norm_bf16(stream: CudaStream, embed_table: *const c_void, token_ids: *const c_void, h_in: *const c_void, norm_e: *const c_void, norm_h: *const c_void, out_2h: *mut c_void, m: c_int, h: c_int, eps: f32) -> c_int;
@@ -60,4 +60,10 @@ extern "C" {
         copy_h: c_int,
         H: c_int,
     ) -> c_int;
+    pub fn nc_vision_rope2d_bf16(stream: CudaStream, q: *mut c_void, k: *mut c_void, h_grid: c_int, w_grid: c_int, num_heads: c_int, head_dim: c_int, rope_theta: f32) -> c_int;
+    pub fn nc_vision_attn_bf16(stream: CudaStream, q: *const c_void, k: *const c_void, v: *const c_void, out: *mut c_void, n: c_int, h: c_int, scale: f32) -> c_int;
+    pub fn nc_vision_swiglu_bf16(stream: CudaStream, gate: *const c_void, up: *const c_void, out: *mut c_void, n: i64) -> c_int;
+    pub fn nc_vision_patch_merge_bf16(stream: CudaStream, inp: *const c_void, out: *mut c_void, h_grid: c_int, w_grid: c_int, d: c_int) -> c_int;
+    pub fn nc_vision_gelu_tanh_bf16(stream: CudaStream, x: *mut c_void, n: i64) -> c_int;
+    pub fn nc_add_residual_bf16(stream: CudaStream, dst: *mut c_void, src: *const c_void, n: i64) -> c_int;
 }

@@ -27,12 +27,14 @@ f=${1:-}
 [[ -n "$f" ]] || err "usage: scripts/tide-up.sh ENV_FILE   (e.g. .env.glm53-exl3; see configs/)"
 [[ -f "$f" ]] || { [[ -f "$ROOT/$f" ]] && f="$ROOT/$f"; } || err "no env file $f"
 f="$(cd "$(dirname "$f")" && pwd)/$(basename "$f")"
-if grep -qE '^[[:space:]]*GLM_MODEL_DIR=' "$f"; then
+if grep -qE '^[[:space:]]*NEMOCHONK_MODEL_DIR=' "$f"; then
+    model=nemochonk
+elif grep -qE '^[[:space:]]*GLM_MODEL_DIR=' "$f"; then
     model=glm
 elif grep -qE '^[[:space:]]*MODEL_DIR=' "$f"; then
     model=ds41
 else
-    err "$f sets neither GLM_MODEL_DIR (GLM-5.3) nor MODEL_DIR (DeepSeek V4.1)"
+    err "$f sets neither NEMOCHONK_MODEL_DIR, GLM_MODEL_DIR nor MODEL_DIR"
 fi
 # the environment's TIDE_ENGINE, else the profile's last TIDE_ENGINE= line, else rust
 asked=${TIDE_ENGINE:-$(sed -nE 's/^[[:space:]]*TIDE_ENGINE=["'"'"']?([A-Za-z0-9_]+).*/\1/p' "$f" | tail -1)}
@@ -44,6 +46,8 @@ if [[ $tide_engine == rust ]] && ! why=$("$ROOT/scripts/rust-up.sh" --check "$f"
     tide_engine=python
 fi
 case $model/$tide_engine in
+    nemochonk/rust) engine=rust-nemochonk ;;
+    nemochonk/python) err "NemoChonk is served by the Rust engine only (TIDE_ENGINE=rust)" ;;
     glm/rust) engine=rust-glm ;;
     glm/python) engine=glm ;;
     ds41/rust) engine=rust ;;
@@ -57,7 +61,7 @@ claude_cfg="$ROOT/results/claude-code.json"
 rm -f "$claude_cfg"
 if [[ $engine == glm ]]; then
     GLM_ENV_FILE="$f" "$ROOT/scripts/glm-up.sh"
-elif [[ $engine == rust || $engine == rust-glm ]]; then
+elif [[ $engine == rust || $engine == rust-glm || $engine == rust-nemochonk ]]; then
     "$ROOT/scripts/rust-up.sh" "$f"
 else
     TIDE_ENV_FILE="$f" "$ROOT/scripts/dual-up.sh"

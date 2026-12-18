@@ -22,7 +22,7 @@ fn read_tensor_bytes(shard: &Shard, name: &str) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn upload_bf16(shard: &Shard, name: &str) -> Result<DeviceBuffer<u16>> {
+pub(crate) fn upload_bf16(shard: &Shard, name: &str) -> Result<DeviceBuffer<u16>> {
     let bytes = read_tensor_bytes(shard, name)?;
     if bytes.len() % 2 != 0 {
         return Err(format!("{name}: odd byte length {}", bytes.len()).into());

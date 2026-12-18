@@ -14,12 +14,14 @@ use tidelm_kernels::glm::{glm_count_live, glm_member_codes};
 use tidelm_kernels::nemochonk::*;
 
 use crate::config::{MixerKind, NemoChonkConfig};
-use crate::state::{NemoChonkState, MAX_MTP_SNAPS};
+use crate::state::{KvPool, MtpSnaps, SessionState, MAX_MTP_SNAPS};
+use crate::vision::PixtralVisionWeights;
 use crate::weights::{Bf16Linear, Exl3Linear, Exl3Relu2Bank, FfnWeights, MixerWeights, MtpWeights, NemoChonkWeights};
 use crate::{ck, Result};
 
 const EXL3_DECODE_MAX_M: usize = 16;
 const DSA_GRAPH_BUCKET: usize = 2048;
+const DSA_SCORE_ROWS: usize = 16;
 const SMQA_DECODE_SPLITS: usize = 16;
 
 pub fn configure_kernels(pdl: bool, evict_first: bool) {
@@ -151,7 +153,7 @@ struct Scratch {
 }
 
 impl Scratch {
-    fn new(cfg: &NemoChonkConfig, max_m: usize, max_seq: usize) -> Result<Self> {
+    fn new(cfg: &NemoChonkConfig, max_m: usize, max_seq: usize, max_sessions: usize) -> Result<Self> {
         let h = cfg.hidden_size;
         let c = cfg.gdp_conv_channels();
         let gdp_out = cfg.gdp_out_dim();
@@ -169,7 +171,7 @@ impl Scratch {
         }
         let single_cnts: Vec<i32> = vec![1i32; EXL3_DECODE_MAX_M + 1];
         let dsa_scores_cap = ((max_seq.max(cfg.dsa_topk) + DSA_GRAPH_BUCKET - 1) / DSA_GRAPH_BUCKET) * DSA_GRAPH_BUCKET;
-        let max_verify = MAX_MTP_SNAPS + 1;
+        let max_verify = (MAX_MTP_SNAPS + 1).max(max_sessions).max(1);
         Ok(Self {
             max_m,
             tokens: DeviceBuffer::zeroed(max_m)?,
@@ -200,7 +202,7 @@ impl Scratch {
             dsa_k_raw: DeviceBuffer::zeroed(max_m * cfg.dsa_head_dim)?,
             dsa_k_norm: DeviceBuffer::zeroed(max_m * cfg.dsa_head_dim)?,
             dsa_w: DeviceBuffer::zeroed(max_m * cfg.dsa_n_heads)?,
-            dsa_scores: DeviceBuffer::zeroed(max_m * dsa_scores_cap)?,
+            dsa_scores: DeviceBuffer::zeroed(DSA_SCORE_ROWS * dsa_scores_cap)?,
             dsa_topk_idx: DeviceBuffer::zeroed(max_m * cfg.dsa_topk)?,
             moe_logits: DeviceBuffer::zeroed(max_m * cfg.moe_num_experts)?,
             moe_ids: DeviceBuffer::zeroed(max_p)?,
@@ -244,42 +246,114 @@ impl Scratch {
     }
 }
 
+/// Vision embedding overlay for prefill: at prompt token offset `token_offset`,
+/// replace `count` consecutive token embeddings with `embeds` (`[count, hidden_size]` BF16).
+pub struct VisionSpan<'a> {
+    pub token_offset: usize,
+    pub embed_offset: usize,
+    pub count: usize,
+    pub embeds: &'a DeviceBuffer<u16>,
+}
+
 pub struct NemoChonkEngine {
     pub cfg: NemoChonkConfig,
     pub weights: NemoChonkWeights,
-    pub state: NemoChonkState,
+    pub vision: Option<PixtralVisionWeights>,
+    pub kv_pool: KvPool,
+    pub sessions: Vec<SessionState>,
+    pub mtp_snaps: MtpSnaps,
     pub stream: Stream,
     pub use_cuda_graph: bool,
+    pub chunk_size: usize,
     scratch: Scratch,
-    decode_graph_full: Option<GraphExec>,
-    decode_graphs_dsa: HashMap<usize, GraphExec>,
-    fused_mtp_graphs: HashMap<(usize, usize), GraphExec>,
+    session_h_last: Vec<DeviceBuffer<u16>>,
+    decode_graph_full: HashMap<usize, GraphExec>,
+    decode_graphs_dsa: HashMap<(usize, usize), GraphExec>,
+    mtp_step_graphs_full: HashMap<(usize, usize), GraphExec>,
+    mtp_step_graphs_dsa: HashMap<(usize, usize, usize), GraphExec>,
 }
 
 impl NemoChonkEngine {
     pub fn new(cfg: NemoChonkConfig, weights: NemoChonkWeights, max_seq: usize, chunk_size: usize) -> Result<Self> {
+        Self::new_multi(cfg, weights, None, max_seq, max_seq, chunk_size, 1)
+    }
+
+    pub fn new_multi(
+        cfg: NemoChonkConfig,
+        weights: NemoChonkWeights,
+        vision: Option<PixtralVisionWeights>,
+        max_seq: usize,
+        kv_tokens: usize,
+        chunk_size: usize,
+        max_sessions: usize,
+    ) -> Result<Self> {
+        let max_sessions = max_sessions.max(1);
         let stream = Stream::new()?;
-        let state = NemoChonkState::new(&cfg, max_seq)?;
-        let scratch = Scratch::new(&cfg, chunk_size.max(16), max_seq)?;
+        let kv_pool = KvPool::new(&cfg, kv_tokens.max(256))?;
+        let mut sessions = Vec::with_capacity(max_sessions);
+        let mut session_h_last = Vec::with_capacity(max_sessions);
+        for _ in 0..max_sessions {
+            sessions.push(SessionState::new(&cfg, max_seq)?);
+            session_h_last.push(DeviceBuffer::zeroed(cfg.hidden_size)?);
+        }
+        let mtp_snaps = MtpSnaps::new(&cfg)?;
+        let scratch = Scratch::new(&cfg, chunk_size.max(16).max(max_sessions), max_seq, max_sessions)?;
         Ok(Self {
             cfg,
             weights,
-            state,
+            vision,
+            kv_pool,
+            sessions,
+            mtp_snaps,
             stream,
             use_cuda_graph: true,
+            chunk_size,
             scratch,
-            decode_graph_full: None,
+            session_h_last,
+            decode_graph_full: HashMap::new(),
             decode_graphs_dsa: HashMap::new(),
-            fused_mtp_graphs: HashMap::new(),
+            mtp_step_graphs_full: HashMap::new(),
+            mtp_step_graphs_dsa: HashMap::new(),
         })
     }
 
-    pub fn has_mtp(&self) -> bool {
-        self.weights.mtp.is_some()
+    pub fn has_mtp(&self) -> bool { self.weights.mtp.is_some() }
+    pub fn has_vision(&self) -> bool { self.vision.is_some() }
+    pub fn max_sessions(&self) -> usize { self.sessions.len() }
+    pub fn free_kv_tokens(&self) -> usize { self.kv_pool.free_tokens() }
+    pub fn session_pos(&self, slot: usize) -> usize { self.sessions[slot].pos }
+    pub fn session_mtp_ready(&self, slot: usize) -> bool {
+        self.weights.mtp.is_some() && self.sessions[slot].pos > 0 && self.sessions[slot].mtp_pos == self.sessions[slot].pos
+    }
+
+    pub fn alloc_session(&mut self) -> Option<usize> {
+        for (i, s) in self.sessions.iter_mut().enumerate() {
+            if !s.active {
+                s.active = true;
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    pub fn free_session(&mut self, slot: usize) -> Result<()> {
+        self.sessions[slot].reset(&mut self.kv_pool, &self.stream)?;
+        self.sessions[slot].active = false;
+        self.stream.synchronize()?;
+        Ok(())
+    }
+
+    pub fn encode_image(&self, vit_h: usize, vit_w: usize, patches_bf16: &[u16]) -> Result<DeviceBuffer<u16>> {
+        let Some(ref v) = self.vision else {
+            return Err("vision encoder is not loaded".into());
+        };
+        v.encode(&self.stream, vit_h, vit_w, patches_bf16)
     }
 
     pub fn reset(&mut self) -> Result<()> {
-        self.state.reset(&self.stream)
+        self.sessions[0].reset(&mut self.kv_pool, &self.stream)?;
+        self.stream.synchronize()?;
+        Ok(())
     }
 
     fn exl3_dense(&self, w: &Exl3Linear, x: *const c_void, ldx: usize, out: *mut c_void, ldy: usize, rows: usize, out_bf16: bool) -> Result<()> {
@@ -454,6 +528,7 @@ impl NemoChonkEngine {
     /// - `all_rows_lm_head`: run lm_head + argmax on ALL m rows into `verify_logits/ids/vals`.
     fn enqueue_forward_body(
         &self,
+        slot: usize,
         m: usize,
         start_pos: usize,
         pos_dev: *const c_void,
@@ -461,6 +536,7 @@ impl NemoChonkEngine {
         save_gdp_snaps: bool,
         all_rows_readout: bool,
         all_rows_lm_head: bool,
+        vision_overlays: &[(usize, *const c_void, usize)],
         mut prof: Option<&mut ProfileStats>,
     ) -> Result<()> {
         let st = self.stream.raw();
@@ -487,6 +563,17 @@ impl NemoChonkEngine {
 
         mark_start(&ev_a)?;
         ck(unsafe { nc_embed_gather_bf16(st, self.weights.embed.raw(), self.scratch.tokens.raw(), self.scratch.embed.raw(), m as i32, h as i32) }, "embed")?;
+        for &(row_off, src_ptr, count) in vision_overlays {
+            unsafe {
+                memcpy_async(
+                    self.scratch.embed.ptr_at(row_off * h),
+                    src_ptr,
+                    count * h * std::mem::size_of::<u16>(),
+                    MEMCPY_DEVICE_TO_DEVICE,
+                    &self.stream,
+                )?;
+            }
+        }
         ck(unsafe { nc_wide_begin_bf16(st, self.scratch.embed.raw(), self.scratch.r.raw(), m as i32, s, h as i32) }, "wide_begin")?;
         if let Some(p) = prof.as_deref_mut() { p.embed_wide_ms += mark_end(&ev_a, &ev_b)?; }
 
@@ -516,11 +603,12 @@ impl NemoChonkEngine {
                     if let Some(p) = prof.as_deref_mut() { p.gdp_proj_ms += mark_end(&ev_a, &ev_b)?; }
 
                     let gslot = spec.mixer_slot;
-                    let g_conv = self.state.gdp_conv_ptr(gslot);
-                    let g_s = self.state.gdp_s_ptr(gslot);
+                    let sess = &self.sessions[slot];
+                    let g_conv = sess.gdp_conv_ptr(gslot);
+                    let g_s = sess.gdp_s_ptr(gslot);
                     mark_start(&ev_a)?;
                     if save_gdp_snaps && m > 1 {
-                        ck(unsafe { nc_gdp_conv1d_silu_snap_bf16(st, self.scratch.gdp_qkv.raw(), c as i64, gdp.conv_weight.raw(), g_conv, self.scratch.gdp_y.raw(), self.state.gdp_conv_snap_base(gslot), self.state.gdp_conv_snap_stride(), m as i32, c as i32) }, "gdp_conv1d_snap")?;
+                        ck(unsafe { nc_gdp_conv1d_silu_snap_bf16(st, self.scratch.gdp_qkv.raw(), c as i64, gdp.conv_weight.raw(), g_conv, self.scratch.gdp_y.raw(), self.mtp_snaps.gdp_conv_snap_base(gslot), self.mtp_snaps.gdp_conv_snap_stride(), m as i32, c as i32) }, "gdp_conv1d_snap")?;
                     } else {
                         ck(unsafe { nc_gdp_conv1d_silu_bf16(st, self.scratch.gdp_qkv.raw(), c as i64, gdp.conv_weight.raw(), g_conv, self.scratch.gdp_y.raw(), m as i32, c as i32) }, "gdp_conv1d")?;
                     }
@@ -530,7 +618,7 @@ impl NemoChonkEngine {
 
                     mark_start(&ev_a)?;
                     if save_gdp_snaps && m > 1 {
-                        ck(unsafe { nc_gdp_recurrence_snap_bf16(st, self.scratch.gdp_y.raw(), c as i64, self.scratch.gdp_g.raw(), self.scratch.gdp_beta.raw(), g_s, self.scratch.gdp_o.raw(), self.state.gdp_s_snap_base(gslot), self.state.gdp_s_snap_stride(), m as i32, self.cfg.gdp_n_v_heads as i32, self.cfg.gdp_v_head_dim as i32, self.cfg.gdp_num_householder as i32, q_dim as i32, k_dim as i32) }, "gdp_recurrence_snap")?;
+                        ck(unsafe { nc_gdp_recurrence_snap_bf16(st, self.scratch.gdp_y.raw(), c as i64, self.scratch.gdp_g.raw(), self.scratch.gdp_beta.raw(), g_s, self.scratch.gdp_o.raw(), self.mtp_snaps.gdp_s_snap_base(gslot), self.mtp_snaps.gdp_s_snap_stride(), m as i32, self.cfg.gdp_n_v_heads as i32, self.cfg.gdp_v_head_dim as i32, self.cfg.gdp_num_householder as i32, q_dim as i32, k_dim as i32) }, "gdp_recurrence_snap")?;
                     } else {
                         ck(unsafe { nc_gdp_recurrence_bf16(st, self.scratch.gdp_y.raw(), c as i64, self.scratch.gdp_g.raw(), self.scratch.gdp_beta.raw(), g_s, self.scratch.gdp_o.raw(), m as i32, self.cfg.gdp_n_v_heads as i32, self.cfg.gdp_v_head_dim as i32, self.cfg.gdp_num_householder as i32, q_dim as i32, k_dim as i32) }, "gdp_recurrence")?;
                     }
@@ -554,12 +642,13 @@ impl NemoChonkEngine {
                     self.exl3_dense(&smqa.wv, self.scratch.x.raw(), h, self.scratch.smqa_v.raw(), kv_dim, m, true)?;
                     if let Some(p) = prof.as_deref_mut() { p.smqa_proj_ms += mark_end(&ev_a, &ev_b)?; }
 
-                    let sstate = &self.state.smqa[spec.mixer_slot];
+                    let sstate = &self.kv_pool.smqa[spec.mixer_slot];
+                    let pt = self.sessions[slot].page_table_ptr();
                     mark_start(&ev_a)?;
                     self.bf16_linear(&smqa.idx_wk, self.scratch.x.raw(), m, self.scratch.dsa_k_raw.raw(), std::ptr::null_mut())?;
                     ck(unsafe { nc_layernorm_bf16(st, self.scratch.dsa_k_raw.raw(), smqa.idx_k_norm_w.raw(), smqa.idx_k_norm_b.raw(), self.scratch.dsa_k_norm.raw(), m as i32, self.cfg.dsa_head_dim as i32, self.cfg.dsa_norm_eps) }, "dsa_k_norm")?;
-                    ck(unsafe { nc_dsa_write_k_fp8(st, self.scratch.dsa_k_norm.raw(), sstate.dsa_k_cache.raw(), sstate.dsa_ks_cache.raw(), start_pos as i32, pos_dev, m as i32) }, "dsa_write_k")?;
-                    ck(unsafe { nc_smqa_write_kv_fp8(st, self.scratch.smqa_k.raw(), self.scratch.smqa_v.raw(), sstate.k_cache_fp8.raw(), sstate.v_cache_fp8.raw(), sstate.ks_cache.raw(), sstate.vs_cache.raw(), start_pos as i32, pos_dev, m as i32) }, "smqa_write_kv")?;
+                    ck(unsafe { nc_dsa_write_k_fp8(st, self.scratch.dsa_k_norm.raw(), sstate.dsa_k_cache.raw(), sstate.dsa_ks_cache.raw(), pt, start_pos as i32, pos_dev, m as i32) }, "dsa_write_k")?;
+                    ck(unsafe { nc_smqa_write_kv_fp8(st, self.scratch.smqa_k.raw(), self.scratch.smqa_v.raw(), sstate.k_cache_fp8.raw(), sstate.v_cache_fp8.raw(), sstate.ks_cache.raw(), sstate.vs_cache.raw(), pt, start_pos as i32, pos_dev, m as i32) }, "smqa_write_kv")?;
 
                     let scale = 1.0f32 / (self.cfg.head_dim as f32).sqrt();
                     let topk_ptr = if dsa_kv_cap == 0 {
@@ -568,17 +657,25 @@ impl NemoChonkEngine {
                         ck(unsafe { nc_layernorm_bf16(st, self.scratch.x.raw(), smqa.idx_q_in_w.raw(), smqa.idx_q_in_b.raw(), self.scratch.dsa_q_in.raw(), m as i32, h as i32, self.cfg.dsa_norm_eps) }, "dsa_q_in_norm")?;
                         self.bf16_linear(&smqa.idx_wq_b, self.scratch.dsa_q_in.raw(), m, self.scratch.dsa_q.raw(), std::ptr::null_mut())?;
                         self.bf16_linear(&smqa.idx_weights_proj, self.scratch.x.raw(), m, self.scratch.dsa_w.raw(), std::ptr::null_mut())?;
-                        ck(unsafe { nc_dsa_scores_f32(st, self.scratch.dsa_q.raw(), self.scratch.dsa_w.raw(), sstate.dsa_k_cache.raw(), sstate.dsa_ks_cache.raw(), self.scratch.dsa_scores.raw(), m as i32, start_pos as i32, pos_dev, dsa_kv_cap as i32) }, "dsa_scores")?;
-                        ck(unsafe { nc_dsa_topk_select_f32(st, self.scratch.dsa_scores.raw(), dsa_kv_cap as i64, m as i32, start_pos as i32, pos_dev, self.cfg.dsa_topk as i32, self.scratch.dsa_topk_idx.raw()) }, "dsa_topk_select")?;
+                        let dsa_q_dim = self.cfg.dsa_n_heads * self.cfg.dsa_head_dim;
+                        let dsa_w_dim = self.cfg.dsa_n_heads;
+                        let mut off = 0usize;
+                        while off < m {
+                            let step = (m - off).min(DSA_SCORE_ROWS);
+                            let sub_sp = if pos_dev.is_null() { (start_pos + off) as i32 } else { 0 };
+                            ck(unsafe { nc_dsa_scores_f32(st, self.scratch.dsa_q.ptr_at(off * dsa_q_dim), self.scratch.dsa_w.ptr_at(off * dsa_w_dim), sstate.dsa_k_cache.raw(), sstate.dsa_ks_cache.raw(), pt, self.scratch.dsa_scores.raw(), step as i32, sub_sp, pos_dev, dsa_kv_cap as i32) }, "dsa_scores")?;
+                            ck(unsafe { nc_dsa_topk_select_f32(st, self.scratch.dsa_scores.raw(), dsa_kv_cap as i64, step as i32, sub_sp, pos_dev, self.cfg.dsa_topk as i32, self.scratch.dsa_topk_idx.ptr_at(off * self.cfg.dsa_topk)) }, "dsa_topk_select")?;
+                            off += step;
+                        }
                         self.scratch.dsa_topk_idx.raw() as *const c_void
                     };
                     if let Some(p) = prof.as_deref_mut() { p.smqa_dsa_ms += mark_end(&ev_a, &ev_b)?; }
 
                     mark_start(&ev_a)?;
                     if m <= EXL3_DECODE_MAX_M && self.cfg.num_attention_heads == 16 {
-                        ck(unsafe { nc_smqa_attn_splitkv_bf16(st, self.scratch.smqa_q.raw(), sstate.k_cache_fp8.raw(), sstate.v_cache_fp8.raw(), sstate.ks_cache.raw(), sstate.vs_cache.raw(), topk_ptr, self.scratch.smqa_o.raw(), self.scratch.smqa_split_o.raw(), self.scratch.smqa_split_m.raw(), self.scratch.smqa_split_l.raw(), m as i32, start_pos as i32, pos_dev, self.cfg.dsa_topk as i32, SMQA_DECODE_SPLITS as i32, scale) }, "smqa_attn_splitkv")?;
+                        ck(unsafe { nc_smqa_attn_splitkv_bf16(st, self.scratch.smqa_q.raw(), sstate.k_cache_fp8.raw(), sstate.v_cache_fp8.raw(), sstate.ks_cache.raw(), sstate.vs_cache.raw(), topk_ptr, pt, self.scratch.smqa_o.raw(), self.scratch.smqa_split_o.raw(), self.scratch.smqa_split_m.raw(), self.scratch.smqa_split_l.raw(), m as i32, start_pos as i32, pos_dev, self.cfg.dsa_topk as i32, SMQA_DECODE_SPLITS as i32, scale) }, "smqa_attn_splitkv")?;
                     } else {
-                        ck(unsafe { nc_smqa_attn_bf16(st, self.scratch.smqa_q.raw(), sstate.k_cache_fp8.raw(), sstate.v_cache_fp8.raw(), sstate.ks_cache.raw(), sstate.vs_cache.raw(), topk_ptr, self.scratch.smqa_o.raw(), m as i32, start_pos as i32, pos_dev, self.cfg.num_attention_heads as i32, self.cfg.dsa_topk as i32, 1, scale) }, "smqa_attn")?;
+                        ck(unsafe { nc_smqa_attn_bf16(st, self.scratch.smqa_q.raw(), sstate.k_cache_fp8.raw(), sstate.v_cache_fp8.raw(), sstate.ks_cache.raw(), sstate.vs_cache.raw(), topk_ptr, pt, self.scratch.smqa_o.raw(), m as i32, start_pos as i32, pos_dev, self.cfg.num_attention_heads as i32, self.cfg.dsa_topk as i32, 1, scale) }, "smqa_attn")?;
                     }
                     if let Some(p) = prof.as_deref_mut() { p.smqa_attn_ms += mark_end(&ev_a, &ev_b)?; }
 
@@ -677,7 +774,7 @@ impl NemoChonkEngine {
     // ==========================================================================
 
     /// Prime MTP KV + DSA K caches at `mtp_start_pos` for `m` pairs `(h_ptr[0..m], mtp_tok[0..m])`.
-    fn enqueue_mtp_prime(&self, mtp: &MtpWeights, h_ptr: *const c_void, m: usize, mtp_start_pos: usize) -> Result<()> {
+    fn enqueue_mtp_prime(&self, slot: usize, mtp: &MtpWeights, h_ptr: *const c_void, m: usize, mtp_start_pos: usize) -> Result<()> {
         let st = self.stream.raw();
         let h = self.cfg.hidden_size;
         let eps = self.cfg.rms_norm_eps;
@@ -688,15 +785,16 @@ impl NemoChonkEngine {
         self.bf16_linear(&mtp.wv, self.scratch.x.raw(), m, self.scratch.smqa_v.raw(), std::ptr::null_mut())?;
         self.bf16_linear(&mtp.idx_wk, self.scratch.x.raw(), m, self.scratch.dsa_k_raw.raw(), std::ptr::null_mut())?;
         ck(unsafe { nc_layernorm_bf16(st, self.scratch.dsa_k_raw.raw(), mtp.idx_k_norm_w.raw(), mtp.idx_k_norm_b.raw(), self.scratch.dsa_k_norm.raw(), m as i32, self.cfg.dsa_head_dim as i32, self.cfg.dsa_norm_eps) }, "mtp_dsa_knorm_prime")?;
-        let sstate = &self.state.mtp_smqa;
-        ck(unsafe { nc_dsa_write_k_fp8(st, self.scratch.dsa_k_norm.raw(), sstate.dsa_k_cache.raw(), sstate.dsa_ks_cache.raw(), mtp_start_pos as i32, std::ptr::null(), m as i32) }, "mtp_dsa_wk_prime")?;
-        ck(unsafe { nc_smqa_write_kv_fp8(st, self.scratch.smqa_k.raw(), self.scratch.smqa_v.raw(), sstate.k_cache_fp8.raw(), sstate.v_cache_fp8.raw(), sstate.ks_cache.raw(), sstate.vs_cache.raw(), mtp_start_pos as i32, std::ptr::null(), m as i32) }, "mtp_kv_prime")?;
+        let sstate = &self.kv_pool.mtp_smqa;
+        let pt = self.sessions[slot].page_table_ptr();
+        ck(unsafe { nc_dsa_write_k_fp8(st, self.scratch.dsa_k_norm.raw(), sstate.dsa_k_cache.raw(), sstate.dsa_ks_cache.raw(), pt, mtp_start_pos as i32, std::ptr::null(), m as i32) }, "mtp_dsa_wk_prime")?;
+        ck(unsafe { nc_smqa_write_kv_fp8(st, self.scratch.smqa_k.raw(), self.scratch.smqa_v.raw(), sstate.k_cache_fp8.raw(), sstate.v_cache_fp8.raw(), sstate.ks_cache.raw(), sstate.vs_cache.raw(), pt, mtp_start_pos as i32, std::ptr::null(), m as i32) }, "mtp_kv_prime")?;
         Ok(())
     }
 
     /// Enqueue 1 MTP draft step (CUDA-graph capturable using `mtp_pos_dev`, `mtp_tok[0]`, `mtp_h_in`).
     /// Produces `mtp_h_out` (post-`mtp_norm`) and `draft_id[0]` (mapped full-vocab token ID).
-    fn enqueue_mtp_draft_step(&self, mtp: &MtpWeights, pos_dev: *const c_void, dsa_kv_cap: usize) -> Result<()> {
+    fn enqueue_mtp_draft_step(&self, slot: usize, mtp: &MtpWeights, pos_dev: *const c_void, dsa_kv_cap: usize) -> Result<()> {
         let st = self.stream.raw();
         let h = self.cfg.hidden_size;
         let eps = self.cfg.rms_norm_eps;
@@ -710,11 +808,12 @@ impl NemoChonkEngine {
         self.bf16_linear(&mtp.wq, self.scratch.x.raw(), 1, self.scratch.smqa_q.raw(), std::ptr::null_mut())?;
         self.bf16_linear(&mtp.wk, self.scratch.x.raw(), 1, self.scratch.smqa_k.raw(), std::ptr::null_mut())?;
         self.bf16_linear(&mtp.wv, self.scratch.x.raw(), 1, self.scratch.smqa_v.raw(), std::ptr::null_mut())?;
-        let sstate = &self.state.mtp_smqa;
+        let sstate = &self.kv_pool.mtp_smqa;
+        let pt = self.sessions[slot].page_table_ptr();
         self.bf16_linear(&mtp.idx_wk, self.scratch.x.raw(), 1, self.scratch.dsa_k_raw.raw(), std::ptr::null_mut())?;
         ck(unsafe { nc_layernorm_bf16(st, self.scratch.dsa_k_raw.raw(), mtp.idx_k_norm_w.raw(), mtp.idx_k_norm_b.raw(), self.scratch.dsa_k_norm.raw(), 1, self.cfg.dsa_head_dim as i32, self.cfg.dsa_norm_eps) }, "mtp_dsa_knorm")?;
-        ck(unsafe { nc_dsa_write_k_fp8(st, self.scratch.dsa_k_norm.raw(), sstate.dsa_k_cache.raw(), sstate.dsa_ks_cache.raw(), 0, pos_dev, 1) }, "mtp_dsa_wk")?;
-        ck(unsafe { nc_smqa_write_kv_fp8(st, self.scratch.smqa_k.raw(), self.scratch.smqa_v.raw(), sstate.k_cache_fp8.raw(), sstate.v_cache_fp8.raw(), sstate.ks_cache.raw(), sstate.vs_cache.raw(), 0, pos_dev, 1) }, "mtp_kv_write")?;
+        ck(unsafe { nc_dsa_write_k_fp8(st, self.scratch.dsa_k_norm.raw(), sstate.dsa_k_cache.raw(), sstate.dsa_ks_cache.raw(), pt, 0, pos_dev, 1) }, "mtp_dsa_wk")?;
+        ck(unsafe { nc_smqa_write_kv_fp8(st, self.scratch.smqa_k.raw(), self.scratch.smqa_v.raw(), sstate.k_cache_fp8.raw(), sstate.v_cache_fp8.raw(), sstate.ks_cache.raw(), sstate.vs_cache.raw(), pt, 0, pos_dev, 1) }, "mtp_kv_write")?;
 
         let scale = 1.0f32 / (self.cfg.head_dim as f32).sqrt();
         let topk_ptr = if dsa_kv_cap == 0 {
@@ -723,11 +822,11 @@ impl NemoChonkEngine {
             ck(unsafe { nc_layernorm_bf16(st, self.scratch.x.raw(), mtp.idx_q_in_w.raw(), mtp.idx_q_in_b.raw(), self.scratch.dsa_q_in.raw(), 1, h as i32, self.cfg.dsa_norm_eps) }, "mtp_dsa_qnorm")?;
             self.bf16_linear(&mtp.idx_wq_b, self.scratch.dsa_q_in.raw(), 1, self.scratch.dsa_q.raw(), std::ptr::null_mut())?;
             self.bf16_linear(&mtp.idx_weights_proj, self.scratch.x.raw(), 1, self.scratch.dsa_w.raw(), std::ptr::null_mut())?;
-            ck(unsafe { nc_dsa_scores_f32(st, self.scratch.dsa_q.raw(), self.scratch.dsa_w.raw(), sstate.dsa_k_cache.raw(), sstate.dsa_ks_cache.raw(), self.scratch.dsa_scores.raw(), 1, 0, pos_dev, dsa_kv_cap as i32) }, "mtp_dsa_scores")?;
+            ck(unsafe { nc_dsa_scores_f32(st, self.scratch.dsa_q.raw(), self.scratch.dsa_w.raw(), sstate.dsa_k_cache.raw(), sstate.dsa_ks_cache.raw(), pt, self.scratch.dsa_scores.raw(), 1, 0, pos_dev, dsa_kv_cap as i32) }, "mtp_dsa_scores")?;
             ck(unsafe { nc_dsa_topk_select_f32(st, self.scratch.dsa_scores.raw(), dsa_kv_cap as i64, 1, 0, pos_dev, self.cfg.dsa_topk as i32, self.scratch.dsa_topk_idx.raw()) }, "mtp_dsa_topk")?;
             self.scratch.dsa_topk_idx.raw() as *const c_void
         };
-        ck(unsafe { nc_smqa_attn_splitkv_bf16(st, self.scratch.smqa_q.raw(), sstate.k_cache_fp8.raw(), sstate.v_cache_fp8.raw(), sstate.ks_cache.raw(), sstate.vs_cache.raw(), topk_ptr, self.scratch.smqa_o.raw(), self.scratch.smqa_split_o.raw(), self.scratch.smqa_split_m.raw(), self.scratch.smqa_split_l.raw(), 1, 0, pos_dev, self.cfg.dsa_topk as i32, SMQA_DECODE_SPLITS as i32, scale) }, "mtp_smqa_attn")?;
+        ck(unsafe { nc_smqa_attn_splitkv_bf16(st, self.scratch.smqa_q.raw(), sstate.k_cache_fp8.raw(), sstate.v_cache_fp8.raw(), sstate.ks_cache.raw(), sstate.vs_cache.raw(), topk_ptr, pt, self.scratch.smqa_o.raw(), self.scratch.smqa_split_o.raw(), self.scratch.smqa_split_m.raw(), self.scratch.smqa_split_l.raw(), 1, 0, pos_dev, self.cfg.dsa_topk as i32, SMQA_DECODE_SPLITS as i32, scale) }, "mtp_smqa_attn")?;
         self.bf16_linear(&mtp.wo, self.scratch.smqa_o.raw(), 1, self.scratch.y.raw(), std::ptr::null_mut())?;
 
         // Shortcut reads pre-attention h0; FFN residual h1 = h0 + y_att
@@ -769,9 +868,9 @@ impl NemoChonkEngine {
         Ok(())
     }
 
-    /// Enqueue fused k-step MTP draft + batched target verify (1 + k rows) as a single capturable sequence.
-    fn enqueue_fused_mtp_round(&self, k: usize, dsa_bucket: usize) -> Result<()> {
-        let mtp = self.weights.mtp.as_ref().ok_or("MTP weights not loaded")?;
+    /// Enqueue a complete fused MTP round (init + k chained draft steps + verify(1+k))
+    /// for session `slot` using only GPU-resident pointers so the entire round can be CUDA-graph captured.
+    fn enqueue_mtp_round_fused(&self, slot: usize, mtp: &MtpWeights, k: usize, dsa_bucket: usize) -> Result<()> {
         let st = self.stream.raw();
         let h = self.cfg.hidden_size as i32;
         let mtp_pos_ptr = self.scratch.mtp_pos_dev.raw() as *const c_void;
@@ -780,7 +879,7 @@ impl NemoChonkEngine {
         ck(unsafe {
             nc_mtp_init_step0(
                 st,
-                self.scratch.h_last.raw(),
+                self.session_h_last[slot].raw(),
                 self.scratch.mtp_h_in.raw(),
                 self.scratch.mtp_tok.raw(),
                 self.scratch.tokens.raw(),
@@ -789,7 +888,7 @@ impl NemoChonkEngine {
         }, "mtp_init_step0")?;
 
         for step in 0..k {
-            self.enqueue_mtp_draft_step(mtp, mtp_pos_ptr, dsa_bucket)?;
+            self.enqueue_mtp_draft_step(slot, mtp, mtp_pos_ptr, dsa_bucket)?;
             let copy_h = if step + 1 < k { 1 } else { 0 };
             ck(unsafe {
                 nc_mtp_chain_step(
@@ -807,351 +906,481 @@ impl NemoChonkEngine {
             }, "mtp_chain_step")?;
         }
 
-        self.enqueue_forward_body(1 + k, 0, pos_ptr, dsa_bucket, true, true, true, None)?;
+        self.enqueue_forward_body(slot, 1 + k, 0, pos_ptr, dsa_bucket, true, true, true, &[], None)?;
         Ok(())
     }
 
-    /// Prefill prompt in chunks AND prime MTP KV cache so speculative decoding starts immediately.
-    pub fn prefill_for_mtp(&mut self, tokens: &[u32]) -> Result<(usize, f32)> {
+    /// Prefill prompt in chunks for session `slot` with optional vision embedding overlays and
+    /// optional MTP KV priming. Returns full last-token FP32 logits `[vocab_size]`.
+    pub fn prefill_session_logits(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        vision_spans: &[VisionSpan<'_>],
+        prime_mtp: bool,
+    ) -> Result<Vec<f32>> {
         let n = tokens.len();
         if n == 0 {
-            return Err("prefill_for_mtp: empty prompt".into());
+            return Err("prefill_session: empty prompt".into());
         }
+        let start_total = self.sessions[slot].pos;
+        self.sessions[slot].ensure_pages(&mut self.kv_pool, start_total + n, &self.stream)?;
+
         let chunk = self.scratch.max_m;
         let h = self.cfg.hidden_size;
-        let mut out = (0usize, f32::NEG_INFINITY);
         let mut offset = 0usize;
         let mut has_prev_h = false;
+        let do_mtp = prime_mtp && self.weights.mtp.is_some();
+
         while offset < n {
             let end = (offset + chunk).min(n);
             let slice = &tokens[offset..end];
             let m = slice.len();
-            let start_pos = self.state.pos;
+            let start_pos = self.sessions[slot].pos;
             let kv_len = start_pos + m;
             let dsa_kv_cap = if kv_len <= self.cfg.dsa_topk { 0 } else { kv_len };
+
+            let mut overlays: Vec<(usize, *const c_void, usize)> = Vec::new();
+            for vs in vision_spans {
+                let s0 = vs.token_offset;
+                let s1 = vs.token_offset + vs.count;
+                let o0 = s0.max(offset);
+                let o1 = s1.min(end);
+                if o0 < o1 {
+                    let row_in_chunk = o0 - offset;
+                    let emb_row = vs.embed_offset + (o0 - s0);
+                    overlays.push((row_in_chunk, vs.embeds.ptr_at(emb_row * h) as *const c_void, o1 - o0));
+                }
+            }
+
             let tok_i32: Vec<i32> = slice.iter().map(|&t| t as i32).collect();
             self.scratch.tokens.upload_async(0, &tok_i32, &self.stream)?;
-            self.enqueue_forward_body(m, start_pos, std::ptr::null(), dsa_kv_cap, false, true, false, None)?;
-            self.state.pos += m;
+            self.enqueue_forward_body(slot, m, start_pos, std::ptr::null(), dsa_kv_cap, false, do_mtp, false, &overlays, None)?;
+            self.sessions[slot].pos += m;
 
-            if let Some(ref mtp) = self.weights.mtp {
-                // If previous chunk left a trailing hidden state, prime (h_last, slice[0]) at offset - 1
-                if has_prev_h {
-                    self.scratch.mtp_tok.upload_async(0, &[slice[0] as i32], &self.stream)?;
-                    self.enqueue_mtp_prime(mtp, self.scratch.h_last.raw(), 1, offset - 1)?;
+            if do_mtp {
+                if let Some(ref mtp) = self.weights.mtp {
+                    if has_prev_h {
+                        self.scratch.mtp_tok.upload_async(0, &[slice[0] as i32], &self.stream)?;
+                        self.enqueue_mtp_prime(slot, mtp, self.session_h_last[slot].raw(), 1, start_pos - 1)?;
+                    }
+                    if m > 1 {
+                        let next_i32: Vec<i32> = slice[1..].iter().map(|&t| t as i32).collect();
+                        self.scratch.mtp_tok.upload_async(0, &next_i32, &self.stream)?;
+                        self.enqueue_mtp_prime(slot, mtp, self.scratch.h_tgt.raw(), m - 1, start_pos)?;
+                    }
                 }
-                // Prime intra-chunk pairs (h_tgt[0..m-1], slice[1..m]) at offset .. offset + m - 2
-                if m > 1 {
-                    let next_i32: Vec<i32> = slice[1..].iter().map(|&t| t as i32).collect();
-                    self.scratch.mtp_tok.upload_async(0, &next_i32, &self.stream)?;
-                    self.enqueue_mtp_prime(mtp, self.scratch.h_tgt.raw(), m - 1, offset)?;
-                }
+                unsafe {
+                    memcpy_async(
+                        self.session_h_last[slot].raw(),
+                        self.scratch.h_tgt.ptr_at((m - 1) * h),
+                        h * 2,
+                        MEMCPY_DEVICE_TO_DEVICE,
+                        &self.stream,
+                    )
+                }?;
+                has_prev_h = true;
             }
-            // Save last token's hidden state into h_last for next chunk or first MTP round
-            unsafe { memcpy_async(self.scratch.h_last.raw(), self.scratch.h_tgt.ptr_at((m - 1) * h), h * 2, MEMCPY_DEVICE_TO_DEVICE, &self.stream) }?;
-            has_prev_h = true;
             offset = end;
-            if offset == n {
-                self.stream.synchronize()?;
-                let id = self.scratch.argmax_id.download()?[0] as usize;
-                let val = self.scratch.argmax_val.download()?[0];
-                out = (id, val);
-            }
         }
-        Ok(out)
+        if do_mtp {
+            self.sessions[slot].mtp_pos = self.sessions[slot].pos;
+        } else {
+            self.sessions[slot].mtp_pos = 0;
+        }
+        self.stream.synchronize()?;
+        Ok(self.scratch.logits_f32.download()?)
     }
 
-    /// Run one native MTP speculative round with `draft_k` (1..=3) draft tokens.
+    /// Prefill prompt in chunks AND prime MTP KV cache on session 0 (CLI/bench compatibility).
+    pub fn prefill_for_mtp(&mut self, tokens: &[u32]) -> Result<(usize, f32)> {
+        let _ = self.prefill_session_logits(0, tokens, &[], true)?;
+        let id = self.scratch.argmax_id.download()?[0] as usize;
+        let val = self.scratch.argmax_val.download()?[0];
+        Ok((id, val))
+    }
+
+    /// Run one native MTP speculative round with `draft_k` (1..=4) draft tokens on session `slot`.
     /// Fuses all `k` draft steps + batched target verify (1 + k rows) into ONE CUDA Graph launch!
-    /// Returns `(committed_tokens, accepted_drafts)` with 100% exact greedy parity.
-    pub fn decode_mtp_round(&mut self, x0: u32, draft_k: usize) -> Result<(Vec<(usize, f32)>, usize)> {
+    pub fn decode_session_mtp(&mut self, slot: usize, x0: u32, draft_k: usize) -> Result<(Vec<(usize, f32)>, usize)> {
         let k = draft_k.clamp(1, MAX_MTP_SNAPS);
         let verify_m = 1 + k;
-        if self.state.pos + verify_m > self.state.cap {
-            return Err(format!("sequence overflow: {} + {verify_m} > cap {}", self.state.pos, self.state.cap).into());
-        }
-        let old_pos = self.state.pos;
+        let old_pos = self.sessions[slot].pos;
+        self.sessions[slot].ensure_pages(&mut self.kv_pool, old_pos + verify_m, &self.stream)?;
 
-        // Upload only 3 scalars (x0, old_pos - 1, old_pos) — all chaining stays on GPU!
         self.scratch.mtp_tok.upload_async(0, &[x0 as i32], &self.stream)?;
         self.scratch.mtp_pos_dev.upload_async(0, &[(old_pos - 1) as i32], &self.stream)?;
         self.scratch.pos_dev.upload_async(0, &[old_pos as i32], &self.stream)?;
 
         let kv_len = old_pos + verify_m;
-        let dsa_bucket = if kv_len <= self.cfg.dsa_topk { 0 } else { ((kv_len + DSA_GRAPH_BUCKET - 1) / DSA_GRAPH_BUCKET) * DSA_GRAPH_BUCKET };
+        let dsa_bucket = if kv_len <= self.cfg.dsa_topk {
+            0usize
+        } else {
+            ((kv_len + DSA_GRAPH_BUCKET - 1) / DSA_GRAPH_BUCKET) * DSA_GRAPH_BUCKET
+        };
 
         if self.use_cuda_graph {
-            let key = (k, dsa_bucket);
-            if !self.fused_mtp_graphs.contains_key(&key) {
-                self.stream.begin_capture()?;
-                let res = self.enqueue_fused_mtp_round(k, dsa_bucket);
-                let graph = self.stream.end_capture()?;
-                res?;
-                self.fused_mtp_graphs.insert(key, graph);
+            if dsa_bucket == 0 {
+                if !self.mtp_step_graphs_full.contains_key(&(slot, k)) {
+                    let mtp = self.weights.mtp.as_ref().ok_or("MTP weights not loaded")?;
+                    self.stream.begin_capture()?;
+                    let res = self.enqueue_mtp_round_fused(slot, mtp, k, 0);
+                    let g = self.stream.end_capture()?;
+                    res?;
+                    self.mtp_step_graphs_full.insert((slot, k), g);
+                }
+                self.mtp_step_graphs_full.get(&(slot, k)).unwrap().launch(&self.stream)?;
+            } else {
+                if !self.mtp_step_graphs_dsa.contains_key(&(slot, k, dsa_bucket)) {
+                    let mtp = self.weights.mtp.as_ref().ok_or("MTP weights not loaded")?;
+                    self.stream.begin_capture()?;
+                    let res = self.enqueue_mtp_round_fused(slot, mtp, k, dsa_bucket);
+                    let g = self.stream.end_capture()?;
+                    res?;
+                    self.mtp_step_graphs_dsa.insert((slot, k, dsa_bucket), g);
+                }
+                self.mtp_step_graphs_dsa.get(&(slot, k, dsa_bucket)).unwrap().launch(&self.stream)?;
             }
-            self.fused_mtp_graphs.get(&key).unwrap().launch(&self.stream)?;
         } else {
-            self.enqueue_fused_mtp_round(k, dsa_bucket)?;
+            let mtp = self.weights.mtp.as_ref().ok_or("MTP weights not loaded")?;
+            self.enqueue_mtp_round_fused(slot, mtp, k, dsa_bucket)?;
         }
 
-        // Single sync per speculative round!
         self.stream.synchronize()?;
-        let pred_ids = self.scratch.verify_ids.download()?;
-        let pred_vals = self.scratch.verify_vals.download()?;
-        let all_toks = self.scratch.tokens.download()?;
-        let drafts: Vec<u32> = all_toks[1..=k].iter().map(|&t| t as u32).collect();
+        let verify_toks = self.scratch.tokens.download()?;
+        let v_ids = self.scratch.verify_ids.download()?;
+        let v_vals = self.scratch.verify_vals.download()?;
 
         let mut accepted = 0usize;
         let mut committed = Vec::with_capacity(verify_m);
-        for step in 0..k {
-            let tid = pred_ids[step] as usize;
-            committed.push((tid, pred_vals[step]));
-            if tid as u32 == drafts[step] {
+        for j in 0..k {
+            let target_tok = v_ids[j] as usize;
+            let target_val = v_vals[j];
+            committed.push((target_tok, target_val));
+            if target_tok == verify_toks[j + 1] as usize {
                 accepted += 1;
             } else {
                 break;
             }
         }
         if accepted == k {
-            committed.push((pred_ids[k] as usize, pred_vals[k]));
-        } else {
-            // Roll back GDP-3 state to exact snapshot after `accepted + 1` tokens
-            self.state.restore_gdp_snap(accepted, &self.stream)?;
+            committed.push((v_ids[k] as usize, v_vals[k]));
         }
 
-        self.state.pos = old_pos + accepted + 1;
+        let num_committed = accepted + 1;
+        if accepted < k {
+            self.sessions[slot].restore_gdp_snap(&self.mtp_snaps, accepted, &self.stream)?;
+        }
+        self.sessions[slot].pos = old_pos + num_committed;
+        self.sessions[slot].mtp_pos = self.sessions[slot].pos;
+
         let h = self.cfg.hidden_size;
-        // Refresh MTP KV for any accepted draft positions with exact target h_tgt[0..accepted]
-        if accepted >= 1 {
+        unsafe {
+            memcpy_async(
+                self.session_h_last[slot].raw(),
+                self.scratch.h_tgt.ptr_at((num_committed - 1) * h),
+                h * 2,
+                MEMCPY_DEVICE_TO_DEVICE,
+                &self.stream,
+            )
+        }?;
+
+        if accepted > 0 {
             if let Some(ref mtp) = self.weights.mtp {
-                let acc_toks: Vec<i32> = drafts[..accepted].iter().map(|&t| t as i32).collect();
-                self.scratch.mtp_tok.upload_async(0, &acc_toks, &self.stream)?;
-                self.enqueue_mtp_prime(mtp, self.scratch.h_tgt.raw(), accepted, old_pos)?;
+                let prime_toks: Vec<i32> = (0..accepted).map(|j| v_ids[j]).collect();
+                self.scratch.mtp_tok.upload_async(0, &prime_toks, &self.stream)?;
+                self.enqueue_mtp_prime(slot, mtp, self.scratch.h_tgt.raw(), accepted, old_pos)?;
             }
         }
-        // Save target hidden state h_tgt[accepted] for the next round's draft step 0
-        unsafe { memcpy_async(self.scratch.h_last.raw(), self.scratch.h_tgt.ptr_at(accepted * h), h * 2, MEMCPY_DEVICE_TO_DEVICE, &self.stream) }?;
         Ok((committed, accepted))
     }
 
-    /// Profile one MTP round (k draft steps + batched verify of m = 1 + k) with per-stage CUDA events.
-    pub fn profile_mtp_round(&mut self, x0: u32, draft_k: usize) -> Result<()> {
-        let mtp = match self.weights.mtp.as_ref() {
-            Some(m) => m,
-            None => return Ok(()),
-        };
-        let k = draft_k.clamp(1, MAX_MTP_SNAPS);
-        let verify_m = 1 + k;
-        let old_pos = self.state.pos;
-        let kv_len = old_pos + verify_m;
-        let dsa_bucket = if kv_len <= self.cfg.dsa_topk { 0 } else { ((kv_len + DSA_GRAPH_BUCKET - 1) / DSA_GRAPH_BUCKET) * DSA_GRAPH_BUCKET };
+    /// CLI/bench compatibility wrapper on session 0.
+    pub fn decode_mtp_round(&mut self, x0: u32, draft_k: usize) -> Result<(Vec<(usize, f32)>, usize)> {
+        self.decode_session_mtp(0, x0, draft_k)
+    }
 
-        self.scratch.mtp_tok.upload_async(0, &[x0 as i32], &self.stream)?;
-        self.scratch.mtp_pos_dev.upload_async(0, &[(old_pos - 1) as i32], &self.stream)?;
-        self.scratch.pos_dev.upload_async(0, &[old_pos as i32], &self.stream)?;
+    /// Multi-session batched decode step: runs ALL 40 blocks' EXL3 projections, MoE experts,
+    /// Dense MLPs, RMSNorms, Wide Residuals, and `lm_head` ONCE for `m = slots.len()` concurrent
+    /// sessions (1 token per session), while executing each session's isolated GDP-3 recurrence
+    /// and paged SMQA/DSA attention on its own `SessionState`.
+    /// Returns per-session FP32 logits `[slots.len()][vocab_size]`.
+    pub fn decode_batch(&mut self, slots: &[usize], tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
+        let m = slots.len();
+        if m == 0 || m != tokens.len() {
+            return Err("decode_batch: empty or mismatched slots/tokens".into());
+        }
+        for &slot in slots {
+            let need = self.sessions[slot].pos + 1;
+            self.sessions[slot].ensure_pages(&mut self.kv_pool, need, &self.stream)?;
+        }
 
         let st = self.stream.raw();
         let h = self.cfg.hidden_size;
+        let s = self.cfg.wide_residual_streams as i32;
         let eps = self.cfg.rms_norm_eps;
-        let ev0 = Event::timing()?;
-        let ev1 = Event::timing()?;
-        let time_it = |ev0: &Event, ev1: &Event| -> Result<f64> {
-            ev1.record(&self.stream)?;
-            ev1.synchronize()?;
-            Ok(ev1.elapsed_ms(ev0)? as f64)
-        };
+        let max_forget = self.cfg.wide_residual_max_forget;
 
-        let mtp_pos_ptr = self.scratch.mtp_pos_dev.raw() as *const c_void;
-        let pos_ptr = self.scratch.pos_dev.raw() as *const c_void;
-        ck(unsafe {
-            nc_mtp_init_step0(st, self.scratch.h_last.raw(), self.scratch.mtp_h_in.raw(),
-                              self.scratch.mtp_tok.raw(), self.scratch.tokens.raw(), h as i32)
-        }, "mtp_init_step0")?;
+        let tok_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+        self.scratch.tokens.upload_async(0, &tok_i32, &self.stream)?;
 
-        let (mut t_in, mut t_attn, mut t_moe_route, mut t_moe_fp4, mut t_shared, mut t_head, mut t_chain) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-        for step in 0..k {
-            ev0.record(&self.stream)?;
-            ck(unsafe { nc_mtp_concat_norm_bf16(st, self.weights.embed.raw(), self.scratch.mtp_tok.raw(), self.scratch.mtp_h_in.raw(), mtp.norm_e.raw(), mtp.norm_h.raw(), self.scratch.mtp_cat.raw(), 1, h as i32, eps) }, "mtp_concat")?;
-            self.bf16_linear(&mtp.linear, self.scratch.mtp_cat.raw(), 1, self.scratch.mtp_h0.raw(), std::ptr::null_mut())?;
-            ck(unsafe { nc_rmsnorm_bf16(st, self.scratch.mtp_h0.raw(), mtp.attn_norm.raw(), self.scratch.x.raw(), 1, h as i32, eps) }, "mtp_attn_norm")?;
-            t_in += time_it(&ev0, &ev1)?;
+        ck(unsafe { nc_embed_gather_bf16(st, self.weights.embed.raw(), self.scratch.tokens.raw(), self.scratch.embed.raw(), m as i32, h as i32) }, "batch_embed")?;
+        ck(unsafe { nc_wide_begin_bf16(st, self.scratch.embed.raw(), self.scratch.r.raw(), m as i32, s, h as i32) }, "batch_wide_begin")?;
 
-            ev0.record(&self.stream)?;
-            self.bf16_linear(&mtp.wq, self.scratch.x.raw(), 1, self.scratch.smqa_q.raw(), std::ptr::null_mut())?;
-            self.bf16_linear(&mtp.wk, self.scratch.x.raw(), 1, self.scratch.smqa_k.raw(), std::ptr::null_mut())?;
-            self.bf16_linear(&mtp.wv, self.scratch.x.raw(), 1, self.scratch.smqa_v.raw(), std::ptr::null_mut())?;
-            let sstate = &self.state.mtp_smqa;
-            self.bf16_linear(&mtp.idx_wk, self.scratch.x.raw(), 1, self.scratch.dsa_k_raw.raw(), std::ptr::null_mut())?;
-            ck(unsafe { nc_layernorm_bf16(st, self.scratch.dsa_k_raw.raw(), mtp.idx_k_norm_w.raw(), mtp.idx_k_norm_b.raw(), self.scratch.dsa_k_norm.raw(), 1, self.cfg.dsa_head_dim as i32, self.cfg.dsa_norm_eps) }, "mtp_dsa_knorm")?;
-            ck(unsafe { nc_dsa_write_k_fp8(st, self.scratch.dsa_k_norm.raw(), sstate.dsa_k_cache.raw(), sstate.dsa_ks_cache.raw(), 0, mtp_pos_ptr, 1) }, "mtp_dsa_wk")?;
-            ck(unsafe { nc_smqa_write_kv_fp8(st, self.scratch.smqa_k.raw(), self.scratch.smqa_v.raw(), sstate.k_cache_fp8.raw(), sstate.v_cache_fp8.raw(), sstate.ks_cache.raw(), sstate.vs_cache.raw(), 0, mtp_pos_ptr, 1) }, "mtp_kv_write")?;
-            let scale = 1.0f32 / (self.cfg.head_dim as f32).sqrt();
-            let topk_ptr = if dsa_bucket == 0 { std::ptr::null() } else {
-                ck(unsafe { nc_layernorm_bf16(st, self.scratch.x.raw(), mtp.idx_q_in_w.raw(), mtp.idx_q_in_b.raw(), self.scratch.dsa_q_in.raw(), 1, h as i32, self.cfg.dsa_norm_eps) }, "mtp_dsa_qnorm")?;
-                self.bf16_linear(&mtp.idx_wq_b, self.scratch.dsa_q_in.raw(), 1, self.scratch.dsa_q.raw(), std::ptr::null_mut())?;
-                self.bf16_linear(&mtp.idx_weights_proj, self.scratch.x.raw(), 1, self.scratch.dsa_w.raw(), std::ptr::null_mut())?;
-                ck(unsafe { nc_dsa_scores_f32(st, self.scratch.dsa_q.raw(), self.scratch.dsa_w.raw(), sstate.dsa_k_cache.raw(), sstate.dsa_ks_cache.raw(), self.scratch.dsa_scores.raw(), 1, 0, mtp_pos_ptr, dsa_bucket as i32) }, "mtp_dsa_scores")?;
-                ck(unsafe { nc_dsa_topk_select_f32(st, self.scratch.dsa_scores.raw(), dsa_bucket as i64, 1, 0, mtp_pos_ptr, self.cfg.dsa_topk as i32, self.scratch.dsa_topk_idx.raw()) }, "mtp_dsa_topk")?;
-                self.scratch.dsa_topk_idx.raw() as *const c_void
-            };
-            ck(unsafe { nc_smqa_attn_splitkv_bf16(st, self.scratch.smqa_q.raw(), sstate.k_cache_fp8.raw(), sstate.v_cache_fp8.raw(), sstate.ks_cache.raw(), sstate.vs_cache.raw(), topk_ptr, self.scratch.smqa_o.raw(), self.scratch.smqa_split_o.raw(), self.scratch.smqa_split_m.raw(), self.scratch.smqa_split_l.raw(), 1, 0, mtp_pos_ptr, self.cfg.dsa_topk as i32, SMQA_DECODE_SPLITS as i32, scale) }, "mtp_smqa_attn")?;
-            self.bf16_linear(&mtp.wo, self.scratch.smqa_o.raw(), 1, self.scratch.y.raw(), std::ptr::null_mut())?;
-            t_attn += time_it(&ev0, &ev1)?;
+        for (bi, spec) in self.cfg.blocks.iter().enumerate() {
+            let blk = &self.weights.blocks[bi];
 
-            ev0.record(&self.stream)?;
-            ck(unsafe { nc_rmsnorm_bf16(st, self.scratch.mtp_h0.raw(), mtp.sc_norm.raw(), self.scratch.x_sc.raw(), 1, h as i32, eps) }, "mtp_sc_norm")?;
-            ck(unsafe { nc_add_bf16(st, self.scratch.mtp_h0.raw(), self.scratch.y.raw(), self.scratch.mtp_h1.raw(), h as i64) }, "mtp_res1")?;
-            ck(unsafe { nc_rmsnorm_bf16(st, self.scratch.mtp_h1.raw(), mtp.ffn_norm.raw(), self.scratch.x.raw(), 1, h as i32, eps) }, "mtp_ffn_norm")?;
-            let lat = self.cfg.moe_expert_latent_dim;
-            self.bf16_linear(&mtp.gate, self.scratch.x_sc.raw(), 1, std::ptr::null_mut(), self.scratch.moe_logits.raw())?;
-            ck(unsafe { nc_route_sigmoid_bias_topk(st, self.scratch.moe_logits.raw(), 1, mtp.router_bias.raw(), self.scratch.moe_ids.raw(), self.scratch.moe_wts.raw(), 1, self.cfg.moe_num_experts as i32, self.cfg.moe_num_experts_per_tok as i32, self.cfg.moe_routed_scale) }, "mtp_route")?;
-            self.bf16_linear(&mtp.down_proj, self.scratch.x_sc.raw(), 1, self.scratch.moe_z.raw(), std::ptr::null_mut())?;
-            t_moe_route += time_it(&ev0, &ev1)?;
-
-            ev0.record(&self.stream)?;
-            ck(unsafe { nc_mxfp4_moe_w1_relu2_bf16(st, self.scratch.moe_z.raw(), mtp.w1_all.raw(), mtp.s1_all.raw(), self.scratch.moe_ids.raw(), self.scratch.mtp_moe_h.raw(), 1, self.cfg.moe_num_experts_per_tok as i32, self.cfg.activation_clamp_scale) }, "mtp_mxfp4_w1")?;
-            ck(unsafe { nc_mxfp4_moe_w2_combine_bf16(st, self.scratch.mtp_moe_h.raw(), mtp.w2_all.raw(), mtp.s2_all.raw(), self.scratch.moe_ids.raw(), self.scratch.moe_wts.raw(), self.scratch.moe_m.raw(), 1, self.cfg.moe_num_experts_per_tok as i32) }, "mtp_mxfp4_w2")?;
-            if self.cfg.moe_expert_latent_rms_norm {
-                ck(unsafe { nc_rmsnorm_bf16(st, self.scratch.moe_m.raw(), mtp.latent_norm.raw(), self.scratch.moe_m_norm.raw(), 1, lat as i32, eps) }, "mtp_lat_norm")?;
-                self.bf16_linear(&mtp.up_proj, self.scratch.moe_m_norm.raw(), 1, self.scratch.y.raw(), std::ptr::null_mut())?;
-            } else {
-                self.bf16_linear(&mtp.up_proj, self.scratch.moe_m.raw(), 1, self.scratch.y.raw(), std::ptr::null_mut())?;
+            if let FfnWeights::MoE(ref moe) = blk.ffn {
+                ck(unsafe { nc_wide_read_rmsnorm_bf16(st, self.scratch.r.raw(), moe.sc_read_logit.raw(), moe.sc_norm.raw(), self.scratch.x_sc.raw(), m as i32, s, h as i32, eps) }, "batch_wide_read_sc")?;
             }
-            t_moe_fp4 += time_it(&ev0, &ev1)?;
+            ck(unsafe { nc_wide_read_rmsnorm_bf16(st, self.scratch.r.raw(), blk.mixer_conn.read_logit.raw(), blk.mixer_conn.norm.raw(), self.scratch.x.raw(), m as i32, s, h as i32, eps) }, "batch_wide_read_mixer")?;
 
-            ev0.record(&self.stream)?;
-            let sh_inter = self.cfg.moe_expert_hidden_dim;
-            self.bf16_linear(&mtp.shared_w1, self.scratch.x.raw(), 1, self.scratch.mlp_h.raw(), std::ptr::null_mut())?;
-            ck(unsafe { nc_clamped_relu2_bf16(st, self.scratch.mlp_h.raw(), self.scratch.mlp_h.raw(), sh_inter as i64, self.cfg.activation_clamp_scale) }, "mtp_sh_relu2")?;
-            self.bf16_linear(&mtp.shared_w2, self.scratch.mlp_h.raw(), 1, self.scratch.y_sh.raw(), std::ptr::null_mut())?;
-            ck(unsafe { nc_add_bf16(st, self.scratch.y.raw(), self.scratch.y_sh.raw(), self.scratch.y.raw(), h as i64) }, "mtp_moe_sh")?;
-            ck(unsafe { nc_add_bf16(st, self.scratch.mtp_h1.raw(), self.scratch.y.raw(), self.scratch.mtp_h1.raw(), h as i64) }, "mtp_res2")?;
-            ck(unsafe { nc_rmsnorm_bf16(st, self.scratch.mtp_h1.raw(), mtp.final_norm.raw(), self.scratch.mtp_h_out.raw(), 1, h as i32, eps) }, "mtp_final_norm")?;
-            t_shared += time_it(&ev0, &ev1)?;
+            match (&blk.mixer, spec.mixer) {
+                (MixerWeights::Gdp(gdp), MixerKind::Gdp) => {
+                    let q_dim = self.cfg.gdp_q_dim();
+                    let k_dim = self.cfg.gdp_k_dim();
+                    let c = self.cfg.gdp_conv_channels();
+                    let out_dim = self.cfg.gdp_out_dim();
+                    let g_stride = self.cfg.gdp_n_v_heads;
+                    let b_stride = self.cfg.gdp_n_v_heads * self.cfg.gdp_num_householder;
 
-            ev0.record(&self.stream)?;
-            if let Some(ref dh) = mtp.draft_head {
-                ck(unsafe { nc_nvfp4_gemv_f32(st, self.scratch.mtp_h_out.raw(), dh.weight.raw(), dh.scale.raw(), dh.scale2, self.scratch.draft_logits.raw(), 1, dh.vocab as i32, dh.hidden as i32) }, "mtp_draft_head")?;
-                ck(unsafe { nc_argmax_f32_batched(st, self.scratch.draft_logits.raw(), 1, dh.vocab as i32, dh.index.raw(), self.scratch.draft_id.raw(), self.scratch.draft_val.raw()) }, "mtp_draft_argmax")?;
-            } else {
-                self.exl3_dense(&self.weights.lm_head, self.scratch.mtp_h_out.raw(), h, self.scratch.draft_logits.raw(), self.cfg.vocab_size, 1, false)?;
-                ck(unsafe { nc_argmax_f32_batched(st, self.scratch.draft_logits.raw(), 1, self.cfg.vocab_size as i32, std::ptr::null(), self.scratch.draft_id.raw(), self.scratch.draft_val.raw()) }, "mtp_draft_argmax_full")?;
+                    self.exl3_dense(&gdp.wq, self.scratch.x.raw(), h, self.scratch.gdp_qkv.ptr_at(0), c, m, true)?;
+                    self.exl3_dense(&gdp.wk, self.scratch.x.raw(), h, self.scratch.gdp_qkv.ptr_at(q_dim), c, m, true)?;
+                    self.exl3_dense(&gdp.wv, self.scratch.x.raw(), h, self.scratch.gdp_qkv.ptr_at(q_dim + k_dim), c, m, true)?;
+                    self.exl3_dense(&gdp.wo_gate, self.scratch.x.raw(), h, self.scratch.gdp_gate.raw(), out_dim, m, true)?;
+                    self.bf16_linear(&gdp.decay_beta, self.scratch.x.raw(), m, self.scratch.gdp_db.raw(), std::ptr::null_mut())?;
+
+                    let (has_lb, lb) = match self.cfg.gdp_decay_lower_bound { Some(v) => (1, v), None => (0, 0.0) };
+                    ck(unsafe { nc_gdp_decay_beta_f32(st, self.scratch.gdp_db.raw(), 0, gdp.a_log.raw(), gdp.dt_bias.raw(), self.scratch.gdp_g.raw(), self.scratch.gdp_beta.raw(), m as i32, self.cfg.gdp_n_v_heads as i32, self.cfg.gdp_num_householder as i32, has_lb, lb) }, "batch_gdp_db")?;
+
+                    let gslot = spec.mixer_slot;
+                    for (ri, &slot) in slots.iter().enumerate() {
+                        let sess = &self.sessions[slot];
+                        ck(unsafe {
+                            nc_gdp_conv1d_silu_bf16(
+                                st,
+                                self.scratch.gdp_qkv.ptr_at(ri * c),
+                                c as i64,
+                                gdp.conv_weight.raw(),
+                                sess.gdp_conv_ptr(gslot),
+                                self.scratch.gdp_y.ptr_at(ri * c),
+                                1,
+                                c as i32,
+                            )
+                        }, "batch_gdp_conv1d")?;
+                        ck(unsafe {
+                            nc_gdp_recurrence_bf16(
+                                st,
+                                self.scratch.gdp_y.ptr_at(ri * c),
+                                c as i64,
+                                self.scratch.gdp_g.ptr_at(ri * g_stride),
+                                self.scratch.gdp_beta.ptr_at(ri * b_stride),
+                                sess.gdp_s_ptr(gslot),
+                                self.scratch.gdp_o.ptr_at(ri * out_dim),
+                                1,
+                                self.cfg.gdp_n_v_heads as i32,
+                                self.cfg.gdp_v_head_dim as i32,
+                                self.cfg.gdp_num_householder as i32,
+                                q_dim as i32,
+                                k_dim as i32,
+                            )
+                        }, "batch_gdp_rec")?;
+                    }
+
+                    ck(unsafe { nc_gdp_gate_rmsnorm_bf16(st, self.scratch.gdp_o.raw(), self.scratch.gdp_gate.raw(), out_dim as i64, gdp.o_norm.raw(), self.scratch.gdp_o.raw(), m as i32, out_dim as i32, self.cfg.gdp_v_head_dim as i32, eps) }, "batch_gdp_gate_norm")?;
+                    self.exl3_dense(&gdp.wo, self.scratch.gdp_o.raw(), out_dim, self.scratch.y.raw(), h, m, true)?;
+                }
+                (MixerWeights::SparseMqa(smqa), MixerKind::SparseMqa) => {
+                    let q_dim = self.cfg.num_attention_heads * self.cfg.head_dim;
+                    let kv_dim = self.cfg.head_dim;
+                    let dsa_q_dim = self.cfg.dsa_n_heads * self.cfg.dsa_head_dim;
+                    let dsa_w_dim = self.cfg.dsa_n_heads;
+                    let scale = 1.0f32 / (self.cfg.head_dim as f32).sqrt();
+
+                    self.exl3_dense(&smqa.wq, self.scratch.x.raw(), h, self.scratch.smqa_q.raw(), q_dim, m, true)?;
+                    self.exl3_dense(&smqa.wk, self.scratch.x.raw(), h, self.scratch.smqa_k.raw(), kv_dim, m, true)?;
+                    self.exl3_dense(&smqa.wv, self.scratch.x.raw(), h, self.scratch.smqa_v.raw(), kv_dim, m, true)?;
+                    self.bf16_linear(&smqa.idx_wk, self.scratch.x.raw(), m, self.scratch.dsa_k_raw.raw(), std::ptr::null_mut())?;
+                    ck(unsafe { nc_layernorm_bf16(st, self.scratch.dsa_k_raw.raw(), smqa.idx_k_norm_w.raw(), smqa.idx_k_norm_b.raw(), self.scratch.dsa_k_norm.raw(), m as i32, self.cfg.dsa_head_dim as i32, self.cfg.dsa_norm_eps) }, "batch_dsa_knorm")?;
+
+                    let any_dsa = slots.iter().any(|&slot| self.sessions[slot].pos + 1 > self.cfg.dsa_topk);
+                    if any_dsa {
+                        ck(unsafe { nc_layernorm_bf16(st, self.scratch.x.raw(), smqa.idx_q_in_w.raw(), smqa.idx_q_in_b.raw(), self.scratch.dsa_q_in.raw(), m as i32, h as i32, self.cfg.dsa_norm_eps) }, "batch_dsa_qin")?;
+                        self.bf16_linear(&smqa.idx_wq_b, self.scratch.dsa_q_in.raw(), m, self.scratch.dsa_q.raw(), std::ptr::null_mut())?;
+                        self.bf16_linear(&smqa.idx_weights_proj, self.scratch.x.raw(), m, self.scratch.dsa_w.raw(), std::ptr::null_mut())?;
+                    }
+
+                    let sstate = &self.kv_pool.smqa[spec.mixer_slot];
+                    for (ri, &slot) in slots.iter().enumerate() {
+                        let sess = &self.sessions[slot];
+                        let sp = sess.pos;
+                        let kv_len = sp + 1;
+                        let pt = sess.page_table_ptr();
+                        ck(unsafe { nc_dsa_write_k_fp8(st, self.scratch.dsa_k_norm.ptr_at(ri * self.cfg.dsa_head_dim), sstate.dsa_k_cache.raw(), sstate.dsa_ks_cache.raw(), pt, sp as i32, std::ptr::null(), 1) }, "batch_dsa_wk")?;
+                        ck(unsafe { nc_smqa_write_kv_fp8(st, self.scratch.smqa_k.ptr_at(ri * kv_dim), self.scratch.smqa_v.ptr_at(ri * kv_dim), sstate.k_cache_fp8.raw(), sstate.v_cache_fp8.raw(), sstate.ks_cache.raw(), sstate.vs_cache.raw(), pt, sp as i32, std::ptr::null(), 1) }, "batch_smqa_wkv")?;
+
+                        let topk_ptr = if kv_len <= self.cfg.dsa_topk {
+                            std::ptr::null()
+                        } else {
+                            ck(unsafe { nc_dsa_scores_f32(st, self.scratch.dsa_q.ptr_at(ri * dsa_q_dim), self.scratch.dsa_w.ptr_at(ri * dsa_w_dim), sstate.dsa_k_cache.raw(), sstate.dsa_ks_cache.raw(), pt, self.scratch.dsa_scores.raw(), 1, sp as i32, std::ptr::null(), kv_len as i32) }, "batch_dsa_scores")?;
+                            ck(unsafe { nc_dsa_topk_select_f32(st, self.scratch.dsa_scores.raw(), kv_len as i64, 1, sp as i32, std::ptr::null(), self.cfg.dsa_topk as i32, self.scratch.dsa_topk_idx.raw()) }, "batch_dsa_topk")?;
+                            self.scratch.dsa_topk_idx.raw() as *const c_void
+                        };
+
+                        ck(unsafe {
+                            nc_smqa_attn_splitkv_bf16(
+                                st,
+                                self.scratch.smqa_q.ptr_at(ri * q_dim),
+                                sstate.k_cache_fp8.raw(),
+                                sstate.v_cache_fp8.raw(),
+                                sstate.ks_cache.raw(),
+                                sstate.vs_cache.raw(),
+                                topk_ptr,
+                                pt,
+                                self.scratch.smqa_o.ptr_at(ri * q_dim),
+                                self.scratch.smqa_split_o.raw(),
+                                self.scratch.smqa_split_m.raw(),
+                                self.scratch.smqa_split_l.raw(),
+                                1,
+                                sp as i32,
+                                std::ptr::null(),
+                                self.cfg.dsa_topk as i32,
+                                SMQA_DECODE_SPLITS as i32,
+                                scale,
+                            )
+                        }, "batch_smqa_attn")?;
+                    }
+
+                    self.exl3_dense(&smqa.wo, self.scratch.smqa_o.raw(), q_dim, self.scratch.y.raw(), h, m, true)?;
+                }
+                _ => return Err("mixer weight/spec mismatch".into()),
             }
-            t_head += time_it(&ev0, &ev1)?;
 
-            ev0.record(&self.stream)?;
-            let copy_h = if step + 1 < k { 1 } else { 0 };
-            ck(unsafe { nc_mtp_chain_step(st, self.scratch.draft_id.raw(), self.scratch.mtp_tok.raw(), self.scratch.tokens.raw(), self.scratch.mtp_pos_dev.raw(), self.scratch.mtp_h_out.raw(), self.scratch.mtp_h_in.raw(), step as i32, copy_h, h as i32) }, "mtp_chain_step")?;
-            t_chain += time_it(&ev0, &ev1)?;
+            ck(unsafe { nc_wide_write_bf16(st, self.scratch.r.raw(), self.scratch.y.raw(), blk.mixer_conn.write_logit.raw(), blk.mixer_conn.ret_logit.raw(), m as i32, s, h as i32, max_forget) }, "batch_wide_write_mixer")?;
+
+            if let Some(ffn_conn) = &blk.ffn_conn {
+                ck(unsafe { nc_wide_read_rmsnorm_bf16(st, self.scratch.r.raw(), ffn_conn.read_logit.raw(), ffn_conn.norm.raw(), self.scratch.x.raw(), m as i32, s, h as i32, eps) }, "batch_wide_read_ffn")?;
+                match &blk.ffn {
+                    FfnWeights::None => {}
+                    FfnWeights::Dense(mlp) => {
+                        let inter = self.cfg.intermediate_size;
+                        self.exl3_dense(&mlp.w1, self.scratch.x.raw(), h, self.scratch.mlp_h.raw(), inter, m, true)?;
+                        ck(unsafe { nc_clamped_relu2_bf16(st, self.scratch.mlp_h.raw(), self.scratch.mlp_h.raw(), (m * inter) as i64, self.cfg.activation_clamp_scale) }, "batch_dense_relu2")?;
+                        self.exl3_dense(&mlp.w2, self.scratch.mlp_h.raw(), inter, self.scratch.y.raw(), h, m, true)?;
+                    }
+                    FfnWeights::MoE(moe) => {
+                        let lat = self.cfg.moe_expert_latent_dim;
+                        ck(unsafe { nc_wide_read_rmsnorm_bf16(st, self.scratch.r.raw(), moe.sc_read_logit.raw(), moe.sc_norm.raw(), self.scratch.x_sc.raw(), m as i32, s, h as i32, eps) }, "batch_wide_read_moe_sc")?;
+                        self.bf16_linear(&moe.gate, self.scratch.x_sc.raw(), m, std::ptr::null_mut(), self.scratch.moe_logits.raw())?;
+                        ck(unsafe { nc_route_sigmoid_bias_topk(st, self.scratch.moe_logits.raw(), 1, moe.router_bias.raw(), self.scratch.moe_ids.raw(), self.scratch.moe_wts.raw(), m as i32, self.cfg.moe_num_experts as i32, self.cfg.moe_num_experts_per_tok as i32, self.cfg.moe_routed_scale) }, "batch_moe_route")?;
+                        self.exl3_dense(&moe.down_proj, self.scratch.x_sc.raw(), h, self.scratch.moe_z.raw(), lat, m, true)?;
+                        self.exl3_moe_experts(&moe.bank, m)?;
+                        if self.cfg.moe_expert_latent_rms_norm {
+                            ck(unsafe { nc_rmsnorm_bf16(st, self.scratch.moe_m.raw(), moe.latent_norm.raw(), self.scratch.moe_m_norm.raw(), m as i32, lat as i32, eps) }, "batch_moe_lat_norm")?;
+                            self.exl3_dense(&moe.up_proj, self.scratch.moe_m_norm.raw(), lat, self.scratch.y.raw(), h, m, true)?;
+                        } else {
+                            self.exl3_dense(&moe.up_proj, self.scratch.moe_m.raw(), lat, self.scratch.y.raw(), h, m, true)?;
+                        }
+                        let sh_inter = self.cfg.moe_expert_hidden_dim;
+                        self.exl3_dense(&moe.shared_w1, self.scratch.x.raw(), h, self.scratch.mlp_h.raw(), sh_inter, m, true)?;
+                        ck(unsafe { nc_clamped_relu2_bf16(st, self.scratch.mlp_h.raw(), self.scratch.mlp_h.raw(), (m * sh_inter) as i64, self.cfg.activation_clamp_scale) }, "batch_sh_relu2")?;
+                        self.exl3_dense(&moe.shared_w2, self.scratch.mlp_h.raw(), sh_inter, self.scratch.y_sh.raw(), h, m, true)?;
+                        ck(unsafe { nc_add_bf16(st, self.scratch.y.raw(), self.scratch.y_sh.raw(), self.scratch.y.raw(), (m * h) as i64) }, "batch_moe_add_shared")?;
+                    }
+                }
+                ck(unsafe { nc_wide_write_bf16(st, self.scratch.r.raw(), self.scratch.y.raw(), ffn_conn.write_logit.raw(), ffn_conn.ret_logit.raw(), m as i32, s, h as i32, max_forget) }, "batch_wide_write_ffn")?;
+            }
         }
-        let t_draft_tot = t_in + t_attn + t_moe_route + t_moe_fp4 + t_shared + t_head + t_chain;
-        eprintln!("[profile] mtp_draft (k={k}, total={t_draft_tot:.2} ms, {:.2} ms/step):", t_draft_tot / (k as f64));
-        eprintln!("  mtp_in(cat+lin): {:7.2} ms ({:5.1}%)", t_in, 100.0 * t_in / t_draft_tot);
-        eprintln!("  mtp_attn       : {:7.2} ms ({:5.1}%)", t_attn, 100.0 * t_attn / t_draft_tot);
-        eprintln!("  mtp_moe_route  : {:7.2} ms ({:5.1}%)", t_moe_route, 100.0 * t_moe_route / t_draft_tot);
-        eprintln!("  mtp_moe_fp4+up : {:7.2} ms ({:5.1}%)", t_moe_fp4, 100.0 * t_moe_fp4 / t_draft_tot);
-        eprintln!("  mtp_shared     : {:7.2} ms ({:5.1}%)", t_shared, 100.0 * t_shared / t_draft_tot);
-        eprintln!("  mtp_draft_head : {:7.2} ms ({:5.1}%)", t_head, 100.0 * t_head / t_draft_tot);
-        eprintln!("  mtp_chain      : {:7.2} ms ({:5.1}%)", t_chain, 100.0 * t_chain / t_draft_tot);
 
-        let mut vprof = ProfileStats::default();
-        self.enqueue_forward_body(verify_m, 0, pos_ptr, dsa_bucket, true, true, true, Some(&mut vprof))?;
-        vprof.print_report(&format!("verify_m{verify_m}_ctx_{old_pos}"), verify_m);
-        Ok(())
+        ck(unsafe { nc_wide_read_rmsnorm_bf16(st, self.scratch.r.raw(), self.weights.readout_logit.raw(), self.weights.final_norm.raw(), self.scratch.h_tgt.raw(), m as i32, s, h as i32, eps) }, "batch_wide_readout")?;
+        self.exl3_dense(&self.weights.lm_head, self.scratch.h_tgt.raw(), h, self.scratch.verify_logits.raw(), self.cfg.vocab_size, m, false)?;
+
+        for &slot in slots {
+            self.sessions[slot].pos += 1;
+            self.sessions[slot].mtp_pos = 0;
+        }
+        self.stream.synchronize()?;
+
+        let all_logits = self.scratch.verify_logits.download()?;
+        let v = self.cfg.vocab_size;
+        let mut out = Vec::with_capacity(m);
+        for ri in 0..m {
+            out.push(all_logits[ri * v..(ri + 1) * v].to_vec());
+        }
+        Ok(out)
     }
 
-    fn run_chunk_internal(&mut self, tokens: &[u32], prof: Option<&mut ProfileStats>) -> Result<()> {
+    /// Run one chunk (`1 <= tokens.len() <= max_m`) on session 0 and return `(argmax_id, argmax_val)`.
+    pub fn forward_chunk_argmax(&mut self, tokens: &[u32], prof: Option<&mut ProfileStats>) -> Result<(usize, f32)> {
         let m = tokens.len();
         if m == 0 || m > self.scratch.max_m {
-            return Err(format!("invalid chunk size {m} (max {})", self.scratch.max_m).into());
+            return Err(format!("chunk size {m} out of range 1..={}", self.scratch.max_m).into());
         }
-        if self.state.pos + m > self.state.cap {
-            return Err(format!("sequence overflow: {} + {m} > cap {}", self.state.pos, self.state.cap).into());
-        }
-        let start_pos = self.state.pos;
+        let start_pos = self.sessions[0].pos;
         let kv_len = start_pos + m;
+        self.sessions[0].ensure_pages(&mut self.kv_pool, kv_len, &self.stream)?;
         let dsa_kv_cap = if kv_len <= self.cfg.dsa_topk { 0 } else { kv_len };
 
         let tok_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
         self.scratch.tokens.upload_async(0, &tok_i32, &self.stream)?;
-        self.enqueue_forward_body(m, start_pos, std::ptr::null(), dsa_kv_cap, false, false, false, prof)?;
-        self.state.pos += m;
-        Ok(())
-    }
-
-    pub fn forward_chunk(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        self.run_chunk_internal(tokens, None)?;
+        self.enqueue_forward_body(0, m, start_pos, std::ptr::null(), dsa_kv_cap, false, false, false, &[], prof)?;
+        self.sessions[0].pos += m;
         self.stream.synchronize()?;
-        Ok(self.scratch.logits_f32.download()?)
-    }
 
-    pub fn forward_chunk_argmax(&mut self, tokens: &[u32], prof: Option<&mut ProfileStats>) -> Result<(usize, f32)> {
-        self.run_chunk_internal(tokens, prof)?;
-        self.stream.synchronize()?;
         let id = self.scratch.argmax_id.download()?[0] as usize;
         let val = self.scratch.argmax_val.download()?[0];
         Ok((id, val))
     }
 
-    pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        let chunk = self.scratch.max_m;
-        let mut logits = Vec::new();
-        for slice in tokens.chunks(chunk) {
-            logits = self.forward_chunk(slice)?;
-        }
-        Ok(logits)
-    }
-
-    pub fn prefill_argmax(&mut self, tokens: &[u32], mut prof: Option<&mut ProfileStats>) -> Result<(usize, f32)> {
-        let chunk = self.scratch.max_m;
+    /// Prefill a prompt of arbitrary length in `self.chunk_size` chunks on session 0.
+    pub fn prefill_tokens(&mut self, tokens: &[u32], mut prof: Option<&mut ProfileStats>) -> Result<(usize, f32)> {
         let mut out = (0usize, f32::NEG_INFINITY);
-        for slice in tokens.chunks(chunk) {
-            out = self.forward_chunk_argmax(slice, prof.as_deref_mut())?;
+        let chunk = self.scratch.max_m;
+        let mut offset = 0usize;
+        while offset < tokens.len() {
+            let end = (offset + chunk).min(tokens.len());
+            out = self.forward_chunk_argmax(&tokens[offset..end], prof.as_deref_mut())?;
+            offset = end;
         }
         Ok(out)
     }
 
-    pub fn decode_step(&mut self, token: u32) -> Result<Vec<f32>> {
-        self.forward_chunk(&[token])
-    }
-
-    pub fn decode_step_argmax(&mut self, token: u32, prof: Option<&mut ProfileStats>) -> Result<(usize, f32)> {
-        if self.state.pos + 1 > self.state.cap {
-            return Err(format!("sequence overflow: {} + 1 > cap {}", self.state.pos, self.state.cap).into());
-        }
+    /// Decode one token on session 0 using a captured CUDA Graph when `use_cuda_graph && prof.is_none()`.
+    pub fn decode_step(&mut self, token: u32, prof: Option<&mut ProfileStats>) -> Result<(usize, f32)> {
+        let start_pos = self.sessions[0].pos;
+        let kv_len = start_pos + 1;
+        self.sessions[0].ensure_pages(&mut self.kv_pool, kv_len, &self.stream)?;
         if !self.use_cuda_graph || prof.is_some() {
             return self.forward_chunk_argmax(&[token], prof);
         }
 
-        let start_pos = self.state.pos;
-        let kv_len = start_pos + 1;
         self.scratch.tokens.upload_async(0, &[token as i32], &self.stream)?;
         self.scratch.pos_dev.upload_async(0, &[start_pos as i32], &self.stream)?;
 
         if kv_len <= self.cfg.dsa_topk {
-            if self.decode_graph_full.is_none() {
+            if !self.decode_graph_full.contains_key(&0) {
                 let pos_ptr = self.scratch.pos_dev.raw() as *const c_void;
                 self.stream.begin_capture()?;
-                let res = self.enqueue_forward_body(1, 0, pos_ptr, 0, false, false, false, None);
+                let res = self.enqueue_forward_body(0, 1, 0, pos_ptr, 0, false, false, false, &[], None);
                 let graph = self.stream.end_capture()?;
                 res?;
-                self.decode_graph_full = Some(graph);
+                self.decode_graph_full.insert(0, graph);
             }
-            self.decode_graph_full.as_ref().unwrap().launch(&self.stream)?;
+            self.decode_graph_full.get(&0).unwrap().launch(&self.stream)?;
         } else {
             let bucket = ((kv_len + DSA_GRAPH_BUCKET - 1) / DSA_GRAPH_BUCKET) * DSA_GRAPH_BUCKET;
-            if !self.decode_graphs_dsa.contains_key(&bucket) {
+            if !self.decode_graphs_dsa.contains_key(&(0, bucket)) {
                 let pos_ptr = self.scratch.pos_dev.raw() as *const c_void;
                 self.stream.begin_capture()?;
-                let res = self.enqueue_forward_body(1, 0, pos_ptr, bucket, false, false, false, None);
+                let res = self.enqueue_forward_body(0, 1, 0, pos_ptr, bucket, false, false, false, &[], None);
                 let graph = self.stream.end_capture()?;
                 res?;
-                self.decode_graphs_dsa.insert(bucket, graph);
+                self.decode_graphs_dsa.insert((0, bucket), graph);
             }
-            self.decode_graphs_dsa.get(&bucket).unwrap().launch(&self.stream)?;
+            self.decode_graphs_dsa.get(&(0, bucket)).unwrap().launch(&self.stream)?;
         }
 
-        self.state.pos += 1;
+        self.sessions[0].pos += 1;
         self.stream.synchronize()?;
         let id = self.scratch.argmax_id.download()?[0] as usize;
         let val = self.scratch.argmax_val.download()?[0];

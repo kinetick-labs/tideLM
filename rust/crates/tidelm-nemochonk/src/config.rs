@@ -36,6 +36,21 @@ pub struct BlockSpec {
 }
 
 #[derive(Debug, Clone)]
+pub struct PixtralVisionConfig {
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub patch_size: usize,
+    pub spatial_merge_size: usize,
+    pub max_image_size: usize,
+    pub rope_theta: f32,
+    pub image_token_id: u32,
+    pub image_break_token_id: u32,
+    pub image_end_token_id: u32,
+}
+
+#[derive(Debug, Clone)]
 pub struct NemoChonkConfig {
     pub vocab_size: usize,
     pub hidden_size: usize,
@@ -84,6 +99,7 @@ pub struct NemoChonkConfig {
     pub num_smqa_layers: usize,
     pub num_moe_layers: usize,
     pub num_dense_layers: usize,
+    pub vision: Option<PixtralVisionConfig>,
 }
 
 impl NemoChonkConfig {
@@ -262,6 +278,22 @@ pub fn parse_config_value(raw: &Value) -> Result<NemoChonkConfig> {
         num_smqa_layers,
         num_moe_layers,
         num_dense_layers,
+        vision: raw.get("vision_encoder").and_then(|v| v.as_object()).map(|_| {
+            let ve = &raw["vision_encoder"];
+            PixtralVisionConfig {
+                hidden_size: u(ve, "hidden_size", 2048),
+                intermediate_size: u(ve, "intermediate_size", 6144),
+                num_hidden_layers: u(ve, "num_hidden_layers", 30),
+                num_attention_heads: u(ve, "num_attention_heads", 16),
+                patch_size: u(ve, "patch_size", 14),
+                spatial_merge_size: u(ve, "spatial_merge_size", 2),
+                max_image_size: u(ve, "max_image_size", u(ve, "image_size", 1540)),
+                rope_theta: f(ve, "rope_theta", 10000.0),
+                image_token_id: u(ve, "image_token_id", 10) as u32,
+                image_break_token_id: u(ve, "image_break_token_id", 12) as u32,
+                image_end_token_id: u(ve, "image_end_token_id", 13) as u32,
+            }
+        }),
     })
 }
 

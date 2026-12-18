@@ -161,7 +161,7 @@ fn main() -> BoxResult<()> {
     let st = Stream::new()?;
     let blas = Blas::new(st.raw())?;
     let members = Members::new()?;
-    let sc = Exl3Scratch::new(512, 8192, 8192 * 5120, 512 * 8192)?;
+    let sc = Exl3Scratch::new(512, 8192, 2 * 4 * 8 * 8192)?;
 
     println!("=== 1. DSV4.1 SAGE-REXL3 Dense Linear Checks (CB_MUL1, K2=2..12) ===");
     for &(name, k, n, k2) in &[

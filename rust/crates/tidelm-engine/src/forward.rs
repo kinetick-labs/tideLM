@@ -1565,7 +1565,7 @@ impl Resident {
         let full_head = if exl3::has_exl3_linear(ckpt, "head") {
             let hmat = Exl3Mat::load(&mut ld, &["head"], v, d, 0, v, 1)?;
             let blas = Blas::new(stream.raw())?;
-            let hsc = Exl3Scratch::new(512.min(d), d, d * v, 512.min(d) * v)?;
+            let hsc = Exl3Scratch::new(512.min(d), d, 1)?;
             eprintln!("head: dequantizing EXL3 head ({v} x {d}, K2={}) at boot", hmat.k2[0]);
             hmat.dequant_bf16(stream, &blas, &hsc)?
         } else {
@@ -2115,9 +2115,12 @@ impl Engine {
         // kernel's blocks launch while the one before finishes. 1.3-1.8 ms off a decode step on the
         // pair, bit-identical; TIDELM_PDL=0 turns it off. The GLM engine sets its own.
         let pdl = std::env::var("TIDELM_PDL").as_deref() != Ok("0");
+        let exl3_ef = std::env::var("TIDELM_EXL3_EVICT_FIRST").as_deref() != Ok("0");
         unsafe {
             ds_set_pdl(pdl as i32);
             fp4::fp4_moe_cuda_set_pdl(pdl as i32);
+            tidelm_kernels::exl3::exl3m_set_pdl(pdl as i32);
+            tidelm_kernels::exl3::exl3m_set_evict_first(exl3_ef as i32);
             tidelm_comm::roce::set_pdl(pdl);
         }
         let has_exl3_exp = exl3::checkpoint_has_exl3_experts(&ckpt);
@@ -2131,12 +2134,9 @@ impl Engine {
         let exl3_members = if has_exl3_lin { Some(Exl3Members::new()?) } else { None };
         let exl3_scratch = if has_exl3_lin {
             let max_k = (cfg.o_groups * cfg.o_lora_rank).max(d);
-            let max_kn = (cfg.q_lora_rank * cfg.n_heads * cfg.head_dim)
-                .max(cfg.o_groups * cfg.o_lora_rank * d)
-                .max(d * cfg.moe_inter_dim);
             let max_n = (cfg.n_heads * cfg.head_dim).max(d).max(cfg.moe_inter_dim);
-            let max_zn = (pmax * max_n).max(2 * 4 * exl3::MAX_DECODE_ROWS * max_n);
-            Some(Exl3Scratch::new(pmax.max(2 * exl3::MAX_DECODE_ROWS), max_k, max_kn, max_zn)?)
+            let max_zn = 2 * 4 * exl3::MAX_DECODE_ROWS * max_n;
+            Some(Exl3Scratch::new(pmax.max(2 * exl3::MAX_DECODE_ROWS), max_k, max_zn)?)
         } else { None };
         let exl3_moe = if has_exl3_exp {
             let max_slots = resident.as_ref().and_then(|r| r.exl3_experts.as_ref()).map(|x| x.arena.slots).unwrap_or(1);

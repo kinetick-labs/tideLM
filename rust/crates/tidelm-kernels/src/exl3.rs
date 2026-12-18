@@ -128,6 +128,27 @@ extern "C" {
                                      members: *const c_void, k: c_int, n: c_int, p: c_int, slots: c_int, nblocks: c_int,
                                      cb: c_int, hi: c_int, svh_g: *const c_void, svh_u: *const c_void, suh_d: *const c_void,
                                      suh_d_stride: c_int, limit: f32, xd: *mut c_void, s: CudaStream);
+    /// Fused decode gate+up+SwiGLU+rot_in at SK=1 (eliminates zup DRAM traffic and exl3m_gateup launch).
+    pub fn exl3m_grouped_gateup(x0: *const c_void, x1: *const c_void, tp0: *const c_void, tp1: *const c_void,
+                                k2_0: *const c_void, k2_1: *const c_void, uids: *const c_void, ucount: *const c_void,
+                                members: *const c_void, k: c_int, n: c_int, maxm: c_int, slots: c_int, nexp_max: c_int,
+                                pf: c_int, hi: c_int, cb: c_int, row_cap: c_int, svh_g: *const c_void,
+                                svh_u: *const c_void, suh_d: *const c_void, suh_d_stride: c_int, limit: f32,
+                                xd: *mut c_void, s: CudaStream);
+    /// Direct-dequant dense EXL3 prefill with fused fwht128 * svh epilogue (no FP16 weight unpack, no Z buffer).
+    pub fn exl3m_dense_prefill_fat(x: *const c_void, tr: *const c_void, svh: *const c_void, out: *mut c_void,
+                                   rows: c_int, k: c_int, n: c_int, out_ld: c_int, k2: c_int, cb: c_int,
+                                   out_bf16: c_int, s: CudaStream);
+    /// Prefill w2 with fused fwht128 * svh2 epilogue writing bf16 into zd_bf (halves zdn RAM & traffic).
+    pub fn exl3m_prefill_fat_down(x0: *const c_void, tp0: *const c_void, k2_0: *const c_void,
+                                  uids: *const c_void, ucount: *const c_void, members: *const c_void,
+                                  k: c_int, n: c_int, p: c_int, slots: c_int, nblocks: c_int,
+                                  cb: c_int, hi: c_int, svh_d: *const c_void, zd_bf: *mut c_void, s: CudaStream);
+    pub fn exl3m_down_combine_prerot(z_bf: *const c_void, pick: *const c_void, wts: *const c_void, out: *mut c_void,
+                                     rows: c_int, d: c_int, slots: c_int, s: CudaStream);
+    pub fn exl3m_down_combine_prerot_bf(z_bf: *const c_void, pick: *const c_void, wts: *const c_void,
+                                        sh: *const c_void, y: *mut c_void, rows: c_int, d: c_int, slots: c_int,
+                                        s: CudaStream);
     pub fn exl3m_gateup(z: *const c_void, pick: *const c_void, svh_g: *const c_void, svh_u: *const c_void,
                         suh_d: *const c_void, xd: *mut c_void, rows: c_int, p: c_int, n: c_int, sk: c_int,
                         slots: c_int, e: c_int, suh_d_stride: c_int, limit: f32, act_mode: c_int, s: CudaStream);

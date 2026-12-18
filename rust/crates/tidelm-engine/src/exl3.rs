@@ -5,16 +5,19 @@
 //! trellis shape [k/16, n/16, 8 * K2] in int16).
 
 use std::ffi::c_void;
+use std::sync::OnceLock;
 
 use tidelm_cuda::{memcpy_async, DeviceBuffer, PinnedBuffer, Stream, MEMCPY_HOST_TO_DEVICE};
-use tidelm_kernels::blas::{Blas, Mat, R_16F, R_32F};
+use tidelm_kernels::blas::Blas;
 use tidelm_kernels::ds41::{ds_quant_fp8_block32, ds_route_blocks, ds_route_large};
 use tidelm_kernels::exl3::{
-    exl3m_dense_out, exl3m_dense_rot, exl3m_down_combine, exl3m_down_combine_bf, exl3m_gateup,
-    exl3m_group, exl3m_grouped_cap, exl3m_grouped_out, exl3m_prefill_fat, exl3m_prefill_fat_gateup,
-    exl3m_prefill_fat_gateup_rot, exl3m_rot_in, CB_MCG, CB_MUL1, MAX_MEMBERS,
+    exl3m_dense_out, exl3m_dense_prefill_fat, exl3m_dense_rot, exl3m_down_combine,
+    exl3m_down_combine_bf, exl3m_down_combine_prerot, exl3m_down_combine_prerot_bf, exl3m_gateup,
+    exl3m_group, exl3m_grouped_cap, exl3m_grouped_gateup, exl3m_grouped_out, exl3m_prefill_fat,
+    exl3m_prefill_fat_down, exl3m_prefill_fat_gateup, exl3m_prefill_fat_gateup8,
+    exl3m_prefill_fat_gateup_rot, exl3m_rot_in, exl3m_rot_in8, CB_MCG, CB_MUL1, MAX_MEMBERS,
 };
-use tidelm_kernels::glm::{glm_count_live, glm_exl3_unpack_cb, glm_member_codes};
+use tidelm_kernels::glm::{glm_count_live, glm_member_codes};
 use tidelm_model::Checkpoint;
 
 use crate::weights::{Fp8, Loader, Tp};
@@ -23,8 +26,67 @@ use crate::Result;
 /// Maximum decode rows handled by the dense EXL3 grouped GEMV fast path.
 pub const MAX_DECODE_ROWS: usize = 8;
 
-/// Default EXL3 decode prefetch depth (register stages).
-const DECODE_PF: i32 = 2;
+/// Default EXL3 decode prefetch depth (-2 = 2-stage 16-byte cp.async through smem with L2 evict_first, bit-exact).
+const DECODE_PF_DENSE_DEFAULT: i32 = -2;
+const DECODE_PF_ROUTED_DEFAULT: i32 = -2;
+
+fn decode_pf_dense() -> i32 {
+    static PF: OnceLock<i32> = OnceLock::new();
+    *PF.get_or_init(|| {
+        std::env::var("TIDELM_EXL3_DECODE_PF")
+            .ok()
+            .and_then(|s| s.parse::<i32>().ok())
+            .filter(|&v| matches!(v, -3 | -2 | 1 | 2))
+            .unwrap_or(DECODE_PF_DENSE_DEFAULT)
+    })
+}
+
+fn decode_pf_routed() -> i32 {
+    static PF: OnceLock<i32> = OnceLock::new();
+    *PF.get_or_init(|| {
+        std::env::var("TIDELM_EXL3_ROUTED_PF")
+            .or_else(|_| std::env::var("TIDELM_EXL3_DECODE_PF"))
+            .ok()
+            .and_then(|s| s.parse::<i32>().ok())
+            .filter(|&v| matches!(v, -3 | -2 | 1 | 2))
+            .unwrap_or(DECODE_PF_ROUTED_DEFAULT)
+    })
+}
+
+/// Opt-in FP8 E4M3 gate/up prefill (TIDELM_FP8_GU=1; changes numerics, default OFF).
+pub fn fp8_gu_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TIDELM_FP8_GU").as_deref() == Ok("1"))
+}
+
+/// Fused decode w1+w3+SwiGLU+rot_in at SK=1 (default ON; TIDELM_EXL3_FUSE_W13=0 disables).
+fn fuse_w13_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TIDELM_EXL3_FUSE_W13").as_deref() == Ok("1"))
+}
+
+/// Adaptive split-K for routed EXL3 decode:
+/// - For p >= 12 (multi-token verify, e.g. 5 tokens x top-6 = 30 pairs, ~22 distinct experts),
+///   SK=1 already launches ~792 CTAs (gate+up) / ~880 CTAs (down), saturating GB10's 48 SMs
+///   without writing/reading 4x FP32 split-K partials.
+/// - For p < 12 (1-token decode, 6 experts), SK=(4, 2) keeps SMs full while halving down partials.
+/// Override with TIDELM_EXL3_SK=<n> (e.g. "4" for baseline 4,4 or "1" for always 1,1).
+fn routed_decode_splits(p: usize) -> (i32, i32) {
+    static OVERRIDE: OnceLock<Option<i32>> = OnceLock::new();
+    if let Some(sk) = *OVERRIDE.get_or_init(|| {
+        std::env::var("TIDELM_EXL3_SK")
+            .ok()
+            .and_then(|s| s.parse::<i32>().ok())
+            .filter(|&v| matches!(v, 1 | 2 | 4))
+    }) {
+        return (sk, sk);
+    }
+    if p >= 12 {
+        (1, 1)
+    } else {
+        (4, 2)
+    }
+}
 
 /// Expected scalar value of a REXL3 mul1 codebook marker tensor.
 pub const MUL1_MAGIC: u32 = 0x83DC_D12D;
@@ -137,18 +199,15 @@ impl Members {
 pub struct Exl3Scratch {
     /// rotated input fp16 [rows, max_k]
     pub xh: DeviceBuffer<u16>,
-    /// split-K partials / prefill fp32 output
+    /// decode split-K partials fp32 (prefill uses direct-dequant fused epilogue and never touches z or wq)
     pub z: DeviceBuffer<f32>,
-    /// prefill unpacked W_q fp16 [k, n]
-    pub wq: DeviceBuffer<u16>,
 }
 
 impl Exl3Scratch {
-    pub fn new(rows: usize, max_k: usize, max_kn: usize, max_zn: usize) -> Result<Self> {
+    pub fn new(rows: usize, max_k: usize, max_zn: usize) -> Result<Self> {
         Ok(Exl3Scratch {
             xh: DeviceBuffer::new(rows * max_k)?,
             z: DeviceBuffer::new(max_zn)?,
-            wq: DeviceBuffer::new(max_kn)?,
         })
     }
 }
@@ -274,7 +333,7 @@ impl Exl3Mat {
             g,
             k2: k2_list.clone(),
             split,
-            pf: DECODE_PF,
+            pf: decode_pf_dense(),
             nt: 8,
             cb,
             hi,
@@ -347,12 +406,13 @@ impl Exl3Mat {
         ck(unsafe { tidelm_cuda::ffi::cudaGetLastError() }, "exl3 decode")
     }
 
-    /// Prefill path (any row count): unpack each group's trellis to fp16, run cuBLAS GEMM, rotate out.
+    /// Prefill path (any row count): direct-dequant EXL3 dense GEMM with fused fwht128 * svh epilogue
+    /// (zero FP16 weight unpack DRAM traffic, supports all K2 including half-bit widths).
     #[allow(clippy::too_many_arguments)]
     pub fn prefill(
         &self,
         st: &Stream,
-        blas: &Blas,
+        _blas: &Blas,
         s: &Exl3Scratch,
         x: *const c_void,
         ldx: usize,
@@ -362,45 +422,26 @@ impl Exl3Mat {
         out_bf16: bool,
     ) -> Result<()> {
         let (k, n) = (self.k, self.n);
-        if rows * k > s.xh.len() || k * n > s.wq.len() || rows * n > s.z.len() {
-            return Err(format!("Exl3Mat::prefill {rows}x{k}x{n}: scratch too small").into());
+        if rows * k > s.xh.len() {
+            return Err(format!("Exl3Mat::prefill {rows}x{k}x{n}: xh scratch too small").into());
         }
         let out_ld = if ldy == 0 { self.g * n } else { ldy };
         let elem_bytes = if out_bf16 { 2 } else { 4 };
         for grp in 0..self.g {
-            if self.k2[grp] % 2 != 0 {
-                return Err(format!("Exl3Mat::prefill: half-bit K2={} not supported by dense unpack", self.k2[grp]).into());
-            }
-            let bits = self.k2[grp] / 2;
             unsafe {
                 exl3m_dense_rot(
                     x, ldx as i32, self.suh.ptr_at(grp * k), s.xh.raw(), rows as i32, k as i32, 1, 1, st.raw(),
                 );
             }
             let tr = unsafe { (self.tr.raw() as *const u8).add(grp * self.tr_bytes) } as *const c_void;
-            ck(
-                unsafe { glm_exl3_unpack_cb(st.raw(), tr, k as i32, n as i32, bits, self.cb, s.wq.raw()) },
-                "exl3 unpack",
-            )?;
-            blas.gemm_rm(
-                rows,
-                n,
-                k,
-                Mat { ptr: s.xh.raw(), ty: R_16F, ld: k as i64 },
-                Mat { ptr: s.wq.raw(), ty: R_16F, ld: n as i64 },
-                false,
-                s.z.raw(),
-                R_32F,
-                n as i64,
-            )?;
             let dst = unsafe { (out as *mut u8).add(grp * n * elem_bytes) } as *mut c_void;
             unsafe {
-                exl3m_dense_out(
-                    s.z.raw(), self.svh.ptr_at(grp * n), dst, rows as i32, n as i32, 1, 1,
-                    out_bf16 as i32, out_ld as i32, st.raw(),
+                exl3m_dense_prefill_fat(
+                    s.xh.raw(), tr, self.svh.ptr_at(grp * n), dst, rows as i32, k as i32, n as i32,
+                    out_ld as i32, self.k2[grp], self.cb, out_bf16 as i32, st.raw(),
                 );
             }
-            ck(unsafe { tidelm_cuda::ffi::cudaGetLastError() }, "exl3 prefill")?;
+            ck(unsafe { tidelm_cuda::ffi::cudaGetLastError() }, "exl3 dense prefill")?;
         }
         Ok(())
     }
@@ -815,16 +856,24 @@ impl Exl3MoeScratch {
         let sk_dn = 4usize;
         let mem_len = (max_p * MAX_MEMBERS as usize).max(max_blocks * 64);
         let decode_p = 64usize.min(max_p);
-        let zup_len = (2 * sk_up * decode_p * inter).max(2 * max_p * inter);
-        let zdn_len = (sk_dn * decode_p * dim).max(max_p * dim);
+        // Prefill uses exl3m_prefill_fat_gateup_rot (writes directly to xh2, never touches xh0/xh1/zup)
+        // or opt-in TIDELM_FP8_GU=1 (exl3m_rot_in8 writes max_p*(dim + 4) bytes into xh0/xh1, still never touches zup).
+        let xh_len = if fp8_gu_enabled() {
+            (max_p * (dim + 4)).div_ceil(2).max(decode_p * dim)
+        } else {
+            decode_p * dim
+        };
+        let zup_len = 2 * sk_up * decode_p * inter;
+        // Prefill w2 uses exl3m_prefill_fat_down (fused fwht128 * svh2 -> bf16), halving prefill zdn RAM (-40 MiB).
+        let zdn_len = (sk_dn * decode_p * dim).max((max_p * dim).div_ceil(2));
         Ok(Exl3MoeScratch {
             uids: DeviceBuffer::new(max_p.max(max_blocks).max(1))?,
             ucount: DeviceBuffer::new(1)?,
             members: DeviceBuffer::new(mem_len.max(1))?,
-            xh0: DeviceBuffer::new(max_p * dim)?,
-            xh1: DeviceBuffer::new(max_p * dim)?,
+            xh0: DeviceBuffer::new(xh_len.max(1))?,
+            xh1: DeviceBuffer::new(xh_len.max(1))?,
             xh2: DeviceBuffer::new(max_p * inter)?,
-            zup: DeviceBuffer::new(zup_len)?,
+            zup: DeviceBuffer::new(zup_len.max(1))?,
             zdn: DeviceBuffer::new(zdn_len)?,
             block_slot: DeviceBuffer::new(max_blocks.max(1))?,
             block_pair: DeviceBuffer::new(max_blocks.max(1) * 64)?,
@@ -857,29 +906,38 @@ pub fn run_exl3_moe(
     let decode = p <= 64;
 
     if decode {
-        let sk_up = 4i32;
-        let sk_dn = 4i32;
+        let (sk_up, sk_dn) = routed_decode_splits(p);
+        let pf = decode_pf_routed();
         unsafe {
             exl3m_group(pick, sc.uids.raw(), sc.ucount.raw(), sc.members.raw(), t as i32, k as i32, slots, MAX_MEMBERS, sr);
             exl3m_rot_in(
                 x, d as i32, pick, arena.suh1.raw(), arena.suh3.raw(), sc.xh0.raw(), sc.xh1.raw(),
                 t as i32, d as i32, k as i32, slots, 1, sr,
             );
-            exl3m_grouped_cap(
-                sc.xh0.raw(), sc.xh1.raw(), arena.tp1.raw(), arena.tp3.raw(), arena.k2_1.raw(), arena.k2_3.raw(),
-                sc.uids.raw(), sc.ucount.raw(), sc.members.raw(), sc.zup.raw(),
-                d as i32, inter as i32, p as i32, sk_up, MAX_MEMBERS, k as i32, p as i32,
-                2, 8, 4, DECODE_PF, 2, hi, arena.cb, t as i32, sr,
-            );
-            exl3m_gateup(
-                sc.zup.raw(), pick, arena.svh1.raw(), arena.svh3.raw(), arena.suh2.raw(), sc.xh2.raw(),
-                t as i32, p as i32, inter as i32, sk_up, k as i32, slots, inter as i32, swiglu_limit, 0, sr,
-            );
+            if sk_up == 1 && fuse_w13_enabled() && hi <= 8 && (arena.cb == CB_MUL1 || arena.cb == CB_MCG) {
+                exl3m_grouped_gateup(
+                    sc.xh0.raw(), sc.xh1.raw(), arena.tp1.raw(), arena.tp3.raw(), arena.k2_1.raw(), arena.k2_3.raw(),
+                    sc.uids.raw(), sc.ucount.raw(), sc.members.raw(),
+                    d as i32, inter as i32, MAX_MEMBERS, k as i32, p as i32, pf, hi, arena.cb, t as i32,
+                    arena.svh1.raw(), arena.svh3.raw(), arena.suh2.raw(), inter as i32, swiglu_limit, sc.xh2.raw(), sr,
+                );
+            } else {
+                exl3m_grouped_cap(
+                    sc.xh0.raw(), sc.xh1.raw(), arena.tp1.raw(), arena.tp3.raw(), arena.k2_1.raw(), arena.k2_3.raw(),
+                    sc.uids.raw(), sc.ucount.raw(), sc.members.raw(), sc.zup.raw(),
+                    d as i32, inter as i32, p as i32, sk_up, MAX_MEMBERS, k as i32, p as i32,
+                    2, 8, 4, pf, 2, hi, arena.cb, t as i32, sr,
+                );
+                exl3m_gateup(
+                    sc.zup.raw(), pick, arena.svh1.raw(), arena.svh3.raw(), arena.suh2.raw(), sc.xh2.raw(),
+                    t as i32, p as i32, inter as i32, sk_up, k as i32, slots, inter as i32, swiglu_limit, 0, sr,
+                );
+            }
             exl3m_grouped_cap(
                 sc.xh2.raw(), sc.xh2.raw(), arena.tp2.raw(), arena.tp2.raw(), arena.k2_2.raw(), arena.k2_2.raw(),
                 sc.uids.raw(), sc.ucount.raw(), sc.members.raw(), sc.zdn.raw(),
                 inter as i32, d as i32, p as i32, sk_dn, MAX_MEMBERS, k as i32, p as i32,
-                1, 8, 4, DECODE_PF, 2, hi, arena.cb, t as i32, sr,
+                1, 8, 4, pf, 2, hi, arena.cb, t as i32, sr,
             );
             if sh.is_null() {
                 exl3m_down_combine(
@@ -916,40 +974,71 @@ pub fn run_exl3_moe(
     )?;
     let reach = arena.slots.min(385);
     let nexp = unsafe { ds_route_blocks(p as i32, reach as i32, 64) }.min(nb);
+    let use_fp8_gu = fp8_gu_enabled() && d % 128 == 0 && d <= 8192;
     unsafe {
-        let folded = exl3m_prefill_fat_gateup_rot(
-            x, d as i32, arena.suh1.raw(), arena.suh3.raw(), arena.tp1.raw(), arena.tp3.raw(),
-            arena.k2_1.raw(), arena.k2_3.raw(), sc.block_slot.raw(), sc.ucount.raw(), sc.members.raw(),
-            d as i32, inter as i32, p as i32, k as i32, nexp, arena.cb, hi,
-            arena.svh1.raw(), arena.svh3.raw(), arena.suh2.raw(), inter as i32, swiglu_limit, sc.xh2.raw(), sr,
-        ) != 0;
-        if !folded {
-            exl3m_rot_in(
+        if use_fp8_gu {
+            exl3m_rot_in8(
                 x, d as i32, pick, arena.suh1.raw(), arena.suh3.raw(), sc.xh0.raw(), sc.xh1.raw(),
-                t as i32, d as i32, k as i32, slots, 1, sr,
+                t as i32, d as i32, k as i32, 1, sr,
             );
-            exl3m_prefill_fat_gateup(
+            exl3m_prefill_fat_gateup8(
                 sc.xh0.raw(), sc.xh1.raw(), arena.tp1.raw(), arena.tp3.raw(), arena.k2_1.raw(), arena.k2_3.raw(),
                 sc.block_slot.raw(), sc.ucount.raw(), sc.members.raw(),
                 d as i32, inter as i32, p as i32, k as i32, nexp, arena.cb, hi,
                 arena.svh1.raw(), arena.svh3.raw(), arena.suh2.raw(), inter as i32, swiglu_limit, sc.xh2.raw(), sr,
             );
-        }
-        exl3m_prefill_fat(
-            sc.xh2.raw(), sc.xh2.raw(), arena.tp2.raw(), arena.tp2.raw(), arena.k2_2.raw(), arena.k2_2.raw(),
-            sc.block_slot.raw(), sc.ucount.raw(), sc.members.raw(), sc.zdn.raw(),
-            inter as i32, d as i32, p as i32, k as i32, nexp, 1, arena.cb, hi, sr,
-        );
-        if sh.is_null() {
-            exl3m_down_combine(
-                sc.zdn.raw(), pick, arena.svh2.raw(), wts, out,
-                t as i32, p as i32, d as i32, 1, k as i32, slots, sr,
-            );
         } else {
-            exl3m_down_combine_bf(
-                sc.zdn.raw(), pick, arena.svh2.raw(), wts, sh, out,
-                t as i32, p as i32, d as i32, 1, k as i32, slots, sr,
+            let folded = exl3m_prefill_fat_gateup_rot(
+                x, d as i32, arena.suh1.raw(), arena.suh3.raw(), arena.tp1.raw(), arena.tp3.raw(),
+                arena.k2_1.raw(), arena.k2_3.raw(), sc.block_slot.raw(), sc.ucount.raw(), sc.members.raw(),
+                d as i32, inter as i32, p as i32, k as i32, nexp, arena.cb, hi,
+                arena.svh1.raw(), arena.svh3.raw(), arena.suh2.raw(), inter as i32, swiglu_limit, sc.xh2.raw(), sr,
+            ) != 0;
+            if !folded {
+                if sc.xh0.len() < p * d || sc.xh1.len() < p * d {
+                    return Err(format!("exl3 moe prefill: folded gateup_rot unavailable and xh0/xh1 trimmed (need {}, have {})", p * d, sc.xh0.len()).into());
+                }
+                exl3m_rot_in(
+                    x, d as i32, pick, arena.suh1.raw(), arena.suh3.raw(), sc.xh0.raw(), sc.xh1.raw(),
+                    t as i32, d as i32, k as i32, slots, 1, sr,
+                );
+                exl3m_prefill_fat_gateup(
+                    sc.xh0.raw(), sc.xh1.raw(), arena.tp1.raw(), arena.tp3.raw(), arena.k2_1.raw(), arena.k2_3.raw(),
+                    sc.block_slot.raw(), sc.ucount.raw(), sc.members.raw(),
+                    d as i32, inter as i32, p as i32, k as i32, nexp, arena.cb, hi,
+                    arena.svh1.raw(), arena.svh3.raw(), arena.suh2.raw(), inter as i32, swiglu_limit, sc.xh2.raw(), sr,
+                );
+            }
+        }
+        if (arena.cb == CB_MUL1 || arena.cb == CB_MCG) && hi <= 8 && d % 256 == 0 {
+            exl3m_prefill_fat_down(
+                sc.xh2.raw(), arena.tp2.raw(), arena.k2_2.raw(),
+                sc.block_slot.raw(), sc.ucount.raw(), sc.members.raw(),
+                inter as i32, d as i32, p as i32, k as i32, nexp, arena.cb, hi,
+                arena.svh2.raw(), sc.zdn.raw(), sr,
             );
+            if sh.is_null() {
+                exl3m_down_combine_prerot(sc.zdn.raw(), pick, wts, out, t as i32, d as i32, k as i32, sr);
+            } else {
+                exl3m_down_combine_prerot_bf(sc.zdn.raw(), pick, wts, sh, out, t as i32, d as i32, k as i32, sr);
+            }
+        } else {
+            exl3m_prefill_fat(
+                sc.xh2.raw(), sc.xh2.raw(), arena.tp2.raw(), arena.tp2.raw(), arena.k2_2.raw(), arena.k2_2.raw(),
+                sc.block_slot.raw(), sc.ucount.raw(), sc.members.raw(), sc.zdn.raw(),
+                inter as i32, d as i32, p as i32, k as i32, nexp, 1, arena.cb, hi, sr,
+            );
+            if sh.is_null() {
+                exl3m_down_combine(
+                    sc.zdn.raw(), pick, arena.svh2.raw(), wts, out,
+                    t as i32, p as i32, d as i32, 1, k as i32, slots, sr,
+                );
+            } else {
+                exl3m_down_combine_bf(
+                    sc.zdn.raw(), pick, arena.svh2.raw(), wts, sh, out,
+                    t as i32, p as i32, d as i32, 1, k as i32, slots, sr,
+                );
+            }
         }
     }
     ck(unsafe { tidelm_cuda::ffi::cudaGetLastError() }, "exl3 moe prefill")

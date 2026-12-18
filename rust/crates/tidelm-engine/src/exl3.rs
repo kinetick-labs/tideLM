@@ -331,9 +331,16 @@ impl Exl3Mat {
                     uids, count, members, s.z.raw(), k as i32, n as i32, r as i32, self.split as i32, MAX_MEMBERS,
                     g as i32, g as i32, 1, self.nt as i32, 4, self.pf, 2, self.hi, self.cb, rows as i32, st.raw(),
                 );
+                let dense_ld = if ldy == 0 || ldy == n * g {
+                    0
+                } else if g == 1 {
+                    ldy
+                } else {
+                    return Err(format!("Exl3Mat::decode: g={g} requires tight ldy (got {ldy}, expected {})", n * g).into());
+                };
                 exl3m_dense_out(
                     s.z.raw(), self.svh.raw(), out, r as i32, n as i32, self.split as i32, g as i32,
-                    out_bf16 as i32, ldy as i32, st.raw(),
+                    out_bf16 as i32, dense_ld as i32, st.raw(),
                 );
             }
         }
@@ -797,6 +804,7 @@ pub struct Exl3MoeScratch {
     pub block_pair: DeviceBuffer<i32>,
     pub block_route: DeviceBuffer<i32>,
     pub route_work: DeviceBuffer<i32>,
+    pub sh_f32: DeviceBuffer<f32>,
 }
 
 impl Exl3MoeScratch {
@@ -822,6 +830,7 @@ impl Exl3MoeScratch {
             block_pair: DeviceBuffer::new(max_blocks.max(1) * 64)?,
             block_route: DeviceBuffer::new(max_blocks.max(1) * 64)?,
             route_work: DeviceBuffer::new(3 * max_slots.max(1))?,
+            sh_f32: DeviceBuffer::new(max_rows.max(1) * dim)?,
         })
     }
 }

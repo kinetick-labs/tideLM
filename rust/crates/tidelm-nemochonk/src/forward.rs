@@ -24,7 +24,7 @@ pub fn configure_kernels(pdl: bool, evict_first: bool) {
     unsafe {
         exl3m_set_pdl(pdl as i32);
         exl3m_set_evict_first(evict_first as i32);
-        nc_set_pdl(pdl as i32);
+        nc_set_pdl(0); // nemochonk.cu kernels do not call cudaGridDependencySynchronize()
     }
 }
 

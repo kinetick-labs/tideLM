@@ -112,7 +112,7 @@ impl Members {
                 let base = ((g - 1) * MAX_DECODE_ROWS + rows - 1) * 32;
                 for grp in 0..g {
                     for r in 0..rows {
-                        t[base + grp * 16 + r] = ((r * g + grp) as i32) * 32;
+                        t[base + grp * 16 + r] = (r * 32 + grp) as i32;
                     }
                 }
             }

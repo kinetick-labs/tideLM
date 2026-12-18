@@ -14,7 +14,7 @@ use tidelm_kernels::exl3::{
     exl3m_group, exl3m_grouped_cap, exl3m_grouped_out, exl3m_prefill_fat, exl3m_prefill_fat_gateup,
     exl3m_prefill_fat_gateup_rot, exl3m_rot_in, CB_MCG, CB_MUL1, MAX_MEMBERS,
 };
-use tidelm_kernels::glm::glm_exl3_unpack_cb;
+use tidelm_kernels::glm::{glm_count_live, glm_exl3_unpack_cb, glm_member_codes};
 use tidelm_model::Checkpoint;
 
 use crate::weights::{Fp8, Loader, Tp};
@@ -820,7 +820,7 @@ impl Exl3MoeScratch {
             zdn: DeviceBuffer::new(zdn_len)?,
             block_slot: DeviceBuffer::new(max_blocks.max(1))?,
             block_pair: DeviceBuffer::new(max_blocks.max(1) * 64)?,
-            block_route: DeviceBuffer::new(2)?,
+            block_route: DeviceBuffer::new(max_blocks.max(1) * 64)?,
             route_work: DeviceBuffer::new(3 * max_slots.max(1))?,
         })
     }
@@ -897,11 +897,21 @@ pub fn run_exl3_moe(
         },
         "exl3 moe route_large",
     )?;
+    ck(
+        unsafe { glm_member_codes(sr, sc.block_pair.raw(), nb * 64, k as i32, sc.members.raw()) },
+        "exl3 moe member codes",
+    )?;
+    ck(
+        unsafe { glm_count_live(sr, sc.block_slot.raw(), nb, sc.ucount.raw()) },
+        "exl3 moe live blocks",
+    )?;
+    let reach = arena.slots.min(385);
+    let nexp = unsafe { ds_route_blocks(p as i32, reach as i32, 64) }.min(nb);
     unsafe {
         let folded = exl3m_prefill_fat_gateup_rot(
             x, d as i32, arena.suh1.raw(), arena.suh3.raw(), arena.tp1.raw(), arena.tp3.raw(),
-            arena.k2_1.raw(), arena.k2_3.raw(), sc.block_slot.raw(), sc.block_route.raw(), sc.block_pair.raw(),
-            d as i32, inter as i32, p as i32, k as i32, nb, arena.cb, hi,
+            arena.k2_1.raw(), arena.k2_3.raw(), sc.block_slot.raw(), sc.ucount.raw(), sc.members.raw(),
+            d as i32, inter as i32, p as i32, k as i32, nexp, arena.cb, hi,
             arena.svh1.raw(), arena.svh3.raw(), arena.suh2.raw(), inter as i32, swiglu_limit, sc.xh2.raw(), sr,
         ) != 0;
         if !folded {
@@ -911,15 +921,15 @@ pub fn run_exl3_moe(
             );
             exl3m_prefill_fat_gateup(
                 sc.xh0.raw(), sc.xh1.raw(), arena.tp1.raw(), arena.tp3.raw(), arena.k2_1.raw(), arena.k2_3.raw(),
-                sc.block_slot.raw(), sc.block_route.raw(), sc.block_pair.raw(),
-                d as i32, inter as i32, p as i32, k as i32, nb, arena.cb, hi,
+                sc.block_slot.raw(), sc.ucount.raw(), sc.members.raw(),
+                d as i32, inter as i32, p as i32, k as i32, nexp, arena.cb, hi,
                 arena.svh1.raw(), arena.svh3.raw(), arena.suh2.raw(), inter as i32, swiglu_limit, sc.xh2.raw(), sr,
             );
         }
         exl3m_prefill_fat(
             sc.xh2.raw(), sc.xh2.raw(), arena.tp2.raw(), arena.tp2.raw(), arena.k2_2.raw(), arena.k2_2.raw(),
-            sc.block_slot.raw(), sc.block_route.raw(), sc.block_pair.raw(), sc.zdn.raw(),
-            inter as i32, d as i32, p as i32, k as i32, nb, 1, arena.cb, hi, sr,
+            sc.block_slot.raw(), sc.ucount.raw(), sc.members.raw(), sc.zdn.raw(),
+            inter as i32, d as i32, p as i32, k as i32, nexp, 1, arena.cb, hi, sr,
         );
         if sh.is_null() {
             exl3m_down_combine(

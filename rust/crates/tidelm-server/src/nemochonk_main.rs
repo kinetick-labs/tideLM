@@ -200,6 +200,11 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
                 let mut dec_prof = ProfileStats::default();
                 let _ = engine.decode_step_argmax(tok0 as u32, Some(&mut dec_prof))?;
                 dec_prof.print_report(&format!("decode_ctx_{n_tok}"), 1);
+                if active_mtp > 0 {
+                    engine.reset()?;
+                    let (mt0, _) = engine.prefill_for_mtp(&prompt)?;
+                    engine.profile_mtp_round(mt0 as u32, active_mtp)?;
+                }
             }
         }
         return Ok(());

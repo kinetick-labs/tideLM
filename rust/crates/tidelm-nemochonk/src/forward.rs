@@ -7,7 +7,7 @@ use tidelm_cuda::{memcpy_async, DeviceBuffer, Event, GraphExec, Stream, MEMCPY_D
 use tidelm_kernels::ds41::{ds_linear_bf16, ds_mma_bf16, ds_route_blocks, ds_route_large};
 use tidelm_kernels::exl3::{
     exl3m_dense_out, exl3m_dense_prefill_fat, exl3m_dense_rot, exl3m_down_combine_bf,
-    exl3m_group, exl3m_grouped, exl3m_grouped_cap, exl3m_prefill_fat, exl3m_rot_in,
+    exl3m_group, exl3m_grouped_cap, exl3m_grouped_out, exl3m_prefill_fat, exl3m_rot_in,
     exl3m_set_evict_first, exl3m_set_pdl, MAX_MEMBERS,
 };
 use tidelm_kernels::glm::{glm_count_live, glm_member_codes};
@@ -159,8 +159,15 @@ impl Scratch {
         let max_p = max_m * topk;
         let max_blocks = unsafe { ds_route_blocks(max_p as i32, cfg.moe_num_experts as i32, 64) } as usize;
         let mem_len = (cfg.moe_num_experts * MAX_MEMBERS as usize).max(max_blocks * 64);
-        let single_mem: Vec<i32> = (0..EXL3_DECODE_MAX_M as i32).map(|r| r * 32).collect();
-        let single_cnts: Vec<i32> = (0..=EXL3_DECODE_MAX_M as i32).collect();
+        // Per-rows member table: for rows=r (1..=16), entries 0..r are i*32 and r..16 are -1 sentinel.
+        // Without -1 sentinels, exl3m_grouped_out writes RMAX rows (up to 4/8/16) instead of `rows`!
+        let mut single_mem: Vec<i32> = vec![-1i32; (EXL3_DECODE_MAX_M + 1) * (MAX_MEMBERS as usize)];
+        for r in 1..=EXL3_DECODE_MAX_M {
+            for i in 0..r {
+                single_mem[r * (MAX_MEMBERS as usize) + i] = (i as i32) * 32;
+            }
+        }
+        let single_cnts: Vec<i32> = vec![1i32; EXL3_DECODE_MAX_M + 1];
         let dsa_scores_cap = ((max_seq.max(cfg.dsa_topk) + DSA_GRAPH_BUCKET - 1) / DSA_GRAPH_BUCKET) * DSA_GRAPH_BUCKET;
         let max_verify = MAX_MTP_SNAPS + 1;
         Ok(Self {
@@ -280,21 +287,52 @@ impl NemoChonkEngine {
         unsafe {
             exl3m_dense_rot(x, ldx as i32, w.suh.raw(), self.scratch.exl3_xh.raw(), rows as i32, w.k as i32, 1, 1, st);
             if rows <= EXL3_DECODE_MAX_M {
-                exl3m_grouped_cap(
-                    self.scratch.exl3_xh.raw(), self.scratch.exl3_xh.raw(),
-                    w.ptr_table.raw(), w.ptr_table.raw(),
-                    w.k2_table.raw(), w.k2_table.raw(),
-                    self.scratch.exl3_single_uid.raw(),
-                    self.scratch.exl3_single_cnts.ptr_at(rows),
-                    self.scratch.exl3_single_mem.raw(),
-                    self.scratch.exl3_z.raw(),
-                    w.k as i32, w.n as i32, rows as i32, 1, MAX_MEMBERS,
-                    1, 1, 1, 8, 4, -2, 2, w.k2, w.cb, rows as i32, st,
-                );
-                exl3m_dense_out(
-                    self.scratch.exl3_z.raw(), w.svh.raw(), out,
-                    rows as i32, w.n as i32, 1, 1, out_bf16 as i32, ldy as i32, st,
-                );
+                // Saturate all 48 GB10 SMs on small/medium-N dense projections:
+                // - N<=256 (wk/wv/idx_wk): nt=4, SK=8 -> 16-32 CTAs
+                // - N<=768 (moe.down_proj): nt=4, SK=4 -> 48 CTAs (1 full wave)
+                // - N==3072 (gdp.out, moe.up/shared_w2, dense.w2): nt=8, SK=4 -> 96 CTAs (2 full waves)
+                // - N==4096 (smqa.wq, moe.shared_w1): nt=8, SK=3 -> 96 CTAs (2 full waves)
+                let (sk, nt) = if w.n <= 256 && w.k % 512 == 0 {
+                    (8, 4)
+                } else if w.n <= 768 && w.k % 256 == 0 {
+                    (4, 4)
+                } else if w.n <= 3072 && w.k % 256 == 0 {
+                    (4, 8)
+                } else if w.n == 4096 && w.k % 192 == 0 {
+                    (3, 8)
+                } else {
+                    (1, 8)
+                };
+                if sk == 1 && nt == 8 && (ldy == 0 || ldy == w.n) {
+                    exl3m_grouped_out(
+                        self.scratch.exl3_xh.raw(), self.scratch.exl3_xh.raw(),
+                        w.ptr_table.raw(), w.ptr_table.raw(),
+                        w.k2_table.raw(), w.k2_table.raw(),
+                        self.scratch.exl3_single_uid.raw(),
+                        self.scratch.exl3_single_cnts.ptr_at(rows),
+                        self.scratch.exl3_single_mem.ptr_at(rows * (MAX_MEMBERS as usize)),
+                        self.scratch.exl3_z.raw(),
+                        w.k as i32, w.n as i32, rows as i32, 1, MAX_MEMBERS,
+                        1, 1, 1, 8, 4, -2, 2, w.k2, w.cb, rows as i32,
+                        w.svh.raw(), out, out_bf16 as i32, st,
+                    );
+                } else {
+                    exl3m_grouped_cap(
+                        self.scratch.exl3_xh.raw(), self.scratch.exl3_xh.raw(),
+                        w.ptr_table.raw(), w.ptr_table.raw(),
+                        w.k2_table.raw(), w.k2_table.raw(),
+                        self.scratch.exl3_single_uid.raw(),
+                        self.scratch.exl3_single_cnts.ptr_at(rows),
+                        self.scratch.exl3_single_mem.ptr_at(rows * (MAX_MEMBERS as usize)),
+                        self.scratch.exl3_z.raw(),
+                        w.k as i32, w.n as i32, rows as i32, sk, MAX_MEMBERS,
+                        1, 1, 1, nt, 4, -2, 2, w.k2, w.cb, rows as i32, st,
+                    );
+                    exl3m_dense_out(
+                        self.scratch.exl3_z.raw(), w.svh.raw(), out,
+                        rows as i32, w.n as i32, sk, 1, out_bf16 as i32, ldy as i32, st,
+                    );
+                }
             } else {
                 exl3m_dense_prefill_fat(
                     self.scratch.exl3_xh.raw(), w.trellis.raw(), w.svh.raw(), out,
@@ -335,28 +373,29 @@ impl NemoChonkEngine {
                     self.scratch.exl3_ucount.raw(), self.scratch.exl3_members.raw(),
                     rows as i32, slots, e, MAX_MEMBERS, st,
                 );
-                exl3m_grouped(
+                let nexp_cap = p.min(e);
+                exl3m_grouped_cap(
                     self.scratch.exl3_xh.raw(), self.scratch.exl3_xh.raw(),
                     bank.up_ptrs.raw(), bank.up_ptrs.raw(),
                     bank.k2_table.raw(), bank.k2_table.raw(),
                     self.scratch.exl3_uids.raw(), self.scratch.exl3_ucount.raw(),
                     self.scratch.exl3_members.raw(), self.scratch.exl3_z.raw(),
                     bank.latent_dim as i32, bank.hidden_dim as i32, p, 1, MAX_MEMBERS,
-                    slots, e, 1, 8, 4, -2, 2, bank.k2, bank.cb, st,
+                    slots, nexp_cap, 1, 8, 4, -2, 2, bank.k2, bank.cb, rows as i32, st,
                 );
                 ck(nc_moe_up_clamped_relu2_rot_in(
                     st, self.scratch.exl3_z.raw(), self.scratch.moe_ids.raw(),
                     bank.up_svh.raw(), bank.dn_suh.raw(), self.scratch.exl3_xd.raw(),
                     p, bank.hidden_dim as i32, 1, self.cfg.activation_clamp_scale,
                 ), "nc_moe_up_clamped_relu2_rot_in")?;
-                exl3m_grouped(
+                exl3m_grouped_cap(
                     self.scratch.exl3_xd.raw(), self.scratch.exl3_xd.raw(),
                     bank.dn_ptrs.raw(), bank.dn_ptrs.raw(),
                     bank.k2_table.raw(), bank.k2_table.raw(),
                     self.scratch.exl3_uids.raw(), self.scratch.exl3_ucount.raw(),
                     self.scratch.exl3_members.raw(), self.scratch.exl3_z.raw(),
                     bank.hidden_dim as i32, bank.latent_dim as i32, p, 1, MAX_MEMBERS,
-                    slots, e, 1, 8, 4, -2, 2, bank.k2, bank.cb, st,
+                    slots, nexp_cap, 1, 8, 4, -2, 2, bank.k2, bank.cb, rows as i32, st,
                 );
             } else {
                 let nb = ds_route_blocks(p, e, 64);
@@ -476,12 +515,14 @@ impl NemoChonkEngine {
                     self.bf16_linear(&gdp.decay_beta, self.scratch.x.raw(), m, self.scratch.gdp_db.raw(), std::ptr::null_mut())?;
                     if let Some(p) = prof.as_deref_mut() { p.gdp_proj_ms += mark_end(&ev_a, &ev_b)?; }
 
-                    let gstate = &self.state.gdp[spec.mixer_slot];
+                    let gslot = spec.mixer_slot;
+                    let g_conv = self.state.gdp_conv_ptr(gslot);
+                    let g_s = self.state.gdp_s_ptr(gslot);
                     mark_start(&ev_a)?;
                     if save_gdp_snaps && m > 1 {
-                        ck(unsafe { nc_gdp_conv1d_silu_snap_bf16(st, self.scratch.gdp_qkv.raw(), c as i64, gdp.conv_weight.raw(), gstate.conv.raw(), self.scratch.gdp_y.raw(), gstate.conv_snaps.raw(), gstate.conv_elems as i64, m as i32, c as i32) }, "gdp_conv1d_snap")?;
+                        ck(unsafe { nc_gdp_conv1d_silu_snap_bf16(st, self.scratch.gdp_qkv.raw(), c as i64, gdp.conv_weight.raw(), g_conv, self.scratch.gdp_y.raw(), self.state.gdp_conv_snap_base(gslot), self.state.gdp_conv_snap_stride(), m as i32, c as i32) }, "gdp_conv1d_snap")?;
                     } else {
-                        ck(unsafe { nc_gdp_conv1d_silu_bf16(st, self.scratch.gdp_qkv.raw(), c as i64, gdp.conv_weight.raw(), gstate.conv.raw(), self.scratch.gdp_y.raw(), m as i32, c as i32) }, "gdp_conv1d")?;
+                        ck(unsafe { nc_gdp_conv1d_silu_bf16(st, self.scratch.gdp_qkv.raw(), c as i64, gdp.conv_weight.raw(), g_conv, self.scratch.gdp_y.raw(), m as i32, c as i32) }, "gdp_conv1d")?;
                     }
                     let (has_lb, lb) = match self.cfg.gdp_decay_lower_bound { Some(v) => (1, v), None => (0, 0.0) };
                     ck(unsafe { nc_gdp_decay_beta_f32(st, self.scratch.gdp_db.raw(), 0, gdp.a_log.raw(), gdp.dt_bias.raw(), self.scratch.gdp_g.raw(), self.scratch.gdp_beta.raw(), m as i32, self.cfg.gdp_n_v_heads as i32, self.cfg.gdp_num_householder as i32, has_lb, lb) }, "gdp_decay_beta")?;
@@ -489,9 +530,9 @@ impl NemoChonkEngine {
 
                     mark_start(&ev_a)?;
                     if save_gdp_snaps && m > 1 {
-                        ck(unsafe { nc_gdp_recurrence_snap_bf16(st, self.scratch.gdp_y.raw(), c as i64, self.scratch.gdp_g.raw(), self.scratch.gdp_beta.raw(), gstate.s.raw(), self.scratch.gdp_o.raw(), gstate.s_snaps.raw(), gstate.s_elems as i64, m as i32, self.cfg.gdp_n_v_heads as i32, self.cfg.gdp_v_head_dim as i32, self.cfg.gdp_num_householder as i32, q_dim as i32, k_dim as i32) }, "gdp_recurrence_snap")?;
+                        ck(unsafe { nc_gdp_recurrence_snap_bf16(st, self.scratch.gdp_y.raw(), c as i64, self.scratch.gdp_g.raw(), self.scratch.gdp_beta.raw(), g_s, self.scratch.gdp_o.raw(), self.state.gdp_s_snap_base(gslot), self.state.gdp_s_snap_stride(), m as i32, self.cfg.gdp_n_v_heads as i32, self.cfg.gdp_v_head_dim as i32, self.cfg.gdp_num_householder as i32, q_dim as i32, k_dim as i32) }, "gdp_recurrence_snap")?;
                     } else {
-                        ck(unsafe { nc_gdp_recurrence_bf16(st, self.scratch.gdp_y.raw(), c as i64, self.scratch.gdp_g.raw(), self.scratch.gdp_beta.raw(), gstate.s.raw(), self.scratch.gdp_o.raw(), m as i32, self.cfg.gdp_n_v_heads as i32, self.cfg.gdp_v_head_dim as i32, self.cfg.gdp_num_householder as i32, q_dim as i32, k_dim as i32) }, "gdp_recurrence")?;
+                        ck(unsafe { nc_gdp_recurrence_bf16(st, self.scratch.gdp_y.raw(), c as i64, self.scratch.gdp_g.raw(), self.scratch.gdp_beta.raw(), g_s, self.scratch.gdp_o.raw(), m as i32, self.cfg.gdp_n_v_heads as i32, self.cfg.gdp_v_head_dim as i32, self.cfg.gdp_num_householder as i32, q_dim as i32, k_dim as i32) }, "gdp_recurrence")?;
                     }
                     if let Some(p) = prof.as_deref_mut() { p.gdp_rec_ms += mark_end(&ev_a, &ev_b)?; }
 
@@ -891,6 +932,132 @@ impl NemoChonkEngine {
         // Save target hidden state h_tgt[accepted] for the next round's draft step 0
         unsafe { memcpy_async(self.scratch.h_last.raw(), self.scratch.h_tgt.ptr_at(accepted * h), h * 2, MEMCPY_DEVICE_TO_DEVICE, &self.stream) }?;
         Ok((committed, accepted))
+    }
+
+    /// Profile one MTP round (k draft steps + batched verify of m = 1 + k) with per-stage CUDA events.
+    pub fn profile_mtp_round(&mut self, x0: u32, draft_k: usize) -> Result<()> {
+        let mtp = match self.weights.mtp.as_ref() {
+            Some(m) => m,
+            None => return Ok(()),
+        };
+        let k = draft_k.clamp(1, MAX_MTP_SNAPS);
+        let verify_m = 1 + k;
+        let old_pos = self.state.pos;
+        let kv_len = old_pos + verify_m;
+        let dsa_bucket = if kv_len <= self.cfg.dsa_topk { 0 } else { ((kv_len + DSA_GRAPH_BUCKET - 1) / DSA_GRAPH_BUCKET) * DSA_GRAPH_BUCKET };
+
+        self.scratch.mtp_tok.upload_async(0, &[x0 as i32], &self.stream)?;
+        self.scratch.mtp_pos_dev.upload_async(0, &[(old_pos - 1) as i32], &self.stream)?;
+        self.scratch.pos_dev.upload_async(0, &[old_pos as i32], &self.stream)?;
+
+        let st = self.stream.raw();
+        let h = self.cfg.hidden_size;
+        let eps = self.cfg.rms_norm_eps;
+        let ev0 = Event::timing()?;
+        let ev1 = Event::timing()?;
+        let time_it = |ev0: &Event, ev1: &Event| -> Result<f64> {
+            ev1.record(&self.stream)?;
+            ev1.synchronize()?;
+            Ok(ev1.elapsed_ms(ev0)? as f64)
+        };
+
+        let mtp_pos_ptr = self.scratch.mtp_pos_dev.raw() as *const c_void;
+        let pos_ptr = self.scratch.pos_dev.raw() as *const c_void;
+        ck(unsafe {
+            nc_mtp_init_step0(st, self.scratch.h_last.raw(), self.scratch.mtp_h_in.raw(),
+                              self.scratch.mtp_tok.raw(), self.scratch.tokens.raw(), h as i32)
+        }, "mtp_init_step0")?;
+
+        let (mut t_in, mut t_attn, mut t_moe_route, mut t_moe_fp4, mut t_shared, mut t_head, mut t_chain) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        for step in 0..k {
+            ev0.record(&self.stream)?;
+            ck(unsafe { nc_mtp_concat_norm_bf16(st, self.weights.embed.raw(), self.scratch.mtp_tok.raw(), self.scratch.mtp_h_in.raw(), mtp.norm_e.raw(), mtp.norm_h.raw(), self.scratch.mtp_cat.raw(), 1, h as i32, eps) }, "mtp_concat")?;
+            self.bf16_linear(&mtp.linear, self.scratch.mtp_cat.raw(), 1, self.scratch.mtp_h0.raw(), std::ptr::null_mut())?;
+            ck(unsafe { nc_rmsnorm_bf16(st, self.scratch.mtp_h0.raw(), mtp.attn_norm.raw(), self.scratch.x.raw(), 1, h as i32, eps) }, "mtp_attn_norm")?;
+            t_in += time_it(&ev0, &ev1)?;
+
+            ev0.record(&self.stream)?;
+            self.bf16_linear(&mtp.wq, self.scratch.x.raw(), 1, self.scratch.smqa_q.raw(), std::ptr::null_mut())?;
+            self.bf16_linear(&mtp.wk, self.scratch.x.raw(), 1, self.scratch.smqa_k.raw(), std::ptr::null_mut())?;
+            self.bf16_linear(&mtp.wv, self.scratch.x.raw(), 1, self.scratch.smqa_v.raw(), std::ptr::null_mut())?;
+            let sstate = &self.state.mtp_smqa;
+            self.bf16_linear(&mtp.idx_wk, self.scratch.x.raw(), 1, self.scratch.dsa_k_raw.raw(), std::ptr::null_mut())?;
+            ck(unsafe { nc_layernorm_bf16(st, self.scratch.dsa_k_raw.raw(), mtp.idx_k_norm_w.raw(), mtp.idx_k_norm_b.raw(), self.scratch.dsa_k_norm.raw(), 1, self.cfg.dsa_head_dim as i32, self.cfg.dsa_norm_eps) }, "mtp_dsa_knorm")?;
+            ck(unsafe { nc_dsa_write_k_fp8(st, self.scratch.dsa_k_norm.raw(), sstate.dsa_k_cache.raw(), sstate.dsa_ks_cache.raw(), 0, mtp_pos_ptr, 1) }, "mtp_dsa_wk")?;
+            ck(unsafe { nc_smqa_write_kv_fp8(st, self.scratch.smqa_k.raw(), self.scratch.smqa_v.raw(), sstate.k_cache_fp8.raw(), sstate.v_cache_fp8.raw(), sstate.ks_cache.raw(), sstate.vs_cache.raw(), 0, mtp_pos_ptr, 1) }, "mtp_kv_write")?;
+            let scale = 1.0f32 / (self.cfg.head_dim as f32).sqrt();
+            let topk_ptr = if dsa_bucket == 0 { std::ptr::null() } else {
+                ck(unsafe { nc_layernorm_bf16(st, self.scratch.x.raw(), mtp.idx_q_in_w.raw(), mtp.idx_q_in_b.raw(), self.scratch.dsa_q_in.raw(), 1, h as i32, self.cfg.dsa_norm_eps) }, "mtp_dsa_qnorm")?;
+                self.bf16_linear(&mtp.idx_wq_b, self.scratch.dsa_q_in.raw(), 1, self.scratch.dsa_q.raw(), std::ptr::null_mut())?;
+                self.bf16_linear(&mtp.idx_weights_proj, self.scratch.x.raw(), 1, self.scratch.dsa_w.raw(), std::ptr::null_mut())?;
+                ck(unsafe { nc_dsa_scores_f32(st, self.scratch.dsa_q.raw(), self.scratch.dsa_w.raw(), sstate.dsa_k_cache.raw(), sstate.dsa_ks_cache.raw(), self.scratch.dsa_scores.raw(), 1, 0, mtp_pos_ptr, dsa_bucket as i32) }, "mtp_dsa_scores")?;
+                ck(unsafe { nc_dsa_topk_select_f32(st, self.scratch.dsa_scores.raw(), dsa_bucket as i64, 1, 0, mtp_pos_ptr, self.cfg.dsa_topk as i32, self.scratch.dsa_topk_idx.raw()) }, "mtp_dsa_topk")?;
+                self.scratch.dsa_topk_idx.raw() as *const c_void
+            };
+            ck(unsafe { nc_smqa_attn_splitkv_bf16(st, self.scratch.smqa_q.raw(), sstate.k_cache_fp8.raw(), sstate.v_cache_fp8.raw(), sstate.ks_cache.raw(), sstate.vs_cache.raw(), topk_ptr, self.scratch.smqa_o.raw(), self.scratch.smqa_split_o.raw(), self.scratch.smqa_split_m.raw(), self.scratch.smqa_split_l.raw(), 1, 0, mtp_pos_ptr, self.cfg.dsa_topk as i32, SMQA_DECODE_SPLITS as i32, scale) }, "mtp_smqa_attn")?;
+            self.bf16_linear(&mtp.wo, self.scratch.smqa_o.raw(), 1, self.scratch.y.raw(), std::ptr::null_mut())?;
+            t_attn += time_it(&ev0, &ev1)?;
+
+            ev0.record(&self.stream)?;
+            ck(unsafe { nc_rmsnorm_bf16(st, self.scratch.mtp_h0.raw(), mtp.sc_norm.raw(), self.scratch.x_sc.raw(), 1, h as i32, eps) }, "mtp_sc_norm")?;
+            ck(unsafe { nc_add_bf16(st, self.scratch.mtp_h0.raw(), self.scratch.y.raw(), self.scratch.mtp_h1.raw(), h as i64) }, "mtp_res1")?;
+            ck(unsafe { nc_rmsnorm_bf16(st, self.scratch.mtp_h1.raw(), mtp.ffn_norm.raw(), self.scratch.x.raw(), 1, h as i32, eps) }, "mtp_ffn_norm")?;
+            let lat = self.cfg.moe_expert_latent_dim;
+            self.bf16_linear(&mtp.gate, self.scratch.x_sc.raw(), 1, std::ptr::null_mut(), self.scratch.moe_logits.raw())?;
+            ck(unsafe { nc_route_sigmoid_bias_topk(st, self.scratch.moe_logits.raw(), 1, mtp.router_bias.raw(), self.scratch.moe_ids.raw(), self.scratch.moe_wts.raw(), 1, self.cfg.moe_num_experts as i32, self.cfg.moe_num_experts_per_tok as i32, self.cfg.moe_routed_scale) }, "mtp_route")?;
+            self.bf16_linear(&mtp.down_proj, self.scratch.x_sc.raw(), 1, self.scratch.moe_z.raw(), std::ptr::null_mut())?;
+            t_moe_route += time_it(&ev0, &ev1)?;
+
+            ev0.record(&self.stream)?;
+            ck(unsafe { nc_mxfp4_moe_w1_relu2_bf16(st, self.scratch.moe_z.raw(), mtp.w1_all.raw(), mtp.s1_all.raw(), self.scratch.moe_ids.raw(), self.scratch.mtp_moe_h.raw(), 1, self.cfg.moe_num_experts_per_tok as i32, self.cfg.activation_clamp_scale) }, "mtp_mxfp4_w1")?;
+            ck(unsafe { nc_mxfp4_moe_w2_combine_bf16(st, self.scratch.mtp_moe_h.raw(), mtp.w2_all.raw(), mtp.s2_all.raw(), self.scratch.moe_ids.raw(), self.scratch.moe_wts.raw(), self.scratch.moe_m.raw(), 1, self.cfg.moe_num_experts_per_tok as i32) }, "mtp_mxfp4_w2")?;
+            if self.cfg.moe_expert_latent_rms_norm {
+                ck(unsafe { nc_rmsnorm_bf16(st, self.scratch.moe_m.raw(), mtp.latent_norm.raw(), self.scratch.moe_m_norm.raw(), 1, lat as i32, eps) }, "mtp_lat_norm")?;
+                self.bf16_linear(&mtp.up_proj, self.scratch.moe_m_norm.raw(), 1, self.scratch.y.raw(), std::ptr::null_mut())?;
+            } else {
+                self.bf16_linear(&mtp.up_proj, self.scratch.moe_m.raw(), 1, self.scratch.y.raw(), std::ptr::null_mut())?;
+            }
+            t_moe_fp4 += time_it(&ev0, &ev1)?;
+
+            ev0.record(&self.stream)?;
+            let sh_inter = self.cfg.moe_expert_hidden_dim;
+            self.bf16_linear(&mtp.shared_w1, self.scratch.x.raw(), 1, self.scratch.mlp_h.raw(), std::ptr::null_mut())?;
+            ck(unsafe { nc_clamped_relu2_bf16(st, self.scratch.mlp_h.raw(), self.scratch.mlp_h.raw(), sh_inter as i64, self.cfg.activation_clamp_scale) }, "mtp_sh_relu2")?;
+            self.bf16_linear(&mtp.shared_w2, self.scratch.mlp_h.raw(), 1, self.scratch.y_sh.raw(), std::ptr::null_mut())?;
+            ck(unsafe { nc_add_bf16(st, self.scratch.y.raw(), self.scratch.y_sh.raw(), self.scratch.y.raw(), h as i64) }, "mtp_moe_sh")?;
+            ck(unsafe { nc_add_bf16(st, self.scratch.mtp_h1.raw(), self.scratch.y.raw(), self.scratch.mtp_h1.raw(), h as i64) }, "mtp_res2")?;
+            ck(unsafe { nc_rmsnorm_bf16(st, self.scratch.mtp_h1.raw(), mtp.final_norm.raw(), self.scratch.mtp_h_out.raw(), 1, h as i32, eps) }, "mtp_final_norm")?;
+            t_shared += time_it(&ev0, &ev1)?;
+
+            ev0.record(&self.stream)?;
+            if let Some(ref dh) = mtp.draft_head {
+                ck(unsafe { nc_nvfp4_gemv_f32(st, self.scratch.mtp_h_out.raw(), dh.weight.raw(), dh.scale.raw(), dh.scale2, self.scratch.draft_logits.raw(), 1, dh.vocab as i32, dh.hidden as i32) }, "mtp_draft_head")?;
+                ck(unsafe { nc_argmax_f32_batched(st, self.scratch.draft_logits.raw(), 1, dh.vocab as i32, dh.index.raw(), self.scratch.draft_id.raw(), self.scratch.draft_val.raw()) }, "mtp_draft_argmax")?;
+            } else {
+                self.exl3_dense(&self.weights.lm_head, self.scratch.mtp_h_out.raw(), h, self.scratch.draft_logits.raw(), self.cfg.vocab_size, 1, false)?;
+                ck(unsafe { nc_argmax_f32_batched(st, self.scratch.draft_logits.raw(), 1, self.cfg.vocab_size as i32, std::ptr::null(), self.scratch.draft_id.raw(), self.scratch.draft_val.raw()) }, "mtp_draft_argmax_full")?;
+            }
+            t_head += time_it(&ev0, &ev1)?;
+
+            ev0.record(&self.stream)?;
+            let copy_h = if step + 1 < k { 1 } else { 0 };
+            ck(unsafe { nc_mtp_chain_step(st, self.scratch.draft_id.raw(), self.scratch.mtp_tok.raw(), self.scratch.tokens.raw(), self.scratch.mtp_pos_dev.raw(), self.scratch.mtp_h_out.raw(), self.scratch.mtp_h_in.raw(), step as i32, copy_h, h as i32) }, "mtp_chain_step")?;
+            t_chain += time_it(&ev0, &ev1)?;
+        }
+        let t_draft_tot = t_in + t_attn + t_moe_route + t_moe_fp4 + t_shared + t_head + t_chain;
+        eprintln!("[profile] mtp_draft (k={k}, total={t_draft_tot:.2} ms, {:.2} ms/step):", t_draft_tot / (k as f64));
+        eprintln!("  mtp_in(cat+lin): {:7.2} ms ({:5.1}%)", t_in, 100.0 * t_in / t_draft_tot);
+        eprintln!("  mtp_attn       : {:7.2} ms ({:5.1}%)", t_attn, 100.0 * t_attn / t_draft_tot);
+        eprintln!("  mtp_moe_route  : {:7.2} ms ({:5.1}%)", t_moe_route, 100.0 * t_moe_route / t_draft_tot);
+        eprintln!("  mtp_moe_fp4+up : {:7.2} ms ({:5.1}%)", t_moe_fp4, 100.0 * t_moe_fp4 / t_draft_tot);
+        eprintln!("  mtp_shared     : {:7.2} ms ({:5.1}%)", t_shared, 100.0 * t_shared / t_draft_tot);
+        eprintln!("  mtp_draft_head : {:7.2} ms ({:5.1}%)", t_head, 100.0 * t_head / t_draft_tot);
+        eprintln!("  mtp_chain      : {:7.2} ms ({:5.1}%)", t_chain, 100.0 * t_chain / t_draft_tot);
+
+        let mut vprof = ProfileStats::default();
+        self.enqueue_forward_body(verify_m, 0, pos_ptr, dsa_bucket, true, true, true, Some(&mut vprof))?;
+        vprof.print_report(&format!("verify_m{verify_m}_ctx_{old_pos}"), verify_m);
+        Ok(())
     }
 
     fn run_chunk_internal(&mut self, tokens: &[u32], prof: Option<&mut ProfileStats>) -> Result<()> {

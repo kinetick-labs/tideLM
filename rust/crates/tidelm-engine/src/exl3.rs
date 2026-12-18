@@ -21,7 +21,7 @@ use crate::weights::{Fp8, Loader, Tp};
 use crate::Result;
 
 /// Maximum decode rows handled by the dense EXL3 grouped GEMV fast path.
-pub const MAX_DECODE_ROWS: usize = 16;
+pub const MAX_DECODE_ROWS: usize = 8;
 
 /// Default EXL3 decode prefetch depth (register stages).
 const DECODE_PF: i32 = 2;

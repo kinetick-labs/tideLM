@@ -33,6 +33,10 @@ fn main() {
         println!("cargo:rerun-if-changed={}", f.display());
     }
     println!("cargo:rerun-if-env-changed=TIDELM_CUDA_ARCH");
+    println!("cargo:rerun-if-env-changed=TIDELM_SKIP_NVCC");
+    if env::var("TIDELM_SKIP_NVCC").as_deref() == Ok("1") {
+        return;
+    }
     let cuda_home = env::var("CUDA_HOME").unwrap_or_else(|_| "/usr/local/cuda".into());
     let nvcc = format!("{cuda_home}/bin/nvcc");
     let nvcc = if Path::new(&nvcc).exists() { nvcc } else { "nvcc".into() };

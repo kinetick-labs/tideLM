@@ -11,6 +11,7 @@
 use sha2::{Digest, Sha256};
 
 pub mod inkling2;
+pub mod pixtral;
 
 /// The checkpoint's vision_* settings the preprocessing reads.
 #[derive(Clone, Copy, Debug)]

@@ -10,6 +10,7 @@
 pub mod chat;
 pub mod glm;
 pub mod inkling;
+pub mod tekken;
 
 use std::collections::HashMap;
 use std::path::Path;

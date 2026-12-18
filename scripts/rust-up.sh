@@ -81,7 +81,27 @@ ro=() rw=("$STATE")
 #       written by its container as root and is never touched; a GLM-5.3 profile naming none
 #       starts from the image's profiles/glm53-experts-v2.npz)
 # ---------------------------------------------------------------------------------------
-if [[ -n "${GLM_MODEL_DIR:-}" ]]; then
+if [[ -n "${NEMOCHONK_MODEL_DIR:-}" ]]; then
+    MODEL_DIR=$NEMOCHONK_MODEL_DIR
+    [[ -d "$MODEL_DIR" ]] || err "NEMOCHONK_MODEL_DIR=$MODEL_DIR does not exist"
+    [[ $check == 1 ]] && exit 0
+    ro+=("$MODEL_DIR")
+    args=(--model-dir "$MODEL_DIR"
+          --served-model-name "${SERVED_MODEL_NAME:-nemochonk-95b}"
+          --host "${HOST:-0.0.0.0}"
+          --port "${PORT:-8083}"
+          --max-seq "${NC_MAX_SEQ:-1048576}"
+          --kv-tokens "${NC_KV_TOKENS:-1048576}"
+          --max-sessions "${NC_MAX_SESSIONS:-6}"
+          --chunk "${NC_CHUNK:-1024}"
+          --vision "${NC_VISION:-1}"
+          --vision-max-edge "${NC_VISION_MAX_EDGE:-1540}"
+          --mtp "${NC_MTP:-3}"
+          --pdl "${NC_PDL:-1}"
+          --evict-first "${NC_EVICT_FIRST:-1}"
+          --graph "${NC_GRAPH:-1}"
+          --default-max-tokens "${NC_DEFAULT_MAX_TOKENS:-16384}")
+elif [[ -n "${GLM_MODEL_DIR:-}" ]]; then
     MODEL_DIR=$GLM_MODEL_DIR
     want() { [[ "${!1:-$2}" == "$3" ]] || err "the Rust GLM engine runs $1=$3 only (profile: ${!1:-$2})"; }
     # Inkling 2 (model_type inkling2) on the same engine: its key / value caches are bf16, its head and
@@ -398,70 +418,3 @@ fi
 # this path (in a mounted directory), for tools/glm_hot_sim.py
 for v in TIDELM_MEM_LOG_MB TIDELM_GRAPH_CACHE TIDELM_STEP_SPLIT TIDELM_GLM_WIDE_DECODE_FROM TIDELM_GLM_ROUND_LOG TIDELM_PDL \
          TIDELM_L2_PREFETCH TIDELM_GLM_EVICT_FIRST TIDELM_GLM_MLA_HALF TIDELM_GLM_INDEX_SIDE TIDELM_GLM_FAT TIDELM_GLM_HOT_TRACE TIDELM_GLM_VERIFY_PLAN TIDELM_GLM_ACT_PLAN TIDELM_GLM_PREFILL_CHECK TIDELM_GLM_HOT_ORACLE TIDELM_FLASH_HC_FUSED TIDELM_FLASH_PF TIDELM_FLASH_PF_O TIDELM_FLASH_PF_SH TIDELM_GLM_STAGE_LOG TIDELM_GLM_MTP_FAT EXL3_ROT4 TIDELM_KDA3 TIDELM_FP8_GU TIDELM_MLA_LOOP TIDELM_HC_FUSE EXL3_ROTW TIDELM_SKINNY_TALL TIDELM_GEMM_TUNE TIDELM_GEMM_TUNE_LOG TIDELM_TIGHT_GRID TIDELM_MLA_FP8K TIDELM_EXPERT_SKIP_DECODE TIDELM_EXPERT_SKIP_PREFILL TIDELM_FAT_ROT TIDELM_KDA_CHUNK TIDELM_INT8_DENSE TIDELM_INT8_DENSE_MIN TIDELM_ADAPT_ASYNC_TTFT TIDELM_ADAPT_LOG TIDELM_GLM_DOORBELL TIDELM_DS_HEAD_FP8 TIDELM_DS_HC_FUSED; do [[ -n "${!v:-}" ]] && envs+=("$v=${!v}"); done
-for e in "${envs[@]}"; do envf+=(-e "$e"); done
-vols=() seen=" "
-for p in "${rw[@]}"; do [[ $seen == *" $p "* ]] && continue; seen+="$p "; vols+=(-v "$p:$p"); done
-for p in "${ro[@]}"; do [[ $seen == *" $p "* ]] && continue; seen+="$p "; vols+=(-v "$p:$p:ro"); done
-mkdir -p "${rw[@]}"   # docker would create a missing one as root
-r0vols=()   # rank 0's alone: the DS routing trace (above)
-[[ -n "${trace:-}" && $seen != *" $(dirname "$trace") "* ]] && r0vols=(-v "$(dirname "$trace"):$(dirname "$trace"):ro")
-dflags=(-d --network host --gpus all --device /dev/infiniband --cap-add IPC_LOCK --ipc host
-        --ulimit memlock=-1 --ulimit stack=67108864 --ulimit nofile=65536
-        --entrypoint /app/scripts/memguard.sh)
-if [[ -n "${PEER:-}" ]]; then
-    peer_img=$(ssh "$PEER" "docker image inspect -f '{{.Id}}' '$IMAGE'" 2>/dev/null) || peer_img="none"
-    [[ "$peer_img" == "$img" ]] || err "the worker's $IMAGE ($peer_img) is not this box's ($img): \
-scripts/tide.sh build $f ships it"
-    ssh "$PEER" "mkdir -p $(printf '%q ' "${rw[@]}") ~/tidelm-rust-bin"
-    [[ -n "${RUST_BIN:-}" ]] && rsync -a "$RUST_BIN" "$PEER:tidelm-rust-bin/tidelm-server"
-fi
-
-rank0=("${pair[@]}")
-[[ -n "${PEER:-}" ]] && rank0+=(--rank 0)
-# API_KEY: the key clients must send (Authorization: Bearer <key> or x-api-key: <key>; several,
-# comma-separated); unset or empty, the server answers anyone. Handed to rank 0 (the HTTP server)
-# by name, so the value is on no command line.
-keyf=()
-if [[ -n "${API_KEY:-}" ]]; then export TIDELM_API_KEY="$API_KEY"; keyf=(-e TIDELM_API_KEY); fi
-# DSV41_DREAM=1 (either model, opt-in): rank 0 appends every finished chat completion, with its
-# exact prompt and answer ids, to DSV41_DREAM_DIR/conversations/YYYY-MM-DD.jsonl for dreaming
-# (rust/crates/tidelm-server/src/convlog.rs). DSV41_DREAM_DIR is a host path, default
-# ~/models/dream, where dream/extract_facts.py reads. Unset: nothing is logged.
-dreamf=()
-if [[ "${DSV41_DREAM:-0}" == 1 ]]; then
-    ddir="${DSV41_DREAM_DIR:-$HOME/models/dream}"
-    mkdir -p "$ddir/conversations" && chmod 700 "$ddir/conversations"
-    dreamf=(-e DSV41_DREAM=1 -e DSV41_DREAM_DIR="$ddir" -v "$ddir:$ddir")
-fi
-docker rm -f tidelm-rank0 > /dev/null 2>&1 || true
-docker run "${dflags[@]}" --name tidelm-rank0 --user "$(id -u):$(id -g)" -e HOME="$HOME" \
-    --health-cmd "curl -fsS http://127.0.0.1:${PORT:-8000}/health || exit 1" --health-interval 30s \
-    --health-start-period 10m "${vols[@]}" "${r0vols[@]}" "${envf[@]}" "${keyf[@]}" "${dreamf[@]}" "${bin[@]}" \
-    "$IMAGE" "$guard" tidelm-server "${args[@]}" "${rank0[@]}" > /dev/null
-if [[ -n "${PEER:-}" ]]; then
-    ssh -n "$PEER" "docker rm -f tidelm-rank1 > /dev/null 2>&1; docker run $(printf '%q ' "${dflags[@]}") \
-        --name tidelm-rank1 --user \$(id -u):\$(id -g) -e HOME=\$HOME --no-healthcheck \
-        $(printf '%q ' "${vols[@]}" "${envf[@]}" "${peer_bin[@]}" "$IMAGE" "$guard" tidelm-server "${args[@]}" "${pair[@]}") \
-        --rank 1 > /dev/null"
-fi
-if [[ "${RUST_ARGS:-}" == *--bench* ]]; then
-    # a bench drives the pair and exits (no HTTP server, no "serving" line): wait for rank 0's
-    # pass, then show its log instead of the health probe below
-    while [[ $(docker inspect -f '{{.State.Running}}' tidelm-rank0 2>/dev/null) != false ]]; do sleep 2; done
-    docker logs tidelm-rank0 2>&1
-    exit 0
-fi
-running() { [[ $(docker inspect -f '{{.State.Running}}' tidelm-rank0 2>/dev/null) == true ]]; }
-for _ in $(seq 600); do
-    log=$(docker logs tidelm-rank0 2>&1)
-    grep -q "serving" <<< "$log" && break
-    if grep -qiE "error|panicked|GUARD" <<< "$log" || ! running; then
-        tail -20 <<< "$log" >&2
-        [[ -n "${PEER:-}" ]] && ssh "$PEER" 'docker logs --tail 10 tidelm-rank1 2>&1' | sed 's/^/rank 1: /' >&2
-        err "the Rust server did not come up (docker logs tidelm-rank0)"
-    fi
-    sleep 1
-done
-grep -q "serving" <<< "$log" || err "the Rust server is still not up after 600 s (docker logs tidelm-rank0)"
-grep -E "engine up" <<< "$log"
-echo "--- logs: scripts/tide.sh logs -f${PEER:+   (--rank 1 for the worker)}"

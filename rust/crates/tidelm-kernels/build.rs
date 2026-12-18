@@ -13,6 +13,12 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+fn up_to_date(src: &Path, obj: &Path) -> bool {
+    let Ok(sm) = std::fs::metadata(src).and_then(|m| m.modified()) else { return false; };
+    let Ok(om) = std::fs::metadata(obj).and_then(|m| m.modified()) else { return false; };
+    om >= sm
+}
+
 fn run(cmd: &mut Command) {
     let desc = format!("{cmd:?}");
     let status = cmd.status().unwrap_or_else(|e| panic!("failed to spawn {desc}: {e}"));
@@ -35,6 +41,7 @@ fn main() {
     let inkling_src = manifest.join("cuda/inkling.cu");
     let inkling_draft_src = manifest.join("cuda/inkling_draft.cu");
     let dflash_src = manifest.join("cuda/dflash.cu");
+    let nemochonk_src = manifest.join("cuda/nemochonk.cu");
     let exl3_src = repo.join("tools/exl3_moe_cuda.cu");
     println!("cargo:rerun-if-changed={}", ds41_src.display());
     println!("cargo:rerun-if-changed={}", vision_src.display());
@@ -43,6 +50,8 @@ fn main() {
     println!("cargo:rerun-if-changed={}", inkling_src.display());
     println!("cargo:rerun-if-changed={}", inkling_draft_src.display());
     println!("cargo:rerun-if-changed={}", dflash_src.display());
+    println!("cargo:rerun-if-changed={}", nemochonk_src.display());
+    println!("cargo:rerun-if-env-changed=TIDELM_SKIP_NVCC");
     println!("cargo:rerun-if-changed={}", exl3_src.display());
     // TIDELM_EXL3_STREAM=1: the EXL3 kernels' trellis loads evict-first (a benchmark switch)
     println!("cargo:rerun-if-env-changed=TIDELM_EXL3_STREAM");
@@ -51,6 +60,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=TIDELM_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
 
+    if env::var("TIDELM_SKIP_NVCC").as_deref() == Ok("1") {
+        return;
+    }
     let cuda_home = env::var("CUDA_HOME").unwrap_or_else(|_| "/usr/local/cuda".into());
     let nvcc = env::var("NVCC").unwrap_or_else(|_| format!("{cuda_home}/bin/nvcc"));
     let nvcc = if Path::new(&nvcc).exists() { nvcc } else { "nvcc".into() };
@@ -59,6 +71,7 @@ fn main() {
     let arch = env::var("TIDELM_CUDA_ARCH").unwrap_or_else(|_| "121a".into());
 
     let fp4_obj = out.join("fp4_moe_cuda.o");
+    if !up_to_date(&fp4_src, &fp4_obj) {
     run(Command::new(&nvcc).args([
         "-std=c++17",
         "-O3",
@@ -74,9 +87,11 @@ fn main() {
         "-o",
         fp4_obj.to_str().unwrap(),
     ]));
+    }
 
     // The Rust engine's own decode kernels: no tuning defines, same arch flags.
     let ds41_obj = out.join("ds41.o");
+    if !up_to_date(&ds41_src, &ds41_obj) {
     run(Command::new(&nvcc).args([
         "-std=c++17",
         "-O3",
@@ -89,9 +104,11 @@ fn main() {
         "-o",
         ds41_obj.to_str().unwrap(),
     ]));
+    }
 
     // the vision tower's kernels, the same way
     let vision_obj = out.join("vision.o");
+    if !up_to_date(&vision_src, &vision_obj) {
     run(Command::new(&nvcc).args([
         "-std=c++17",
         "-O3",
@@ -104,6 +121,7 @@ fn main() {
         "-o",
         vision_obj.to_str().unwrap(),
     ]));
+    }
 
     // GLM-5.3: the engine's own kernels, and the EXL3 trellis kernels exactly as
     // tools/exl3_moe_cuda.py::_library builds them (no tuning defines)
@@ -113,8 +131,9 @@ fn main() {
     // convolutions, block residual and grouped-query attention; inkling.o is objs[3], its drafter's
     // kernels (inkling_draft.o) objs[4]
     for (src, name) in [(&glm_src, "glm.o"), (&exl3_src, "exl3_moe_cuda.o"), (&flash_src, "flash.o"), (&inkling_src, "inkling.o"),
-                        (&inkling_draft_src, "inkling_draft.o"), (&dflash_src, "dflash.o")] {
+                        (&inkling_draft_src, "inkling_draft.o"), (&dflash_src, "dflash.o"), (&nemochonk_src, "nemochonk.o")] {
         let obj = out.join(name);
+        if !up_to_date(src, &obj) {
         run(Command::new(&nvcc).args(if stream { &["-DEXL3_STREAM=1"][..] } else { &[][..] }).args([
             "-std=c++17",
             "-O3",
@@ -127,6 +146,7 @@ fn main() {
             "-o",
             obj.to_str().unwrap(),
         ]));
+        }
         objs.push(obj);
     }
 
@@ -158,6 +178,7 @@ fn main() {
         objs[3].to_str().unwrap(),
         objs[4].to_str().unwrap(),
         objs[5].to_str().unwrap(),
+        objs[6].to_str().unwrap(),
     ]));
 
     println!("cargo:rustc-link-search=native={}", out.display());

@@ -24,6 +24,7 @@ pub mod flash;
 pub mod glm;
 pub mod inkling;
 pub mod inkling_draft;
+pub mod nemochonk;
 pub mod vision;
 
 use std::os::raw::{c_int, c_void};

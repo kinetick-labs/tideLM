@@ -1,0 +1,18 @@
+[package]
+name = "tidelm-nemochonk"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "NemoChonk (Mistral 5 hybrid: 3-stream wide residual, GDP-3, DSA Sparse MQA, clamped-ReLU^2 Shortcut LatentMoE) EXL3 engine"
+
+[features]
+default = ["cuda"]
+cuda = ["dep:tidelm-cuda", "dep:tidelm-kernels"]
+
+[dependencies]
+tidelm-core = { path = "../tidelm-core" }
+tidelm-model = { path = "../tidelm-model" }
+tidelm-cuda = { path = "../tidelm-cuda", optional = true }
+tidelm-kernels = { path = "../tidelm-kernels", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

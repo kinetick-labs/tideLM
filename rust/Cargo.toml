@@ -9,6 +9,7 @@ members = [
     "crates/tidelm-text",
     "crates/tidelm-engine",
     "crates/tidelm-glm",
+    "crates/tidelm-nemochonk",
     "crates/tidelm-comm",
     "crates/tidelm-server",
     "crates/tidelm-image",

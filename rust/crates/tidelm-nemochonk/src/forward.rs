@@ -14,7 +14,7 @@ use tidelm_kernels::glm::{glm_count_live, glm_member_codes};
 use tidelm_kernels::nemochonk::*;
 
 use crate::config::{MixerKind, NemoChonkConfig};
-use crate::state::{KvPool, MtpSnaps, SessionState, MAX_MTP_SNAPS};
+use crate::state::{KvPool, MtpSnaps, PrefixCache, SessionState, KV_PAGE_SIZE, MAX_MTP_SNAPS};
 use crate::vision::PixtralVisionWeights;
 use crate::weights::{Bf16Linear, Exl3Linear, Exl3Relu2Bank, FfnWeights, MixerWeights, MtpWeights, NemoChonkWeights};
 use crate::{ck, Result};
@@ -262,6 +262,7 @@ pub struct NemoChonkEngine {
     pub weights: NemoChonkWeights,
     pub vision: Option<PixtralVisionWeights>,
     pub kv_pool: KvPool,
+    pub prefix_cache: PrefixCache,
     pub sessions: Vec<SessionState>,
     pub mtp_snaps: MtpSnaps,
     pub stream: Stream,
@@ -293,6 +294,11 @@ impl NemoChonkEngine {
         let max_sessions = max_sessions.max(1);
         let stream = Stream::new()?;
         let kv_pool = KvPool::new(&cfg, kv_tokens.max(256))?;
+        let prefix_max_entries = std::env::var("TIDELM_PREFIX_CACHE_MAX_ENTRIES")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(24);
+        let prefix_cache = PrefixCache::new(prefix_max_entries);
         let mut sessions = Vec::with_capacity(max_sessions);
         let mut session_h_last = Vec::with_capacity(max_sessions);
         for _ in 0..max_sessions {
@@ -306,6 +312,7 @@ impl NemoChonkEngine {
             weights,
             vision,
             kv_pool,
+            prefix_cache,
             sessions,
             mtp_snaps,
             stream,
@@ -325,7 +332,73 @@ impl NemoChonkEngine {
     pub fn has_vision(&self) -> bool { self.vision.is_some() }
     pub fn max_sessions(&self) -> usize { self.sessions.len() }
     pub fn free_kv_tokens(&self) -> usize { self.kv_pool.free_tokens() }
+    pub fn prefix_cache_len(&self) -> usize { self.prefix_cache.len() }
+    pub fn prefix_cache_tokens(&self) -> usize { self.prefix_cache.total_tokens() }
+    pub fn free_kv_tokens_with_eviction(&self) -> usize {
+        self.kv_pool.free_tokens() + self.prefix_cache.evictable_tokens(&self.kv_pool)
+    }
     pub fn session_pos(&self, slot: usize) -> usize { self.sessions[slot].pos }
+
+    fn ensure_session_pages(&mut self, slot: usize, needed_tokens: usize) -> Result<()> {
+        let needed_pages = needed_tokens.div_ceil(KV_PAGE_SIZE);
+        while needed_pages > self.sessions[slot].page_table.len() {
+            let extra = needed_pages - self.sessions[slot].page_table.len();
+            if self.kv_pool.free_pages.len() >= extra {
+                break;
+            }
+            if !self.prefix_cache.evict_lru(&mut self.kv_pool) {
+                break;
+            }
+        }
+        self.sessions[slot].ensure_pages(&mut self.kv_pool, needed_tokens, &self.stream)
+    }
+
+    /// Try to restore the longest cached text prefix matching `prompt[0..L]` (with `L < prompt.len()`)
+    /// into empty session `slot`. Returns `L` (0 on cache miss).
+    pub fn try_restore_prefix(&mut self, slot: usize, prompt: &[u32], has_vision: bool) -> Result<usize> {
+        if has_vision || self.sessions[slot].pos != 0 {
+            return Ok(0);
+        }
+        let Some(idx) = self.prefix_cache.find_longest_match(prompt) else {
+            return Ok(0);
+        };
+        let entry_pos = self.prefix_cache.entries[idx].pos;
+        if (entry_pos % KV_PAGE_SIZE) != 0 && self.kv_pool.free_pages.is_empty() {
+            // Need 1 free page to COW-clone the partial tail page; if eviction removes idx, abort restore cleanly
+            let saved_tokens = self.prefix_cache.entries[idx].tokens.clone();
+            if !self.prefix_cache.evict_lru(&mut self.kv_pool) {
+                return Ok(0);
+            }
+            let Some(new_idx) = self.prefix_cache.find_longest_match(&saved_tokens).or_else(|| self.prefix_cache.find_longest_match(prompt)) else {
+                return Ok(0);
+            };
+            return self.prefix_cache.restore_into_session(
+                new_idx,
+                &mut self.sessions[slot],
+                &self.session_h_last[slot],
+                &mut self.kv_pool,
+                &self.stream,
+            );
+        }
+        self.prefix_cache.restore_into_session(
+            idx,
+            &mut self.sessions[slot],
+            &self.session_h_last[slot],
+            &mut self.kv_pool,
+            &self.stream,
+        )
+    }
+
+    /// Save an immutable snapshot of session `slot` into the LRU prefix cache.
+    pub fn save_prefix_snapshot(&mut self, slot: usize, copy_partial_tail: bool) -> Result<bool> {
+        self.prefix_cache.save_session(
+            &self.sessions[slot],
+            &self.session_h_last[slot],
+            &mut self.kv_pool,
+            &self.stream,
+            copy_partial_tail,
+        )
+    }
     pub fn session_mtp_ready(&self, slot: usize) -> bool {
         self.weights.mtp.is_some() && self.sessions[slot].pos > 0 && self.sessions[slot].mtp_pos == self.sessions[slot].pos
     }
@@ -927,14 +1000,17 @@ impl NemoChonkEngine {
         if n == 0 {
             return Err("prefill_session: empty prompt".into());
         }
+        if !vision_spans.is_empty() {
+            self.sessions[slot].has_vision = true;
+        }
         let start_total = self.sessions[slot].pos;
-        self.sessions[slot].ensure_pages(&mut self.kv_pool, start_total + n, &self.stream)?;
+        self.ensure_session_pages(slot, start_total + n)?;
 
         let chunk = self.scratch.max_m;
         let h = self.cfg.hidden_size;
         let mut offset = 0usize;
-        let mut has_prev_h = false;
-        let do_mtp = prime_mtp && self.weights.mtp.is_some();
+        let do_mtp = prime_mtp && self.weights.mtp.is_some() && (start_total == 0 || self.sessions[slot].mtp_pos == start_total);
+        let mut has_prev_h = start_total > 0 && do_mtp;
 
         while offset < n {
             let end = (offset + chunk).min(n);
@@ -961,6 +1037,7 @@ impl NemoChonkEngine {
             self.scratch.tokens.upload_async(0, &tok_i32, &self.stream)?;
             self.enqueue_forward_body(slot, m, start_pos, std::ptr::null(), dsa_kv_cap, false, do_mtp, false, &overlays, None)?;
             self.sessions[slot].pos += m;
+            self.sessions[slot].fed_tokens.extend_from_slice(slice);
 
             if do_mtp {
                 if let Some(ref mtp) = self.weights.mtp {
@@ -1010,7 +1087,7 @@ impl NemoChonkEngine {
         let k = draft_k.clamp(1, MAX_MTP_SNAPS);
         let verify_m = 1 + k;
         let old_pos = self.sessions[slot].pos;
-        self.sessions[slot].ensure_pages(&mut self.kv_pool, old_pos + verify_m, &self.stream)?;
+        self.ensure_session_pages(slot, old_pos + verify_m)?;
 
         self.scratch.mtp_tok.upload_async(0, &[x0 as i32], &self.stream)?;
         self.scratch.mtp_pos_dev.upload_async(0, &[(old_pos - 1) as i32], &self.stream)?;
@@ -1077,6 +1154,10 @@ impl NemoChonkEngine {
         }
         self.sessions[slot].pos = old_pos + num_committed;
         self.sessions[slot].mtp_pos = self.sessions[slot].pos;
+        self.sessions[slot].fed_tokens.push(x0);
+        for j in 0..accepted {
+            self.sessions[slot].fed_tokens.push(committed[j].0 as u32);
+        }
 
         let h = self.cfg.hidden_size;
         unsafe {
@@ -1313,7 +1394,7 @@ impl NemoChonkEngine {
         for &slot in slots {
             let sp = self.sessions[slot].pos;
             let kv_len = sp + 1;
-            self.sessions[slot].ensure_pages(&mut self.kv_pool, kv_len, &self.stream)?;
+            self.ensure_session_pages(slot, kv_len)?;
             pos_i32.push(sp as i32);
             let bucket = if kv_len <= self.cfg.dsa_topk {
                 0
@@ -1344,8 +1425,9 @@ impl NemoChonkEngine {
             self.enqueue_decode_batch(slots, &dsa_buckets, do_argmax)?;
         }
 
-        for &slot in slots {
+        for (ri, &slot) in slots.iter().enumerate() {
             self.sessions[slot].pos += 1;
+            self.sessions[slot].fed_tokens.push(tokens[ri]);
             self.sessions[slot].mtp_pos = 0;
         }
         self.stream.synchronize()?;
@@ -1384,6 +1466,7 @@ impl NemoChonkEngine {
         self.scratch.tokens.upload_async(0, &tok_i32, &self.stream)?;
         self.enqueue_forward_body(0, m, start_pos, std::ptr::null(), dsa_kv_cap, false, false, false, &[], prof)?;
         self.sessions[0].pos += m;
+        self.sessions[0].fed_tokens.extend_from_slice(tokens);
         self.stream.synchronize()?;
 
         let id = self.scratch.argmax_id.download()?[0] as usize;
@@ -1440,6 +1523,7 @@ impl NemoChonkEngine {
         }
 
         self.sessions[0].pos += 1;
+        self.sessions[0].fed_tokens.push(token);
         self.stream.synchronize()?;
         let id = self.scratch.argmax_id.download()?[0] as usize;
         let val = self.scratch.argmax_val.download()?[0];

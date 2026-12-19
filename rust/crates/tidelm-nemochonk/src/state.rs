@@ -1,12 +1,15 @@
-//! Per-sequence persistent GPU state and shared 256-token paged KV pool for NemoChonk:
+//! Per-sequence persistent GPU state, refcounted 256-token paged KV pool, and bounded LRU
+//! prefix cache (paged KV sharing with COW tail page + GDP-3 recurrent state snapshots).
 //! - Shared `KvPool`: 8 Sparse MQA / DSA layers + 1 MTP Sparse MQA / DSA layer, FP8 E4M3 KV & DSA K
 //!   caches organized into 256-token pages (5,940 bytes/token across all 9 layers -> 5.80 GiB for 1M tokens).
 //! - Per-session `SessionState`:
 //!   - 32 GDP-3 linear-attention layers: contiguous FP32 state S [32, 24, 64, 128] (24.0 MiB)
 //!     + BF16 conv1d state [32, 16896, 3] (3.1 MiB)
 //!   - Logical-to-physical `page_table` (host + fixed-address GPU buffer for CUDA-graph compatibility)
+//!   - `fed_tokens`: exact token IDs currently committed to KV & GDP-3 state (`fed_tokens.len() == pos`)
 //! - Shared `MtpSnaps`: contiguous rollback snapshot slots [MAX_MTP_SNAPS, 32, ...] (108.4 MiB)
 //!   so MTP rollback is 2 D2D copies instead of 64.
+//! - `PrefixCache`: bounded LRU cache of refcounted KV pages + 27.1 MiB GDP-3 state snapshots.
 
 use std::os::raw::c_void;
 use tidelm_cuda::{memcpy_async, DeviceBuffer, Stream, MEMCPY_DEVICE_TO_DEVICE};
@@ -36,13 +39,67 @@ impl SmqaLayerState {
             dsa_ks_cache: DeviceBuffer::zeroed(cap)?,
         })
     }
+
+    fn copy_page(&self, src_page: i32, dst_page: i32, head_dim: usize, dsa_head_dim: usize, stream: &Stream) -> Result<()> {
+        let sp = src_page as usize * KV_PAGE_SIZE;
+        let dp = dst_page as usize * KV_PAGE_SIZE;
+        let ks_per_tok = head_dim / 128;
+        unsafe {
+            memcpy_async(
+                self.k_cache_fp8.ptr_at(dp * head_dim),
+                self.k_cache_fp8.ptr_at(sp * head_dim),
+                KV_PAGE_SIZE * head_dim,
+                MEMCPY_DEVICE_TO_DEVICE,
+                stream,
+            )?;
+            memcpy_async(
+                self.v_cache_fp8.ptr_at(dp * head_dim),
+                self.v_cache_fp8.ptr_at(sp * head_dim),
+                KV_PAGE_SIZE * head_dim,
+                MEMCPY_DEVICE_TO_DEVICE,
+                stream,
+            )?;
+            memcpy_async(
+                self.ks_cache.ptr_at(dp * ks_per_tok),
+                self.ks_cache.ptr_at(sp * ks_per_tok),
+                KV_PAGE_SIZE * ks_per_tok * std::mem::size_of::<f32>(),
+                MEMCPY_DEVICE_TO_DEVICE,
+                stream,
+            )?;
+            memcpy_async(
+                self.vs_cache.ptr_at(dp * ks_per_tok),
+                self.vs_cache.ptr_at(sp * ks_per_tok),
+                KV_PAGE_SIZE * ks_per_tok * std::mem::size_of::<f32>(),
+                MEMCPY_DEVICE_TO_DEVICE,
+                stream,
+            )?;
+            memcpy_async(
+                self.dsa_k_cache.ptr_at(dp * dsa_head_dim),
+                self.dsa_k_cache.ptr_at(sp * dsa_head_dim),
+                KV_PAGE_SIZE * dsa_head_dim,
+                MEMCPY_DEVICE_TO_DEVICE,
+                stream,
+            )?;
+            memcpy_async(
+                self.dsa_ks_cache.ptr_at(dp),
+                self.dsa_ks_cache.ptr_at(sp),
+                KV_PAGE_SIZE * std::mem::size_of::<f32>(),
+                MEMCPY_DEVICE_TO_DEVICE,
+                stream,
+            )?;
+        }
+        Ok(())
+    }
 }
 
-/// Shared paged KV pool across all concurrent sessions.
+/// Shared refcounted paged KV pool across all concurrent sessions and cached prefixes.
 pub struct KvPool {
     pub num_pages: usize,
     pub total_tokens: usize,
+    pub head_dim: usize,
+    pub dsa_head_dim: usize,
     pub free_pages: Vec<i32>,
+    pub refcounts: Vec<u32>,
     pub smqa: Vec<SmqaLayerState>,
     pub mtp_smqa: SmqaLayerState,
 }
@@ -58,7 +115,17 @@ impl KvPool {
         let mtp_smqa = SmqaLayerState::new(cfg, total_tokens)?;
         // Stack order so page 0 is allocated first
         let free_pages: Vec<i32> = (0..num_pages as i32).rev().collect();
-        Ok(Self { num_pages, total_tokens, free_pages, smqa, mtp_smqa })
+        let refcounts = vec![0u32; num_pages];
+        Ok(Self {
+            num_pages,
+            total_tokens,
+            head_dim: cfg.head_dim,
+            dsa_head_dim: cfg.dsa_head_dim,
+            free_pages,
+            refcounts,
+            smqa,
+            mtp_smqa,
+        })
     }
 
     pub fn free_tokens(&self) -> usize {
@@ -77,13 +144,39 @@ impl KvPool {
         }
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
-            out.push(self.free_pages.pop().unwrap());
+            let p = self.free_pages.pop().unwrap();
+            self.refcounts[p as usize] = 1;
+            out.push(p);
         }
         Ok(out)
     }
 
+    pub fn retain_pages(&mut self, pages: &[i32]) {
+        for &p in pages {
+            debug_assert!(self.refcounts[p as usize] > 0);
+            self.refcounts[p as usize] += 1;
+        }
+    }
+
     pub fn release_pages(&mut self, pages: &[i32]) {
-        self.free_pages.extend_from_slice(pages);
+        for &p in pages {
+            let rc = &mut self.refcounts[p as usize];
+            debug_assert!(*rc > 0);
+            *rc -= 1;
+            if *rc == 0 {
+                self.free_pages.push(p);
+            }
+        }
+    }
+
+    /// Copy-on-Write clone of a single 256-token physical page across all SMQA + MTP layers.
+    pub fn clone_page(&mut self, src_page: i32, stream: &Stream) -> Result<i32> {
+        let dst_page = self.alloc_pages(1)?[0];
+        for layer in &self.smqa {
+            layer.copy_page(src_page, dst_page, self.head_dim, self.dsa_head_dim, stream)?;
+        }
+        self.mtp_smqa.copy_page(src_page, dst_page, self.head_dim, self.dsa_head_dim, stream)?;
+        Ok(dst_page)
     }
 }
 
@@ -140,6 +233,8 @@ pub struct SessionState {
     pub gdp_conv_all: DeviceBuffer<u16>,
     pub page_table: Vec<i32>,
     pub page_table_dev: DeviceBuffer<i32>,
+    pub fed_tokens: Vec<u32>,
+    pub has_vision: bool,
 }
 
 impl SessionState {
@@ -160,6 +255,8 @@ impl SessionState {
             gdp_conv_all: DeviceBuffer::zeroed(num_gdp * gdp_conv_elems)?,
             page_table: Vec::new(),
             page_table_dev: DeviceBuffer::zeroed(max_pages)?,
+            fed_tokens: Vec::new(),
+            has_vision: false,
         })
     }
 
@@ -195,6 +292,8 @@ impl SessionState {
     pub fn reset(&mut self, pool: &mut KvPool, stream: &Stream) -> Result<()> {
         self.pos = 0;
         self.mtp_pos = 0;
+        self.fed_tokens.clear();
+        self.has_vision = false;
         if !self.page_table.is_empty() {
             pool.release_pages(&self.page_table);
             self.page_table.clear();
@@ -225,5 +324,249 @@ impl SessionState {
             )?;
         }
         Ok(())
+    }
+}
+
+/// One cached prefix checkpoint: immutable refcounted KV pages + 27.1 MiB GDP-3 state + h_last.
+pub struct PrefixEntry {
+    pub tokens: Vec<u32>,
+    pub kv_pages: Vec<i32>,
+    pub pos: usize,
+    pub mtp_pos: usize,
+    pub gdp_s_all: DeviceBuffer<f32>,
+    pub gdp_conv_all: DeviceBuffer<u16>,
+    pub h_last: DeviceBuffer<u16>,
+    pub last_used: u64,
+}
+
+/// Bounded LRU prefix cache for multi-turn / agentic prompt reuse.
+pub struct PrefixCache {
+    pub max_entries: usize,
+    pub entries: Vec<PrefixEntry>,
+    clock: u64,
+}
+
+impl PrefixCache {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            entries: Vec::with_capacity(max_entries),
+            clock: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn total_tokens(&self) -> usize {
+        self.entries.iter().map(|e| e.pos).sum()
+    }
+
+    /// Estimate tokens that would be freed if all exclusively-cached pages were evicted.
+    pub fn evictable_tokens(&self, pool: &KvPool) -> usize {
+        let mut pages = 0usize;
+        for e in &self.entries {
+            for &p in &e.kv_pages {
+                if pool.refcounts[p as usize] == 1 {
+                    pages += 1;
+                }
+            }
+        }
+        pages * KV_PAGE_SIZE
+    }
+
+    pub fn evict_lru(&mut self, pool: &mut KvPool) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        let mut victim = 0usize;
+        for i in 1..self.entries.len() {
+            if self.entries[i].last_used < self.entries[victim].last_used {
+                victim = i;
+            }
+        }
+        let removed = self.entries.swap_remove(victim);
+        pool.release_pages(&removed.kv_pages);
+        true
+    }
+
+    /// Find the longest cached prefix that strictly matches `prompt[0..entry.pos]` with `entry.pos < prompt.len()`.
+    pub fn find_longest_match(&mut self, prompt: &[u32]) -> Option<usize> {
+        if self.max_entries == 0 || prompt.len() <= 1 {
+            return None;
+        }
+        let mut best_idx: Option<usize> = None;
+        let mut best_len = 0usize;
+        for (i, e) in self.entries.iter().enumerate() {
+            if e.pos < prompt.len() && e.pos > best_len && prompt[..e.pos] == e.tokens[..] {
+                best_len = e.pos;
+                best_idx = Some(i);
+            }
+        }
+        if let Some(i) = best_idx {
+            self.clock += 1;
+            self.entries[i].last_used = self.clock;
+        }
+        best_idx
+    }
+
+    /// Save an immutable snapshot of `sess` (must have `sess.pos == sess.fed_tokens.len()` and `!sess.has_vision`).
+    /// If `copy_partial_tail` is true and `sess.pos % KV_PAGE_SIZE != 0`, the partial tail page is COW-cloned
+    /// so the active session can keep mutating its own tail page without corrupting the cache.
+    pub fn save_session(
+        &mut self,
+        sess: &SessionState,
+        h_last_src: &DeviceBuffer<u16>,
+        pool: &mut KvPool,
+        stream: &Stream,
+        copy_partial_tail: bool,
+    ) -> Result<bool> {
+        if self.max_entries == 0 || sess.has_vision || sess.pos < KV_PAGE_SIZE || sess.fed_tokens.len() != sess.pos {
+            return Ok(false);
+        }
+        // Refresh LRU if identical prefix already cached
+        for e in &mut self.entries {
+            if e.pos == sess.pos && e.tokens == sess.fed_tokens {
+                self.clock += 1;
+                e.last_used = self.clock;
+                return Ok(false);
+            }
+        }
+        while self.entries.len() >= self.max_entries {
+            if !self.evict_lru(pool) {
+                break;
+            }
+        }
+        let num_pages = sess.pos.div_ceil(KV_PAGE_SIZE);
+        if num_pages > sess.page_table.len() {
+            return Ok(false);
+        }
+        let partial_tail = (sess.pos % KV_PAGE_SIZE) != 0;
+        let mut pages = Vec::with_capacity(num_pages);
+        if partial_tail && copy_partial_tail {
+            // Need 1 free page for the COW tail clone; if none free, evict LRU or skip save
+            if pool.free_pages.is_empty() && !self.evict_lru(pool) {
+                return Ok(false);
+            }
+            if num_pages > 1 {
+                let full_pages = &sess.page_table[..num_pages - 1];
+                pool.retain_pages(full_pages);
+                pages.extend_from_slice(full_pages);
+            }
+            let cloned_tail = pool.clone_page(sess.page_table[num_pages - 1], stream)?;
+            pages.push(cloned_tail);
+        } else {
+            let src_pages = &sess.page_table[..num_pages];
+            pool.retain_pages(src_pages);
+            pages.extend_from_slice(src_pages);
+        }
+
+        let total_s = sess.num_gdp * sess.gdp_s_elems;
+        let total_c = sess.num_gdp * sess.gdp_conv_elems;
+        let gdp_s_all = DeviceBuffer::<f32>::zeroed(total_s)?;
+        let gdp_conv_all = DeviceBuffer::<u16>::zeroed(total_c)?;
+        let h_last = DeviceBuffer::<u16>::zeroed(h_last_src.len())?;
+        unsafe {
+            memcpy_async(
+                gdp_s_all.raw(),
+                sess.gdp_s_all.raw(),
+                total_s * std::mem::size_of::<f32>(),
+                MEMCPY_DEVICE_TO_DEVICE,
+                stream,
+            )?;
+            memcpy_async(
+                gdp_conv_all.raw(),
+                sess.gdp_conv_all.raw(),
+                total_c * std::mem::size_of::<u16>(),
+                MEMCPY_DEVICE_TO_DEVICE,
+                stream,
+            )?;
+            memcpy_async(
+                h_last.raw(),
+                h_last_src.raw(),
+                h_last_src.len() * std::mem::size_of::<u16>(),
+                MEMCPY_DEVICE_TO_DEVICE,
+                stream,
+            )?;
+        }
+        self.clock += 1;
+        self.entries.push(PrefixEntry {
+            tokens: sess.fed_tokens.clone(),
+            kv_pages: pages,
+            pos: sess.pos,
+            mtp_pos: sess.mtp_pos,
+            gdp_s_all,
+            gdp_conv_all,
+            h_last,
+            last_used: self.clock,
+        });
+        Ok(true)
+    }
+
+    /// Restore cached entry `idx` into an empty `sess` (COW-cloning the partial tail page if `pos % 256 != 0`).
+    pub fn restore_into_session(
+        &mut self,
+        idx: usize,
+        sess: &mut SessionState,
+        h_last_dst: &DeviceBuffer<u16>,
+        pool: &mut KvPool,
+        stream: &Stream,
+    ) -> Result<usize> {
+        let entry_pos = self.entries[idx].pos;
+        let entry_mtp_pos = self.entries[idx].mtp_pos;
+        let partial_tail = (entry_pos % KV_PAGE_SIZE) != 0;
+        let num_pages = self.entries[idx].kv_pages.len();
+
+        let mut pages = Vec::with_capacity(num_pages);
+        if partial_tail {
+            if num_pages > 1 {
+                let full_pages = &self.entries[idx].kv_pages[..num_pages - 1];
+                pool.retain_pages(full_pages);
+                pages.extend_from_slice(full_pages);
+            }
+            let tail_src = self.entries[idx].kv_pages[num_pages - 1];
+            let cloned_tail = pool.clone_page(tail_src, stream)?;
+            pages.push(cloned_tail);
+        } else {
+            pool.retain_pages(&self.entries[idx].kv_pages);
+            pages.extend_from_slice(&self.entries[idx].kv_pages);
+        }
+
+        let entry = &self.entries[idx];
+        let total_s = sess.num_gdp * sess.gdp_s_elems;
+        let total_c = sess.num_gdp * sess.gdp_conv_elems;
+        unsafe {
+            memcpy_async(
+                sess.gdp_s_all.raw(),
+                entry.gdp_s_all.raw(),
+                total_s * std::mem::size_of::<f32>(),
+                MEMCPY_DEVICE_TO_DEVICE,
+                stream,
+            )?;
+            memcpy_async(
+                sess.gdp_conv_all.raw(),
+                entry.gdp_conv_all.raw(),
+                total_c * std::mem::size_of::<u16>(),
+                MEMCPY_DEVICE_TO_DEVICE,
+                stream,
+            )?;
+            memcpy_async(
+                h_last_dst.raw(),
+                entry.h_last.raw(),
+                h_last_dst.len() * std::mem::size_of::<u16>(),
+                MEMCPY_DEVICE_TO_DEVICE,
+                stream,
+            )?;
+        }
+
+        sess.page_table = pages;
+        sess.page_table_dev.upload_async(0, &sess.page_table, stream)?;
+        sess.pos = entry_pos;
+        sess.mtp_pos = entry_mtp_pos;
+        sess.fed_tokens.clear();
+        sess.fed_tokens.extend_from_slice(&entry.tokens);
+        sess.has_vision = false;
+        Ok(entry_pos)
     }
 }

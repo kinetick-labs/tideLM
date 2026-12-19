@@ -514,7 +514,7 @@ fn run_scheduler(
     let mut active: Vec<ActiveSession> = Vec::new();
     let mut pending: VecDeque<NcJob> = VecDeque::new();
     let sync_health = |eng: &NemoChonkEngine, act: &[ActiveSession], pend: &VecDeque<NcJob>| {
-        health.update(eng.free_kv_tokens(), act.len(), pend.len(), 0, 0);
+        health.update(eng.free_kv_tokens(), act.len(), pend.len(), eng.prefix_cache_len(), eng.prefix_cache_tokens());
     };
 
     loop {
@@ -535,7 +535,7 @@ fn run_scheduler(
         while active.len() < engine.max_sessions() {
             let Some(front) = pending.front() else { break };
             let need_kv = front.prompt.len() + 256;
-            if engine.free_kv_tokens() < need_kv {
+            if engine.free_kv_tokens_with_eviction() < need_kv {
                 if active.is_empty() {
                     let job = pending.pop_front().unwrap();
                     let _ = job.tx.send(NcEvent::Error(format!(
@@ -583,9 +583,17 @@ fn run_scheduler(
                 }
             }
 
-            // Prime MTP KV only when this session can use MTP (solo greedy + mtp_k > 0)
+            let matched_prefix = match engine.try_restore_prefix(slot, &job.prompt, !job.images.is_empty()) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("[nemochonk] prefix restore failed (falling back to cold prefill): {e}");
+                    0
+                }
+            };
+            // Prime MTP KV when solo greedy + mtp_k > 0
             let prime_mtp = mtp_k > 0 && job.sample.is_greedy() && active.is_empty() && pending.is_empty();
-            let logits = match engine.prefill_session_logits(slot, &job.prompt, &spans, prime_mtp) {
+            let suffix = &job.prompt[matched_prefix..];
+            let logits = match engine.prefill_session_logits(slot, suffix, &spans, prime_mtp) {
                 Ok(l) => l,
                 Err(e) => {
                     let _ = engine.free_session(slot);
@@ -593,6 +601,22 @@ fn run_scheduler(
                     continue;
                 }
             };
+            if job.images.is_empty() {
+                if let Err(e) = engine.save_prefix_snapshot(slot, true) {
+                    eprintln!("[nemochonk] prefix save (post-prefill) skipped: {e}");
+                }
+            }
+            if matched_prefix > 0 {
+                eprintln!(
+                    "[nemochonk] req={} prefix_hit={}/{} ({:.1}%) suffix={} prefill={:.1}ms",
+                    job.id,
+                    matched_prefix,
+                    job.prompt.len(),
+                    100.0 * matched_prefix as f64 / job.prompt.len().max(1) as f64,
+                    suffix.len(),
+                    t_pf.elapsed().as_secs_f64() * 1000.0,
+                );
+            }
             drop(spans);
             drop(gpu_imgs);
 
@@ -621,6 +645,7 @@ fn run_scheduler(
             };
 
             if let Some(reason) = sess.emit_and_check(first_tok, &tokenizer) {
+                let _ = engine.save_prefix_snapshot(slot, false);
                 let _ = engine.free_session(slot);
                 sess.finish(reason);
             } else {
@@ -655,6 +680,7 @@ fn run_scheduler(
                     }
                     if let Some(reason) = done_reason {
                         let sess = active.remove(0);
+                        let _ = engine.save_prefix_snapshot(sess.slot, false);
                         let _ = engine.free_session(sess.slot);
                         sess.finish(reason);
                     }
@@ -707,6 +733,7 @@ fn run_scheduler(
                     // Remove finished sessions in reverse index order
                     for (idx, reason) in finished.into_iter().rev() {
                         let sess = active.remove(idx);
+                        let _ = engine.save_prefix_snapshot(sess.slot, false);
                         let _ = engine.free_session(sess.slot);
                         sess.finish(reason);
                     }

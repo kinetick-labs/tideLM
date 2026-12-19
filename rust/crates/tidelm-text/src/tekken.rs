@@ -18,15 +18,21 @@ pub const TOK_BOS: u32 = 1;           // <s>
 pub const TOK_EOS: u32 = 2;           // </s>
 pub const TOK_INST: u32 = 3;          // [INST]
 pub const TOK_INST_END: u32 = 4;      // [/INST]
+pub const TOK_AVAIL_TOOLS: u32 = 5;   // [AVAILABLE_TOOLS]
+pub const TOK_AVAIL_TOOLS_END: u32 = 6; // [/AVAILABLE_TOOLS]
 pub const TOK_TOOL_RES: u32 = 7;      // [TOOL_RESULTS]
 pub const TOK_TOOL_RES_END: u32 = 8;  // [/TOOL_RESULTS]
+pub const TOK_TOOL_CALLS: u32 = 9;    // [TOOL_CALLS]
 pub const TOK_IMG: u32 = 10;          // [IMG]
 pub const TOK_IMG_BREAK: u32 = 12;    // [IMG_BREAK]
 pub const TOK_IMG_END: u32 = 13;      // [IMG_END]
 pub const TOK_SYS: u32 = 17;          // [SYSTEM_PROMPT]
 pub const TOK_SYS_END: u32 = 18;      // [/SYSTEM_PROMPT]
+pub const TOK_ARGS: u32 = 32;         // [ARGS]
 pub const TOK_THINK: u32 = 34;        // [THINK]
 pub const TOK_THINK_END: u32 = 35;    // [/THINK]
+pub const TOK_MODEL_SETTINGS: u32 = 36; // [MODEL_SETTINGS]
+pub const TOK_MODEL_SETTINGS_END: u32 = 37; // [/MODEL_SETTINGS]
 
 pub struct TekkenTokenizer {
     pub num_special: u32,

@@ -22,9 +22,10 @@ use tidelm_nemochonk::pack::PackLayout;
 use tidelm_nemochonk::vision::PixtralVisionWeights;
 use tidelm_nemochonk::weights::NemoChonkWeights;
 use tidelm_text::tekken::{
-    TekkenStreamDecoder, TekkenTokenizer, TOK_BOS, TOK_EOS, TOK_IMG, TOK_IMG_BREAK, TOK_IMG_END,
-    TOK_INST, TOK_INST_END, TOK_SYS, TOK_SYS_END, TOK_THINK, TOK_THINK_END, TOK_TOOL_RES,
-    TOK_TOOL_RES_END,
+    TekkenStreamDecoder, TekkenTokenizer, TOK_ARGS, TOK_AVAIL_TOOLS, TOK_AVAIL_TOOLS_END, TOK_BOS,
+    TOK_EOS, TOK_IMG, TOK_IMG_BREAK, TOK_IMG_END, TOK_INST, TOK_INST_END, TOK_MODEL_SETTINGS,
+    TOK_MODEL_SETTINGS_END, TOK_SYS, TOK_SYS_END, TOK_THINK, TOK_THINK_END, TOK_TOOL_CALLS,
+    TOK_TOOL_RES, TOK_TOOL_RES_END,
 };
 
 use crate::arg;
@@ -187,6 +188,8 @@ struct PreparedImagePlacement {
 fn build_mistral_v15_prompt(
     tok: &TekkenTokenizer,
     messages: &[Value],
+    tools: Option<&[Value]>,
+    model_settings: Option<&Value>,
     vision_enabled: bool,
     vision_max_edge: usize,
     patch_size: usize,
@@ -218,11 +221,29 @@ fn build_mistral_v15_prompt(
         ids.push(TOK_SYS_END);
     }
 
+    let mut emitted_tools_settings = false;
     while idx < messages.len() {
         let msg = &messages[idx];
         let role = msg["role"].as_str().unwrap_or("user");
         match role {
             "user" => {
+                if !emitted_tools_settings {
+                    emitted_tools_settings = true;
+                    if let Some(tools_arr) = tools {
+                        if !tools_arr.is_empty() {
+                            ids.push(TOK_AVAIL_TOOLS);
+                            let tools_json = serde_json::to_string(tools_arr).map_err(|e| e.to_string())?;
+                            ids.extend(tok.encode(&tools_json).map_err(|e| e.to_string())?);
+                            ids.push(TOK_AVAIL_TOOLS_END);
+                        }
+                    }
+                    if let Some(ms) = model_settings {
+                        ids.push(TOK_MODEL_SETTINGS);
+                        let ms_json = serde_json::to_string(ms).map_err(|e| e.to_string())?;
+                        ids.extend(tok.encode(&ms_json).map_err(|e| e.to_string())?);
+                        ids.push(TOK_MODEL_SETTINGS_END);
+                    }
+                }
                 ids.push(TOK_INST);
                 if let Some(s) = msg["content"].as_str() {
                     ids.extend(tok.encode(s).map_err(|e| e.to_string())?);
@@ -274,7 +295,31 @@ fn build_mistral_v15_prompt(
                     }
                 }
                 if let Some(s) = msg["content"].as_str() {
-                    ids.extend(tok.encode(s).map_err(|e| e.to_string())?);
+                    if !s.is_empty() {
+                        ids.extend(tok.encode(s).map_err(|e| e.to_string())?);
+                    }
+                } else if let Some(arr) = msg["content"].as_array() {
+                    for part in arr {
+                        if let Some(t) = part["text"].as_str() {
+                            ids.extend(tok.encode(t).map_err(|e| e.to_string())?);
+                        }
+                    }
+                }
+                if let Some(tcs) = msg["tool_calls"].as_array() {
+                    for tc in tcs {
+                        let name = tc["function"]["name"].as_str().unwrap_or("");
+                        let args_str = if let Some(a) = tc["function"]["arguments"].as_str() {
+                            if a.is_empty() { "{}".to_string() } else { a.to_string() }
+                        } else if !tc["function"]["arguments"].is_null() {
+                            serde_json::to_string(&tc["function"]["arguments"]).unwrap_or_else(|_| "{}".to_string())
+                        } else {
+                            "{}".to_string()
+                        };
+                        ids.push(TOK_TOOL_CALLS);
+                        ids.extend(tok.encode(name).map_err(|e| e.to_string())?);
+                        ids.push(TOK_ARGS);
+                        ids.extend(tok.encode(&args_str).map_err(|e| e.to_string())?);
+                    }
                 }
                 ids.push(TOK_EOS);
             }
@@ -282,6 +327,31 @@ fn build_mistral_v15_prompt(
                 ids.push(TOK_TOOL_RES);
                 if let Some(s) = msg["content"].as_str() {
                     ids.extend(tok.encode(s).map_err(|e| e.to_string())?);
+                } else if let Some(arr) = msg["content"].as_array() {
+                    for part in arr {
+                        let ptype = part["type"].as_str().unwrap_or("text");
+                        if ptype == "text" {
+                            if let Some(t) = part["text"].as_str() {
+                                ids.extend(tok.encode(t).map_err(|e| e.to_string())?);
+                            }
+                        } else if ptype == "image_url" && vision_enabled {
+                            if let Some(url) = part["image_url"]["url"].as_str().or_else(|| part["image_url"].as_str()) {
+                                let raw_bytes = fetch_image_bytes(url)?;
+                                let prep = prepare_pixtral(&raw_bytes, vision_max_edge, patch_size, merge_size)?;
+                                let mut row_offsets = Vec::with_capacity(prep.llm_h);
+                                for r in 0..prep.llm_h {
+                                    row_offsets.push(ids.len());
+                                    ids.extend(std::iter::repeat_n(TOK_IMG, prep.llm_w));
+                                    if r + 1 < prep.llm_h {
+                                        ids.push(TOK_IMG_BREAK);
+                                    } else {
+                                        ids.push(TOK_IMG_END);
+                                    }
+                                }
+                                images.push(PreparedImagePlacement { img: prep, row_token_offsets: row_offsets });
+                            }
+                        }
+                    }
                 }
                 ids.push(TOK_TOOL_RES_END);
             }
@@ -838,9 +908,29 @@ fn handle_chat_completions(stream: &mut TcpStream, ctx: &NcServerCtx, body: &[u8
         return;
     };
 
+    let tools_slice = req["tools"].as_array().map(|v| v.as_slice());
+    let model_settings = {
+        let enable_thinking = req["chat_template_kwargs"]["enable_thinking"].as_bool()
+            .or_else(|| req["enable_thinking"].as_bool());
+        let effort = req["reasoning_effort"].as_str()
+            .or_else(|| req["chat_template_kwargs"]["reasoning_effort"].as_str());
+        if enable_thinking == Some(false) || effort == Some("none") {
+            Some(json!({"reasoning_effort": "none"}))
+        } else if let Some(eff) = effort {
+            if matches!(eff, "low" | "medium" | "high") {
+                Some(json!({"reasoning_effort": eff}))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
     let (prompt, images) = match build_mistral_v15_prompt(
         &ctx.tokenizer,
         messages,
+        tools_slice,
+        model_settings.as_ref(),
         ctx.vision_enabled,
         ctx.vision_max_edge,
         ctx.patch_size,
@@ -897,15 +987,28 @@ fn handle_chat_completions(stream: &mut TcpStream, ctx: &NcServerCtx, body: &[u8
         return;
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum OutMode {
+        Content,
+        Think,
+        ToolName,
+        ToolArgs,
+    }
+
     let mut dec = TekkenStreamDecoder::default();
-    let mut in_think = false;
+    let mut mode = OutMode::Content;
+    let mut tc_index: usize = 0;
+    let mut has_tool_calls = false;
+    let mut cur_tc_id = String::new();
+    let mut cur_tc_name = String::new();
+    let mut cur_tc_args = String::new();
+    let mut tc_header_sent = false;
 
     if do_stream {
         if write_sse_start(stream).is_err() {
             let _ = ctx.tx.send(NcCmd::Cancel(req_id));
             return;
         }
-        // Initial role chunk
         let init_chunk = json!({
             "id": cmpl_id,
             "object": "chat.completion.chunk",
@@ -918,36 +1021,123 @@ fn handle_chat_completions(stream: &mut TcpStream, ctx: &NcServerCtx, body: &[u8
             return;
         }
 
+        let send_delta = |stream: &mut TcpStream, delta: Value| -> bool {
+            let chunk = json!({
+                "id": cmpl_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": ctx.model_name,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
+            });
+            write_sse_data(stream, &chunk.to_string()).is_ok()
+        };
+
         while let Ok(ev) = erx.recv() {
             match ev {
                 NcEvent::Token(tid) => {
                     if tid == TOK_THINK {
-                        in_think = true;
+                        let rem = dec.flush();
+                        if !rem.is_empty() && mode == OutMode::Content {
+                            if !send_delta(stream, json!({"content": rem})) {
+                                let _ = ctx.tx.send(NcCmd::Cancel(req_id));
+                                return;
+                            }
+                        }
+                        mode = OutMode::Think;
                         continue;
                     }
                     if tid == TOK_THINK_END {
-                        in_think = false;
+                        let rem = dec.flush();
+                        if !rem.is_empty() && mode == OutMode::Think {
+                            if !send_delta(stream, json!({"reasoning_content": rem})) {
+                                let _ = ctx.tx.send(NcCmd::Cancel(req_id));
+                                return;
+                            }
+                        }
+                        mode = OutMode::Content;
+                        continue;
+                    }
+                    if tid == TOK_TOOL_CALLS {
+                        let rem = dec.flush();
+                        match mode {
+                            OutMode::Content if !rem.is_empty() => {
+                                if !send_delta(stream, json!({"content": rem})) {
+                                    let _ = ctx.tx.send(NcCmd::Cancel(req_id));
+                                    return;
+                                }
+                            }
+                            OutMode::Think if !rem.is_empty() => {
+                                if !send_delta(stream, json!({"reasoning_content": rem})) {
+                                    let _ = ctx.tx.send(NcCmd::Cancel(req_id));
+                                    return;
+                                }
+                            }
+                            OutMode::ToolArgs => {
+                                if !rem.is_empty() {
+                                    if !send_delta(stream, json!({"tool_calls": [{"index": tc_index, "function": {"arguments": rem}}]})) {
+                                        let _ = ctx.tx.send(NcCmd::Cancel(req_id));
+                                        return;
+                                    }
+                                }
+                                tc_index += 1;
+                            }
+                            OutMode::ToolName => {
+                                cur_tc_name.push_str(&rem);
+                                if !tc_header_sent && !cur_tc_name.trim().is_empty() {
+                                    let _ = send_delta(stream, json!({"tool_calls": [{"index": tc_index, "id": cur_tc_id, "type": "function", "function": {"name": cur_tc_name.trim(), "arguments": "{}"}}]}));
+                                }
+                                tc_index += 1;
+                            }
+                            _ => {}
+                        }
+                        has_tool_calls = true;
+                        cur_tc_id = format!("c{:08x}", (req_id.wrapping_mul(131)) ^ (tc_index as u64 + 1));
+                        cur_tc_name.clear();
+                        cur_tc_args.clear();
+                        tc_header_sent = false;
+                        mode = OutMode::ToolName;
+                        continue;
+                    }
+                    if tid == TOK_ARGS {
+                        let rem = dec.flush();
+                        if mode == OutMode::ToolName {
+                            cur_tc_name.push_str(&rem);
+                            let name_trimmed = cur_tc_name.trim().to_string();
+                            tc_header_sent = true;
+                            if !send_delta(stream, json!({"tool_calls": [{"index": tc_index, "id": cur_tc_id, "type": "function", "function": {"name": name_trimmed, "arguments": ""}}]})) {
+                                let _ = ctx.tx.send(NcCmd::Cancel(req_id));
+                                return;
+                            }
+                        }
+                        mode = OutMode::ToolArgs;
                         continue;
                     }
                     let txt = dec.push(&ctx.tokenizer, tid);
                     if txt.is_empty() {
                         continue;
                     }
-                    let delta = if in_think {
-                        json!({"reasoning_content": txt})
-                    } else {
-                        json!({"content": txt})
-                    };
-                    let chunk = json!({
-                        "id": cmpl_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": ctx.model_name,
-                        "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
-                    });
-                    if write_sse_data(stream, &chunk.to_string()).is_err() {
-                        let _ = ctx.tx.send(NcCmd::Cancel(req_id));
-                        return;
+                    match mode {
+                        OutMode::Think => {
+                            if !send_delta(stream, json!({"reasoning_content": txt})) {
+                                let _ = ctx.tx.send(NcCmd::Cancel(req_id));
+                                return;
+                            }
+                        }
+                        OutMode::Content => {
+                            if !send_delta(stream, json!({"content": txt})) {
+                                let _ = ctx.tx.send(NcCmd::Cancel(req_id));
+                                return;
+                            }
+                        }
+                        OutMode::ToolName => {
+                            cur_tc_name.push_str(&txt);
+                        }
+                        OutMode::ToolArgs => {
+                            if !send_delta(stream, json!({"tool_calls": [{"index": tc_index, "function": {"arguments": txt}}]})) {
+                                let _ = ctx.tx.send(NcCmd::Cancel(req_id));
+                                return;
+                            }
+                        }
                     }
                 }
                 NcEvent::Done {
@@ -959,23 +1149,35 @@ fn handle_chat_completions(stream: &mut TcpStream, ctx: &NcServerCtx, body: &[u8
                     prefill_tok_s,
                 } => {
                     let rem = dec.flush();
-                    if !rem.is_empty() {
-                        let delta = if in_think { json!({"reasoning_content": rem}) } else { json!({"content": rem}) };
-                        let chunk = json!({
-                            "id": cmpl_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": ctx.model_name,
-                            "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
-                        });
-                        let _ = write_sse_data(stream, &chunk.to_string());
+                    match mode {
+                        OutMode::Think if !rem.is_empty() => {
+                            let _ = send_delta(stream, json!({"reasoning_content": rem}));
+                        }
+                        OutMode::Content if !rem.is_empty() => {
+                            let _ = send_delta(stream, json!({"content": rem}));
+                        }
+                        OutMode::ToolName => {
+                            cur_tc_name.push_str(&rem);
+                            if !tc_header_sent && !cur_tc_name.trim().is_empty() {
+                                let _ = send_delta(stream, json!({"tool_calls": [{"index": tc_index, "id": cur_tc_id, "type": "function", "function": {"name": cur_tc_name.trim(), "arguments": "{}"}}]}));
+                            }
+                        }
+                        OutMode::ToolArgs if !rem.is_empty() => {
+                            let _ = send_delta(stream, json!({"tool_calls": [{"index": tc_index, "function": {"arguments": rem}}]}));
+                        }
+                        _ => {}
                     }
+                    let eff_finish = if has_tool_calls && finish_reason == "stop" {
+                        "tool_calls"
+                    } else {
+                        finish_reason
+                    };
                     let mut final_chunk = json!({
                         "id": cmpl_id,
                         "object": "chat.completion.chunk",
                         "created": created,
                         "model": ctx.model_name,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}]
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": eff_finish}]
                     });
                     if include_usage {
                         final_chunk["usage"] = json!({
@@ -1004,6 +1206,7 @@ fn handle_chat_completions(stream: &mut TcpStream, ctx: &NcServerCtx, body: &[u8
     } else {
         let mut content = String::new();
         let mut reasoning = String::new();
+        let mut tool_calls_out: Vec<Value> = Vec::new();
         let mut finish_reason = "stop";
         let mut prompt_tokens = 0usize;
         let mut completion_tokens = 0usize;
@@ -1011,22 +1214,67 @@ fn handle_chat_completions(stream: &mut TcpStream, ctx: &NcServerCtx, body: &[u8
         let mut decode_tok_s = 0.0f64;
         let mut prefill_tok_s = 0.0f64;
 
+        let push_tc = |out: &mut Vec<Value>, id: &str, name: &str, args: &str| {
+            let n = name.trim();
+            if n.is_empty() { return; }
+            let a = if args.trim().is_empty() { "{}" } else { args.trim() };
+            out.push(json!({
+                "id": id,
+                "type": "function",
+                "function": {"name": n, "arguments": a}
+            }));
+        };
+
         while let Ok(ev) = erx.recv() {
             match ev {
                 NcEvent::Token(tid) => {
                     if tid == TOK_THINK {
-                        in_think = true;
+                        let rem = dec.flush();
+                        if mode == OutMode::Content { content.push_str(&rem); }
+                        mode = OutMode::Think;
                         continue;
                     }
                     if tid == TOK_THINK_END {
-                        in_think = false;
+                        let rem = dec.flush();
+                        if mode == OutMode::Think { reasoning.push_str(&rem); }
+                        mode = OutMode::Content;
+                        continue;
+                    }
+                    if tid == TOK_TOOL_CALLS {
+                        let rem = dec.flush();
+                        match mode {
+                            OutMode::Content => content.push_str(&rem),
+                            OutMode::Think => reasoning.push_str(&rem),
+                            OutMode::ToolName => {
+                                cur_tc_name.push_str(&rem);
+                                push_tc(&mut tool_calls_out, &cur_tc_id, &cur_tc_name, "{}");
+                                tc_index += 1;
+                            }
+                            OutMode::ToolArgs => {
+                                cur_tc_args.push_str(&rem);
+                                push_tc(&mut tool_calls_out, &cur_tc_id, &cur_tc_name, &cur_tc_args);
+                                tc_index += 1;
+                            }
+                        }
+                        has_tool_calls = true;
+                        cur_tc_id = format!("c{:08x}", (req_id.wrapping_mul(131)) ^ (tc_index as u64 + 1));
+                        cur_tc_name.clear();
+                        cur_tc_args.clear();
+                        mode = OutMode::ToolName;
+                        continue;
+                    }
+                    if tid == TOK_ARGS {
+                        let rem = dec.flush();
+                        if mode == OutMode::ToolName { cur_tc_name.push_str(&rem); }
+                        mode = OutMode::ToolArgs;
                         continue;
                     }
                     let txt = dec.push(&ctx.tokenizer, tid);
-                    if in_think {
-                        reasoning.push_str(&txt);
-                    } else {
-                        content.push_str(&txt);
+                    match mode {
+                        OutMode::Think => reasoning.push_str(&txt),
+                        OutMode::Content => content.push_str(&txt),
+                        OutMode::ToolName => cur_tc_name.push_str(&txt),
+                        OutMode::ToolArgs => cur_tc_args.push_str(&txt),
                     }
                 }
                 NcEvent::Done {
@@ -1038,7 +1286,18 @@ fn handle_chat_completions(stream: &mut TcpStream, ctx: &NcServerCtx, body: &[u8
                     prefill_tok_s: pf,
                 } => {
                     let rem = dec.flush();
-                    if in_think { reasoning.push_str(&rem); } else { content.push_str(&rem); }
+                    match mode {
+                        OutMode::Think => reasoning.push_str(&rem),
+                        OutMode::Content => content.push_str(&rem),
+                        OutMode::ToolName => {
+                            cur_tc_name.push_str(&rem);
+                            push_tc(&mut tool_calls_out, &cur_tc_id, &cur_tc_name, "{}");
+                        }
+                        OutMode::ToolArgs => {
+                            cur_tc_args.push_str(&rem);
+                            push_tc(&mut tool_calls_out, &cur_tc_id, &cur_tc_name, &cur_tc_args);
+                        }
+                    }
                     finish_reason = fr;
                     prompt_tokens = pt;
                     completion_tokens = ct;
@@ -1054,7 +1313,18 @@ fn handle_chat_completions(stream: &mut TcpStream, ctx: &NcServerCtx, body: &[u8
             }
         }
 
-        let mut msg_obj = json!({"role": "assistant", "content": content});
+        let eff_finish = if !tool_calls_out.is_empty() && finish_reason == "stop" {
+            "tool_calls"
+        } else {
+            finish_reason
+        };
+        let mut msg_obj = if !tool_calls_out.is_empty() && content.is_empty() {
+            json!({"role": "assistant", "content": null, "tool_calls": tool_calls_out})
+        } else if !tool_calls_out.is_empty() {
+            json!({"role": "assistant", "content": content, "tool_calls": tool_calls_out})
+        } else {
+            json!({"role": "assistant", "content": content})
+        };
         if !reasoning.is_empty() {
             msg_obj["reasoning_content"] = json!(reasoning);
         }
@@ -1069,7 +1339,7 @@ fn handle_chat_completions(stream: &mut TcpStream, ctx: &NcServerCtx, body: &[u8
                 "choices": [{
                     "index": 0,
                     "message": msg_obj,
-                    "finish_reason": finish_reason,
+                    "finish_reason": eff_finish,
                 }],
                 "usage": {
                     "prompt_tokens": prompt_tokens,

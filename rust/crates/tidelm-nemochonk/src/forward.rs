@@ -7,7 +7,7 @@ use tidelm_cuda::{memcpy_async, DeviceBuffer, Event, GraphExec, Stream, MEMCPY_D
 use tidelm_kernels::ds41::{ds_linear_bf16, ds_mma_bf16, ds_route_blocks, ds_route_large};
 use tidelm_kernels::exl3::{
     exl3m_dense_out, exl3m_dense_prefill_fat, exl3m_dense_rot, exl3m_down_combine_bf,
-    exl3m_group, exl3m_grouped_cap, exl3m_grouped_out, exl3m_prefill_fat, exl3m_rot_in,
+    exl3m_group, exl3m_grouped_cap, exl3m_grouped_out_strided, exl3m_prefill_fat, exl3m_rot_in,
     exl3m_set_evict_first, exl3m_set_pdl, MAX_MEMBERS,
 };
 use tidelm_kernels::glm::{glm_count_live, glm_member_codes};
@@ -248,6 +248,10 @@ impl Scratch {
             verify_logits: DeviceBuffer::zeroed(max_verify * cfg.vocab_size)?,
             verify_ids: DeviceBuffer::zeroed(max_verify)?,
             verify_vals: DeviceBuffer::zeroed(max_verify)?,
+            mtp_pack_out: DeviceBuffer::zeroed(16)?,
+            sample_temps: DeviceBuffer::zeroed(max_verify)?,
+            sample_top_ps: DeviceBuffer::zeroed(max_verify)?,
+            sample_seeds: DeviceBuffer::zeroed(max_verify)?,
         })
     }
 }
@@ -278,6 +282,7 @@ pub struct NemoChonkEngine {
     decode_graphs_dsa: HashMap<(usize, usize), GraphExec>,
     mtp_step_graphs_full: HashMap<(usize, usize), GraphExec>,
     mtp_step_graphs_dsa: HashMap<(usize, usize, usize), GraphExec>,
+    mtp_prime_graphs: HashMap<(usize, usize), GraphExec>,
     batch_graphs: HashMap<(Vec<usize>, Vec<usize>, bool), GraphExec>,
 }
 
@@ -328,6 +333,7 @@ impl NemoChonkEngine {
             decode_graphs_dsa: HashMap::new(),
             mtp_step_graphs_full: HashMap::new(),
             mtp_step_graphs_dsa: HashMap::new(),
+            mtp_prime_graphs: HashMap::new(),
             batch_graphs: HashMap::new(),
         })
     }
@@ -458,8 +464,8 @@ impl NemoChonkEngine {
                 } else {
                     (1, 8)
                 };
-                if sk == 1 && nt == 8 && (ldy == 0 || ldy == w.n) {
-                    exl3m_grouped_out(
+                if sk == 1 && nt == 8 {
+                    exl3m_grouped_out_strided(
                         self.scratch.exl3_xh.raw(), self.scratch.exl3_xh.raw(),
                         w.ptr_table.raw(), w.ptr_table.raw(),
                         w.k2_table.raw(), w.k2_table.raw(),
@@ -469,7 +475,7 @@ impl NemoChonkEngine {
                         self.scratch.exl3_z.raw(),
                         w.k as i32, w.n as i32, rows as i32, 1, MAX_MEMBERS,
                         1, 1, 1, 8, 4, -2, 2, w.k2, w.cb, rows as i32,
-                        w.svh.raw(), out, out_bf16 as i32, st,
+                        w.svh.raw(), out, out_bf16 as i32, ldy as i32, st,
                     );
                 } else {
                     exl3m_grouped_cap(
@@ -496,6 +502,89 @@ impl NemoChonkEngine {
             }
         }
         ck(unsafe { tidelm_cuda::ffi::cudaGetLastError() }, "exl3_dense")
+    }
+
+    /// Bit-exact fused w1 -> clamped_relu2 -> w2 for decode (rows <= EXL3_DECODE_MAX_M),
+    /// eliminating exl3m_dense_out + nc_clamped_relu2_bf16 + w2 exl3m_dense_rot.
+    fn exl3_dense_relu2_dense(&self, w1: &Exl3Linear, w2: &Exl3Linear, x: *const c_void, ldx: usize, out: *mut c_void, ldy: usize, rows: usize) -> Result<()> {
+        let st = self.stream.raw();
+        if rows <= EXL3_DECODE_MAX_M && w1.n % 128 == 0 {
+            let (sk1, nt1) = if w1.n <= 256 && w1.k % 512 == 0 {
+                (8, 4)
+            } else if w1.n <= 768 && w1.k % 256 == 0 {
+                (4, 4)
+            } else if w1.n <= 3072 && w1.k % 256 == 0 {
+                (4, 8)
+            } else if w1.n == 4096 && w1.k % 192 == 0 {
+                (3, 8)
+            } else {
+                (1, 8)
+            };
+            let (sk2, nt2) = if w2.n <= 256 && w2.k % 512 == 0 {
+                (8, 4)
+            } else if w2.n <= 768 && w2.k % 256 == 0 {
+                (4, 4)
+            } else if w2.n <= 3072 && w2.k % 256 == 0 {
+                (4, 8)
+            } else if w2.n == 4096 && w2.k % 192 == 0 {
+                (3, 8)
+            } else {
+                (1, 8)
+            };
+            unsafe {
+                exl3m_dense_rot(x, ldx as i32, w1.suh.raw(), self.scratch.exl3_xh.raw(), rows as i32, w1.k as i32, 1, 1, st);
+                exl3m_grouped_cap(
+                    self.scratch.exl3_xh.raw(), self.scratch.exl3_xh.raw(),
+                    w1.ptr_table.raw(), w1.ptr_table.raw(),
+                    w1.k2_table.raw(), w1.k2_table.raw(),
+                    self.scratch.exl3_single_uid.raw(),
+                    self.scratch.exl3_single_cnts.ptr_at(rows),
+                    self.scratch.exl3_single_mem.ptr_at(rows * (MAX_MEMBERS as usize)),
+                    self.scratch.exl3_z.raw(),
+                    w1.k as i32, w1.n as i32, rows as i32, sk1, MAX_MEMBERS,
+                    1, 1, 1, nt1, 4, -2, 2, w1.k2, w1.cb, rows as i32, st,
+                );
+                ck(nc_exl3_dense_out_relu2_rot(
+                    st, self.scratch.exl3_z.raw(), w1.svh.raw(), w2.suh.raw(),
+                    self.scratch.exl3_xh.raw(), rows as i32, w1.n as i32, sk1,
+                    self.cfg.activation_clamp_scale,
+                ), "nc_exl3_dense_out_relu2_rot")?;
+                if sk2 == 1 && nt2 == 8 {
+                    exl3m_grouped_out_strided(
+                        self.scratch.exl3_xh.raw(), self.scratch.exl3_xh.raw(),
+                        w2.ptr_table.raw(), w2.ptr_table.raw(),
+                        w2.k2_table.raw(), w2.k2_table.raw(),
+                        self.scratch.exl3_single_uid.raw(),
+                        self.scratch.exl3_single_cnts.ptr_at(rows),
+                        self.scratch.exl3_single_mem.ptr_at(rows * (MAX_MEMBERS as usize)),
+                        self.scratch.exl3_z.raw(),
+                        w2.k as i32, w2.n as i32, rows as i32, 1, MAX_MEMBERS,
+                        1, 1, 1, 8, 4, -2, 2, w2.k2, w2.cb, rows as i32,
+                        w2.svh.raw(), out, 1, ldy as i32, st,
+                    );
+                } else {
+                    exl3m_grouped_cap(
+                        self.scratch.exl3_xh.raw(), self.scratch.exl3_xh.raw(),
+                        w2.ptr_table.raw(), w2.ptr_table.raw(),
+                        w2.k2_table.raw(), w2.k2_table.raw(),
+                        self.scratch.exl3_single_uid.raw(),
+                        self.scratch.exl3_single_cnts.ptr_at(rows),
+                        self.scratch.exl3_single_mem.ptr_at(rows * (MAX_MEMBERS as usize)),
+                        self.scratch.exl3_z.raw(),
+                        w2.k as i32, w2.n as i32, rows as i32, sk2, MAX_MEMBERS,
+                        1, 1, 1, nt2, 4, -2, 2, w2.k2, w2.cb, rows as i32, st,
+                    );
+                    exl3m_dense_out(
+                        self.scratch.exl3_z.raw(), w2.svh.raw(), out,
+                        rows as i32, w2.n as i32, sk2, 1, 1, ldy as i32, st,
+                    );
+                }
+            }
+            return ck(unsafe { tidelm_cuda::ffi::cudaGetLastError() }, "exl3_dense_relu2_dense");
+        }
+        self.exl3_dense(w1, x, ldx, self.scratch.mlp_h.raw(), w1.n, rows, true)?;
+        ck(unsafe { nc_clamped_relu2_bf16(st, self.scratch.mlp_h.raw(), self.scratch.mlp_h.raw(), (rows * w1.n) as i64, self.cfg.activation_clamp_scale) }, "relu2")?;
+        self.exl3_dense(w2, self.scratch.mlp_h.raw(), w1.n, out, ldy, rows, true)
     }
 
     fn bf16_linear(&self, w: &Bf16Linear, x: *const c_void, rows: usize, y_bf16: *mut c_void, y_f32: *mut c_void) -> Result<()> {
@@ -779,10 +868,7 @@ impl NemoChonkEngine {
                 match &blk.ffn {
                     FfnWeights::Dense(d) => {
                         mark_start(&ev_a)?;
-                        let inter = self.cfg.intermediate_size;
-                        self.exl3_dense(&d.w1, self.scratch.x.raw(), h, self.scratch.mlp_h.raw(), inter, m, true)?;
-                        ck(unsafe { nc_clamped_relu2_bf16(st, self.scratch.mlp_h.raw(), self.scratch.mlp_h.raw(), (m * inter) as i64, self.cfg.activation_clamp_scale) }, "dense_relu2")?;
-                        self.exl3_dense(&d.w2, self.scratch.mlp_h.raw(), inter, self.scratch.y.raw(), h, m, true)?;
+                        self.exl3_dense_relu2_dense(&d.w1, &d.w2, self.scratch.x.raw(), h, self.scratch.y.raw(), h, m)?;
                         if let Some(p) = prof.as_deref_mut() { p.dense_mlp_ms += mark_end(&ev_a, &ev_b)?; }
                     }
                     FfnWeights::MoE(moe) => {
@@ -807,18 +893,18 @@ impl NemoChonkEngine {
                         if let Some(p) = prof.as_deref_mut() { p.moe_router_proj_ms += mark_end(&ev_a, &ev_b)?; }
 
                         mark_start(&ev_a)?;
-                        let sh_inter = self.cfg.moe_expert_hidden_dim;
-                        self.exl3_dense(&moe.shared_w1, self.scratch.x.raw(), h, self.scratch.mlp_h.raw(), sh_inter, m, true)?;
-                        ck(unsafe { nc_clamped_relu2_bf16(st, self.scratch.mlp_h.raw(), self.scratch.mlp_h.raw(), (m * sh_inter) as i64, self.cfg.activation_clamp_scale) }, "shared_relu2")?;
-                        self.exl3_dense(&moe.shared_w2, self.scratch.mlp_h.raw(), sh_inter, self.scratch.y_sh.raw(), h, m, true)?;
-                        ck(unsafe { nc_add_bf16(st, self.scratch.y.raw(), self.scratch.y_sh.raw(), self.scratch.y.raw(), (m * h) as i64) }, "moe_add_shared")?;
+                        self.exl3_dense_relu2_dense(&moe.shared_w1, &moe.shared_w2, self.scratch.x.raw(), h, self.scratch.y_sh.raw(), h, m)?;
                         if let Some(p) = prof.as_deref_mut() { p.moe_shared_ms += mark_end(&ev_a, &ev_b)?; }
                     }
                     FfnWeights::None => {}
                 }
 
                 mark_start(&ev_a)?;
-                ck(unsafe { nc_wide_write_bf16(st, self.scratch.r.raw(), self.scratch.y.raw(), ffn_conn.write_logit.raw(), ffn_conn.ret_logit.raw(), m as i32, s, h as i32, max_forget) }, "wide_write_ffn")?;
+                if matches!(blk.ffn, FfnWeights::MoE(_)) {
+                    ck(unsafe { nc_wide_write_add_bf16(st, self.scratch.r.raw(), self.scratch.y.raw(), self.scratch.y_sh.raw(), ffn_conn.write_logit.raw(), ffn_conn.ret_logit.raw(), m as i32, s, h as i32, max_forget) }, "wide_write_ffn_add")?;
+                } else {
+                    ck(unsafe { nc_wide_write_bf16(st, self.scratch.r.raw(), self.scratch.y.raw(), ffn_conn.write_logit.raw(), ffn_conn.ret_logit.raw(), m as i32, s, h as i32, max_forget) }, "wide_write_ffn")?;
+                }
                 if let Some(p) = prof.as_deref_mut() { p.embed_wide_ms += mark_end(&ev_a, &ev_b)?; }
             }
         }
@@ -855,11 +941,11 @@ impl NemoChonkEngine {
     // ==========================================================================
 
     /// Prime MTP KV + DSA K caches at `mtp_start_pos` for `m` pairs `(h_ptr[0..m], mtp_tok[0..m])`.
-    fn enqueue_mtp_prime(&self, slot: usize, mtp: &MtpWeights, h_ptr: *const c_void, m: usize, mtp_start_pos: usize) -> Result<()> {
+    fn enqueue_mtp_prime_inner(&self, slot: usize, mtp: &MtpWeights, tok_ptr: *const c_void, h_ptr: *const c_void, m: usize, mtp_start_pos: usize, pos_dev: *const c_void) -> Result<()> {
         let st = self.stream.raw();
         let h = self.cfg.hidden_size;
         let eps = self.cfg.rms_norm_eps;
-        ck(unsafe { nc_mtp_concat_norm_bf16(st, self.weights.embed.raw(), self.scratch.mtp_tok.raw(), h_ptr, mtp.norm_e.raw(), mtp.norm_h.raw(), self.scratch.mtp_cat.raw(), m as i32, h as i32, eps) }, "mtp_concat_prime")?;
+        ck(unsafe { nc_mtp_concat_norm_bf16(st, self.weights.embed.raw(), tok_ptr, h_ptr, mtp.norm_e.raw(), mtp.norm_h.raw(), self.scratch.mtp_cat.raw(), m as i32, h as i32, eps) }, "mtp_concat_prime")?;
         self.bf16_linear(&mtp.linear, self.scratch.mtp_cat.raw(), m, self.scratch.mtp_h0.raw(), std::ptr::null_mut())?;
         ck(unsafe { nc_rmsnorm_bf16(st, self.scratch.mtp_h0.raw(), mtp.attn_norm.raw(), self.scratch.x.raw(), m as i32, h as i32, eps) }, "mtp_attn_norm_prime")?;
         self.bf16_linear(&mtp.wk, self.scratch.x.raw(), m, self.scratch.smqa_k.raw(), std::ptr::null_mut())?;
@@ -868,9 +954,13 @@ impl NemoChonkEngine {
         ck(unsafe { nc_layernorm_bf16(st, self.scratch.dsa_k_raw.raw(), mtp.idx_k_norm_w.raw(), mtp.idx_k_norm_b.raw(), self.scratch.dsa_k_norm.raw(), m as i32, self.cfg.dsa_head_dim as i32, self.cfg.dsa_norm_eps) }, "mtp_dsa_knorm_prime")?;
         let sstate = &self.kv_pool.mtp_smqa;
         let pt = self.sessions[slot].page_table_ptr();
-        ck(unsafe { nc_dsa_write_k_fp8(st, self.scratch.dsa_k_norm.raw(), sstate.dsa_k_cache.raw(), sstate.dsa_ks_cache.raw(), pt, mtp_start_pos as i32, std::ptr::null(), m as i32) }, "mtp_dsa_wk_prime")?;
-        ck(unsafe { nc_smqa_write_kv_fp8(st, self.scratch.smqa_k.raw(), self.scratch.smqa_v.raw(), sstate.k_cache_fp8.raw(), sstate.v_cache_fp8.raw(), sstate.ks_cache.raw(), sstate.vs_cache.raw(), pt, mtp_start_pos as i32, std::ptr::null(), m as i32) }, "mtp_kv_prime")?;
+        ck(unsafe { nc_dsa_write_k_fp8(st, self.scratch.dsa_k_norm.raw(), sstate.dsa_k_cache.raw(), sstate.dsa_ks_cache.raw(), pt, mtp_start_pos as i32, pos_dev, m as i32) }, "mtp_dsa_wk_prime")?;
+        ck(unsafe { nc_smqa_write_kv_fp8(st, self.scratch.smqa_k.raw(), self.scratch.smqa_v.raw(), sstate.k_cache_fp8.raw(), sstate.v_cache_fp8.raw(), sstate.ks_cache.raw(), sstate.vs_cache.raw(), pt, mtp_start_pos as i32, pos_dev, m as i32) }, "mtp_kv_prime")?;
         Ok(())
+    }
+
+    fn enqueue_mtp_prime(&self, slot: usize, mtp: &MtpWeights, h_ptr: *const c_void, m: usize, mtp_start_pos: usize) -> Result<()> {
+        self.enqueue_mtp_prime_inner(slot, mtp, self.scratch.mtp_tok.raw(), h_ptr, m, mtp_start_pos, std::ptr::null())
     }
 
     /// Enqueue 1 MTP draft step (CUDA-graph capturable using `mtp_pos_dev`, `mtp_tok[0]`, `mtp_h_in`).
@@ -1274,11 +1364,26 @@ impl NemoChonkEngine {
             )
         }?;
 
-        if accepted > 0 {
-            if let Some(ref mtp) = self.weights.mtp {
-                let prime_toks: Vec<i32> = (0..accepted).map(|j| v_ids[j]).collect();
-                self.scratch.mtp_tok.upload_async(0, &prime_toks, &self.stream)?;
-                self.enqueue_mtp_prime(slot, mtp, self.scratch.h_tgt.raw(), accepted, old_pos)?;
+        if accepted > 0 && self.weights.mtp.is_some() {
+            if self.use_cuda_graph {
+                if !self.mtp_prime_graphs.contains_key(&(slot, accepted)) {
+                    let mtp = self.weights.mtp.as_ref().unwrap();
+                    self.stream.begin_capture()?;
+                    let res = self.enqueue_mtp_prime_inner(
+                        slot, mtp, self.scratch.verify_ids.raw(), self.scratch.h_tgt.raw(),
+                        accepted, 0, self.scratch.pos_dev.raw(),
+                    );
+                    let g = self.stream.end_capture()?;
+                    res?;
+                    self.mtp_prime_graphs.insert((slot, accepted), g);
+                }
+                self.mtp_prime_graphs.get(&(slot, accepted)).unwrap().launch(&self.stream)?;
+            } else {
+                let mtp = self.weights.mtp.as_ref().unwrap();
+                self.enqueue_mtp_prime_inner(
+                    slot, mtp, self.scratch.verify_ids.raw(), self.scratch.h_tgt.raw(),
+                    accepted, 0, self.scratch.pos_dev.raw(),
+                )?;
             }
         }
         Ok((committed, accepted))
@@ -1441,10 +1546,7 @@ impl NemoChonkEngine {
                 match &blk.ffn {
                     FfnWeights::None => {}
                     FfnWeights::Dense(mlp) => {
-                        let inter = self.cfg.intermediate_size;
-                        self.exl3_dense(&mlp.w1, self.scratch.x.raw(), h, self.scratch.mlp_h.raw(), inter, m, true)?;
-                        ck(unsafe { nc_clamped_relu2_bf16(st, self.scratch.mlp_h.raw(), self.scratch.mlp_h.raw(), (m * inter) as i64, self.cfg.activation_clamp_scale) }, "batch_dense_relu2")?;
-                        self.exl3_dense(&mlp.w2, self.scratch.mlp_h.raw(), inter, self.scratch.y.raw(), h, m, true)?;
+                        self.exl3_dense_relu2_dense(&mlp.w1, &mlp.w2, self.scratch.x.raw(), h, self.scratch.y.raw(), h, m)?;
                     }
                     FfnWeights::MoE(moe) => {
                         let lat = self.cfg.moe_expert_latent_dim;
@@ -1459,14 +1561,14 @@ impl NemoChonkEngine {
                         } else {
                             self.exl3_dense(&moe.up_proj, self.scratch.moe_m.raw(), lat, self.scratch.y.raw(), h, m, true)?;
                         }
-                        let sh_inter = self.cfg.moe_expert_hidden_dim;
-                        self.exl3_dense(&moe.shared_w1, self.scratch.x.raw(), h, self.scratch.mlp_h.raw(), sh_inter, m, true)?;
-                        ck(unsafe { nc_clamped_relu2_bf16(st, self.scratch.mlp_h.raw(), self.scratch.mlp_h.raw(), (m * sh_inter) as i64, self.cfg.activation_clamp_scale) }, "batch_sh_relu2")?;
-                        self.exl3_dense(&moe.shared_w2, self.scratch.mlp_h.raw(), sh_inter, self.scratch.y_sh.raw(), h, m, true)?;
-                        ck(unsafe { nc_add_bf16(st, self.scratch.y.raw(), self.scratch.y_sh.raw(), self.scratch.y.raw(), (m * h) as i64) }, "batch_moe_add_shared")?;
+                        self.exl3_dense_relu2_dense(&moe.shared_w1, &moe.shared_w2, self.scratch.x.raw(), h, self.scratch.y_sh.raw(), h, m)?;
                     }
                 }
-                ck(unsafe { nc_wide_write_bf16(st, self.scratch.r.raw(), self.scratch.y.raw(), ffn_conn.write_logit.raw(), ffn_conn.ret_logit.raw(), m as i32, s, h as i32, max_forget) }, "batch_wide_write_ffn")?;
+                if matches!(blk.ffn, FfnWeights::MoE(_)) {
+                    ck(unsafe { nc_wide_write_add_bf16(st, self.scratch.r.raw(), self.scratch.y.raw(), self.scratch.y_sh.raw(), ffn_conn.write_logit.raw(), ffn_conn.ret_logit.raw(), m as i32, s, h as i32, max_forget) }, "batch_wide_write_ffn_add")?;
+                } else {
+                    ck(unsafe { nc_wide_write_bf16(st, self.scratch.r.raw(), self.scratch.y.raw(), ffn_conn.write_logit.raw(), ffn_conn.ret_logit.raw(), m as i32, s, h as i32, max_forget) }, "batch_wide_write_ffn")?;
+                }
             }
         }
 

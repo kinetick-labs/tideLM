@@ -463,7 +463,7 @@ __global__ void __launch_bounds__(W * 32) grouped_kernel(
     const int64_t* __restrict__ TP1, const int* __restrict__ K2_0, const int* __restrict__ K2_1,
     const int* __restrict__ uids, const int* __restrict__ ucount, const int* __restrict__ members,
     float* __restrict__ Z, int K, int N, int P, int SK, int maxm, int slots,
-    const half* __restrict__ svh, void* __restrict__ out, int out_bf16) {
+    const half* __restrict__ svh, void* __restrict__ out, int out_bf16, int out_stride = 0) {
     pdl_enter();
     const int u = blockIdx.x;
     if (u >= ucount[0]) return;
@@ -551,10 +551,11 @@ __global__ void __launch_bounds__(W * 32) grouped_kernel(
     __syncthreads();
     if constexpr (NT == 8) {
         if (svh != nullptr) {
-            // Fused dense_out epilogue (SK == 1, mats == 1, NT * 16 == 128): each warp finishes
-            // one or more rows' 128-wide block directly from red[][][], skipping the Z roundtrip
-            // and dense_out_kernel launch (bit-exact with dense_out_kernel).
             const int n0 = nt0 * 16 + 4 * lane;
+            // Fused dense_out epilogue (SK == 1, mats == 1, NT * 16 == 128) with optional out_stride:
+            // each warp finishes one or more rows' 128-wide block directly from red[][][], skipping
+            // the Z roundtrip and dense_out_kernel launch (bit-exact with dense_out_kernel).
+            const size_t stride = out_stride > 0 ? (size_t)out_stride : (size_t)N;
             for (int row = warp; row < RMAX; row += W) {
                 const int r = rows_sh[row];
                 if (r < 0) continue;
@@ -573,9 +574,9 @@ __global__ void __launch_bounds__(W * 32) grouped_kernel(
                 for (int j = 0; j < 4; ++j) {
                     const float y = v[j] * HAD_SCALE * __half2float(sv[j]);
                     if (out_bf16)
-                        reinterpret_cast<__nv_bfloat16*>(out)[(size_t)r * N + n0 + j] = __float2bfloat16_rn(y);
+                        reinterpret_cast<__nv_bfloat16*>(out)[(size_t)r * stride + n0 + j] = __float2bfloat16_rn(y);
                     else
-                        reinterpret_cast<float*>(out)[(size_t)r * N + n0 + j] = y;
+                        reinterpret_cast<float*>(out)[(size_t)r * stride + n0 + j] = y;
                 }
             }
             return;
@@ -596,7 +597,8 @@ template <int CB>
 void grouped_launch(const void* x0, const void* x1, const int64_t* tp0, const int64_t* tp1, const int* k2_0,
                     const int* k2_1, const int* uids, const int* ucount, const int* members, float* z, int K, int N,
                     int P, int SK, int maxm, int slots, int nexp_max, int mats, int nt, int warps, int pf, int lo,
-                    int hi, int row_cap, const void* svh, void* out, int out_bf16, cudaStream_t stream) {
+                    int hi, int row_cap, const void* svh, void* out, int out_bf16, cudaStream_t stream,
+                    int out_stride = 0) {
     const int MT = (maxm + 15) / 16;
     const int rmax = (MT == 1 && row_cap > 0 && row_cap <= 4) ? 4 : ((MT == 1 && row_cap > 0 && row_cap <= 8) ? 8 : 16);
     dim3 grid((unsigned)nexp_max, (unsigned)(N / (16 * nt)), (unsigned)(mats * SK * MT));
@@ -605,7 +607,7 @@ void grouped_launch(const void* x0, const void* x1, const int64_t* tp0, const in
         constexpr int smem_ = (PF_) < 0 ? grouped_smem<NT_, W_, -(PF_), HI_, RM_>() : 0;                        \
         pdl_launch(grouped_kernel<CB, NT_, W_, PF_, LO_, HI_, RM_>, grid, W_ * 32, smem_, stream,               \
             (const half*)x0, (const half*)x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, SK,      \
-            maxm, slots, (const half*)svh, out, out_bf16);                                                      \
+            maxm, slots, (const half*)svh, out, out_bf16, out_stride);                                          \
     } while (0)
 #define EXL3_LAUNCH(NT_, W_, PF_, LO_, HI_)                                                                     \
     do {                                                                                                        \
@@ -3117,6 +3119,27 @@ void exl3m_grouped_out(const void* X0, const void* X1, const int64_t* tp0, const
                                               maxm, slots, nexp_max, mats, nt, warps, pf, lo, hi, row_cap, svh, out, out_bf16, s);
     else exl3::grouped_launch<0>(X0, X1, tp0, tp1, k2_0, k2_1, uids, ucount, members, Z, K, N, P, SK, maxm, slots,
                                  nexp_max, mats, nt, warps, pf, lo, hi, row_cap, svh, out, out_bf16, s);
+}
+
+void exl3m_grouped_out_strided(const void* X0, const void* X1, const int64_t* tp0, const int64_t* tp1, const int* k2_0,
+                               const int* k2_1, const int* uids, const int* ucount, const int* members, float* Z, int K,
+                               int N, int P, int SK, int maxm, int slots, int nexp_max, int mats, int nt, int warps,
+                               int pf, int lo, int hi, int cb, int row_cap, const void* svh, void* out, int out_bf16,
+                               int out_stride, cudaStream_t s) {
+    if (cb == 6) exl3::grouped_launch<6>(X0, X1, tp0, tp1, k2_0, k2_1, uids, ucount, members, Z, K, N, P, SK,
+                                         maxm, slots, nexp_max, mats, nt, warps, pf, lo, hi, row_cap, svh, out, out_bf16, s, out_stride);
+    else if (cb == 5) exl3::grouped_launch<5>(X0, X1, tp0, tp1, k2_0, k2_1, uids, ucount, members, Z, K, N, P, SK,
+                                              maxm, slots, nexp_max, mats, nt, warps, pf, lo, hi, row_cap, svh, out, out_bf16, s, out_stride);
+    else if (cb == 4) exl3::grouped_launch<4>(X0, X1, tp0, tp1, k2_0, k2_1, uids, ucount, members, Z, K, N, P, SK,
+                                              maxm, slots, nexp_max, mats, nt, warps, pf, lo, hi, row_cap, svh, out, out_bf16, s, out_stride);
+    else if (cb == 3) exl3::grouped_launch<3>(X0, X1, tp0, tp1, k2_0, k2_1, uids, ucount, members, Z, K, N, P, SK,
+                                              maxm, slots, nexp_max, mats, nt, warps, pf, lo, hi, row_cap, svh, out, out_bf16, s, out_stride);
+    else if (cb == 2) exl3::grouped_launch<2>(X0, X1, tp0, tp1, k2_0, k2_1, uids, ucount, members, Z, K, N, P, SK,
+                                              maxm, slots, nexp_max, mats, nt, warps, pf, lo, hi, row_cap, svh, out, out_bf16, s, out_stride);
+    else if (cb == 1) exl3::grouped_launch<1>(X0, X1, tp0, tp1, k2_0, k2_1, uids, ucount, members, Z, K, N, P, SK,
+                                              maxm, slots, nexp_max, mats, nt, warps, pf, lo, hi, row_cap, svh, out, out_bf16, s, out_stride);
+    else exl3::grouped_launch<0>(X0, X1, tp0, tp1, k2_0, k2_1, uids, ucount, members, Z, K, N, P, SK, maxm, slots,
+                                 nexp_max, mats, nt, warps, pf, lo, hi, row_cap, svh, out, out_bf16, s, out_stride);
 }
 
 void exl3m_grouped_cap(const void* X0, const void* X1, const int64_t* tp0, const int64_t* tp1, const int* k2_0,

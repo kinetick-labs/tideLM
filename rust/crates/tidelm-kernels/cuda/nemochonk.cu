@@ -2751,3 +2751,234 @@ extern "C" int nc_add_residual_bf16(void* stream, void* dst, const void* src, in
         static_cast<__nv_bfloat16*>(dst), static_cast<const __nv_bfloat16*>(src), n);
     return (int)cudaGetLastError();
 }
+
+
+// Pack MTP round outputs (verify_tokens[0..m], verify_ids[0..m], verify_vals[0..m]) into a single
+// 16-word buffer inside the CUDA graph so decode_session_mtp performs 1 D2H transfer instead of 3.
+__global__ void nc_mtp_pack_round_out_kernel(
+    const int32_t* __restrict__ tokens,
+    const int32_t* __restrict__ verify_ids,
+    const float* __restrict__ verify_vals,
+    int32_t* __restrict__ pack_out,
+    int verify_m
+) {
+    const int i = (int)threadIdx.x;
+    if (i < verify_m) {
+        pack_out[i] = tokens[i];
+        pack_out[5 + i] = verify_ids[i];
+        pack_out[10 + i] = __float_as_int(verify_vals[i]);
+    }
+}
+
+extern "C" int nc_mtp_pack_round_out(
+    void* stream,
+    const void* tokens,
+    const void* verify_ids,
+    const void* verify_vals,
+    void* pack_out,
+    int verify_m
+) {
+    if (verify_m <= 0 || verify_m > 5) return 0;
+    nc_launch(nc_mtp_pack_round_out_kernel, dim3(1), dim3(16), 0, NC_ST,
+        static_cast<const int32_t*>(tokens),
+        static_cast<const int32_t*>(verify_ids),
+        static_cast<const float*>(verify_vals),
+        static_cast<int32_t*>(pack_out),
+        verify_m);
+    NC_RET;
+}
+
+// GPU batched temperature + top-p nucleus sampler (1 block of 256 threads per row, 0 CPU logits download).
+// When temp <= 0.0f, performs exact argmax (lowest index on tie).
+__global__ void __launch_bounds__(256) nc_sample_topp_f32_batched_kernel(
+    const float* __restrict__ logits,
+    int V,
+    const float* __restrict__ temps,
+    const float* __restrict__ top_ps,
+    const uint64_t* __restrict__ seeds,
+    int32_t* __restrict__ out_ids
+) {
+    const int m = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float* row = logits + (int64_t)m * V;
+    const float temp = temps[m];
+    const float top_p = top_ps[m];
+
+    __shared__ float sh_f[8];
+    __shared__ int32_t sh_i[8];
+
+    // Pass 1: find max logit (and argmax index)
+    float local_max = -FLT_MAX;
+    int32_t local_idx = 0;
+    for (int i = tid; i < V; i += 256) {
+        const float v = row[i];
+        if (v > local_max || (v == local_max && i < local_idx)) {
+            local_max = v;
+            local_idx = i;
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, local_max, o);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, local_idx, o);
+        if (ov > local_max || (ov == local_max && oi < local_idx)) {
+            local_max = ov;
+            local_idx = oi;
+        }
+    }
+    if (lane == 0) {
+        sh_f[warp] = local_max;
+        sh_i[warp] = local_idx;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float bm = sh_f[0];
+        int32_t bi = sh_i[0];
+        for (int w = 1; w < 8; ++w) {
+            if (sh_f[w] > bm || (sh_f[w] == bm && sh_i[w] < bi)) {
+                bm = sh_f[w];
+                bi = sh_i[w];
+            }
+        }
+        sh_f[0] = bm;
+        sh_i[0] = bi;
+    }
+    __syncthreads();
+
+    if (temp <= 0.0f) {
+        if (tid == 0) out_ids[m] = sh_i[0];
+        return;
+    }
+
+    const float max_l = sh_f[0];
+    const float inv_t = 1.0f / fmaxf(temp, 1e-5f);
+    const float cutoff_l = max_l - 18.0f * fmaxf(temp, 1e-5f);
+
+    // Pass 2: sum_exp
+    float s_exp = 0.0f;
+    for (int i = tid; i < V; i += 256) {
+        const float v = row[i];
+        if (v >= cutoff_l) s_exp += __expf((v - max_l) * inv_t);
+    }
+    s_exp = warp_sum(s_exp);
+    if (lane == 0) sh_f[warp] = s_exp;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += sh_f[w];
+        sh_f[0] = fmaxf(tot, 1e-20f);
+    }
+    __syncthreads();
+    const float inv_sum = 1.0f / sh_f[0];
+
+    // Pass 3: bisection for top-p nucleus threshold (if top_p < 0.9999f)
+    float p_thresh = 0.0f;
+    float nuc_sum = 1.0f;
+    if (top_p > 0.0f && top_p < 0.9999f) {
+        float lo = 0.0f;
+        float hi = inv_sum; // max_prob = exp(0) / sum_exp = inv_sum
+        for (int it = 0; it < 12; ++it) {
+            const float mid = 0.5f * (lo + hi);
+            float mass = 0.0f;
+            for (int i = tid; i < V; i += 256) {
+                const float v = row[i];
+                if (v >= cutoff_l) {
+                    const float p = __expf((v - max_l) * inv_t) * inv_sum;
+                    if (p >= mid) mass += p;
+                }
+            }
+            mass = warp_sum(mass);
+            if (lane == 0) sh_f[warp] = mass;
+            __syncthreads();
+            if (tid == 0) {
+                float tot = 0.0f;
+                for (int w = 0; w < 8; ++w) tot += sh_f[w];
+                sh_f[0] = tot;
+            }
+            __syncthreads();
+            if (sh_f[0] >= top_p) {
+                lo = mid;
+                nuc_sum = sh_f[0];
+            } else {
+                hi = mid;
+            }
+        }
+        p_thresh = lo;
+    }
+
+    // Pass 4: draw uniform u in [0, nuc_sum) from SplitMix64(seeds[m]) and select token
+    uint64_t z = seeds[m] + 0x9e3779b97f4a7c15ULL;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    z = z ^ (z >> 31);
+    const float u = ((float)(z >> 40) * (1.0f / 16777216.0f)) * fmaxf(nuc_sum, 1e-12f);
+
+    // Block-level scan across V in 256-wide chunks to find the exact CDF crossing
+    __shared__ float sh_warp_sum[8];
+    __shared__ int32_t sh_chosen;
+    if (tid == 0) sh_chosen = -1;
+    __syncthreads();
+
+    float running = 0.0f;
+    for (int base = 0; base < V; base += 256) {
+        if (sh_chosen >= 0) break;
+        const int i = base + tid;
+        float p = 0.0f;
+        if (i < V) {
+            const float v = row[i];
+            if (v >= cutoff_l) {
+                const float pi = __expf((v - max_l) * inv_t) * inv_sum;
+                if (pi >= p_thresh) p = pi;
+            }
+        }
+        // Inclusive warp scan
+        float w_val = p;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const float up = __shfl_up_sync(0xffffffffu, w_val, o);
+            if (lane >= o) w_val += up;
+        }
+        if (lane == 31) sh_warp_sum[warp] = w_val;
+        __syncthreads();
+
+        float warp_base = running;
+        float chunk_tot = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w < warp) warp_base += sh_warp_sum[w];
+            chunk_tot += sh_warp_sum[w];
+        }
+        const float cdf_hi = warp_base + w_val;
+        const float cdf_lo = cdf_hi - p;
+        if (p > 0.0f && u >= cdf_lo && u < cdf_hi) {
+            atomicCAS(&sh_chosen, -1, i);
+        }
+        running += chunk_tot;
+        __syncthreads();
+    }
+    if (tid == 0) {
+        out_ids[m] = (sh_chosen >= 0) ? sh_chosen : sh_i[0];
+    }
+}
+
+extern "C" int nc_sample_topp_f32_batched(
+    void* stream,
+    const void* logits,
+    int M,
+    int V,
+    const void* temps,
+    const void* top_ps,
+    const void* seeds,
+    void* out_ids
+) {
+    if (M <= 0 || V <= 0) return 0;
+    nc_launch(nc_sample_topp_f32_batched_kernel, dim3((unsigned)M), dim3(256), 0, NC_ST,
+        static_cast<const float*>(logits), V,
+        static_cast<const float*>(temps),
+        static_cast<const float*>(top_ps),
+        static_cast<const uint64_t*>(seeds),
+        static_cast<int32_t*>(out_ids));
+    NC_RET;
+}

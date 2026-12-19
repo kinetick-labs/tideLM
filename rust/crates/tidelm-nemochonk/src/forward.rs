@@ -151,6 +151,10 @@ struct Scratch {
     verify_logits: DeviceBuffer<f32>,
     verify_ids: DeviceBuffer<i32>,
     verify_vals: DeviceBuffer<f32>,
+    mtp_pack_out: DeviceBuffer<i32>,
+    sample_temps: DeviceBuffer<f32>,
+    sample_top_ps: DeviceBuffer<f32>,
+    sample_seeds: DeviceBuffer<u64>,
 }
 
 impl Scratch {
@@ -984,6 +988,16 @@ impl NemoChonkEngine {
         }
 
         self.enqueue_forward_body(slot, 1 + k, 0, pos_ptr, dsa_bucket, true, true, true, &[], None)?;
+        ck(unsafe {
+            nc_mtp_pack_round_out(
+                st,
+                self.scratch.tokens.raw(),
+                self.scratch.verify_ids.raw(),
+                self.scratch.verify_vals.raw(),
+                self.scratch.mtp_pack_out.raw(),
+                (1 + k) as i32,
+            )
+        }, "mtp_pack_round_out")?;
         Ok(())
     }
 
@@ -1073,7 +1087,90 @@ impl NemoChonkEngine {
         Ok(self.scratch.logits_f32.download()?)
     }
 
-    /// Prefill prompt in chunks AND prime MTP KV cache on session 0 (CLI/bench compatibility).
+    /// Run a single prefill chunk (`1 <= tokens.len() <= chunk_size`) for session `slot` so the
+    /// scheduler can interleave active decode steps between prefill chunks of long prompts.
+    /// `chunk_offset_in_prompt` is the token offset of `tokens[0]` relative to the full prompt
+    /// (used to align `vision_spans`). Returns `Some(logits_f32)` only when `is_last_chunk` is true.
+    pub fn prefill_session_chunk(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        chunk_offset_in_prompt: usize,
+        vision_spans: &[VisionSpan<'_>],
+        prime_mtp: bool,
+        is_last_chunk: bool,
+    ) -> Result<Option<Vec<f32>>> {
+        let m = tokens.len();
+        if m == 0 || m > self.scratch.max_m {
+            return Err(format!("prefill_session_chunk: m={m} out of range 1..={}", self.scratch.max_m).into());
+        }
+        if !vision_spans.is_empty() {
+            self.sessions[slot].has_vision = true;
+        }
+        let start_pos = self.sessions[slot].pos;
+        let kv_len = start_pos + m;
+        self.ensure_session_pages(slot, kv_len)?;
+
+        let h = self.cfg.hidden_size;
+        let do_mtp = prime_mtp && self.weights.mtp.is_some() && (start_pos == 0 || self.sessions[slot].mtp_pos == start_pos);
+        let has_prev_h = start_pos > 0 && do_mtp;
+        let dsa_kv_cap = if kv_len <= self.cfg.dsa_topk { 0 } else { kv_len };
+
+        let mut overlays: Vec<(usize, *const c_void, usize)> = Vec::new();
+        let end = chunk_offset_in_prompt + m;
+        for vs in vision_spans {
+            let s0 = vs.token_offset;
+            let s1 = vs.token_offset + vs.count;
+            let o0 = s0.max(chunk_offset_in_prompt);
+            let o1 = s1.min(end);
+            if o0 < o1 {
+                let row_in_chunk = o0 - chunk_offset_in_prompt;
+                let emb_row = vs.embed_offset + (o0 - s0);
+                overlays.push((row_in_chunk, vs.embeds.ptr_at(emb_row * h) as *const c_void, o1 - o0));
+            }
+        }
+
+        let tok_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+        self.scratch.tokens.upload_async(0, &tok_i32, &self.stream)?;
+        self.enqueue_forward_body(slot, m, start_pos, std::ptr::null(), dsa_kv_cap, false, do_mtp, false, &overlays, None)?;
+        self.sessions[slot].pos += m;
+        self.sessions[slot].fed_tokens.extend_from_slice(tokens);
+
+        if do_mtp {
+            if let Some(ref mtp) = self.weights.mtp {
+                if has_prev_h {
+                    self.scratch.mtp_tok.upload_async(0, &[tokens[0] as i32], &self.stream)?;
+                    self.enqueue_mtp_prime(slot, mtp, self.session_h_last[slot].raw(), 1, start_pos - 1)?;
+                }
+                if m > 1 {
+                    let next_i32: Vec<i32> = tokens[1..].iter().map(|&t| t as i32).collect();
+                    self.scratch.mtp_tok.upload_async(0, &next_i32, &self.stream)?;
+                    self.enqueue_mtp_prime(slot, mtp, self.scratch.h_tgt.raw(), m - 1, start_pos)?;
+                }
+            }
+            unsafe {
+                memcpy_async(
+                    self.session_h_last[slot].raw(),
+                    self.scratch.h_tgt.ptr_at((m - 1) * h),
+                    h * 2,
+                    MEMCPY_DEVICE_TO_DEVICE,
+                    &self.stream,
+                )
+            }?;
+            self.sessions[slot].mtp_pos = self.sessions[slot].pos;
+        } else if is_last_chunk {
+            self.sessions[slot].mtp_pos = 0;
+        }
+
+        if is_last_chunk {
+            self.stream.synchronize()?;
+            Ok(Some(self.scratch.logits_f32.download()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+        /// Prefill prompt in chunks AND prime MTP KV cache on session 0 (CLI/bench compatibility).
     pub fn prefill_for_mtp(&mut self, tokens: &[u32]) -> Result<(usize, f32)> {
         let _ = self.prefill_session_logits(0, tokens, &[], true)?;
         let id = self.scratch.argmax_id.download()?[0] as usize;
@@ -1113,6 +1210,9 @@ impl NemoChonkEngine {
                 self.mtp_step_graphs_full.get(&(slot, k)).unwrap().launch(&self.stream)?;
             } else {
                 if !self.mtp_step_graphs_dsa.contains_key(&(slot, k, dsa_bucket)) {
+                    if self.mtp_step_graphs_dsa.len() >= 16 {
+                        self.mtp_step_graphs_dsa.clear();
+                    }
                     let mtp = self.weights.mtp.as_ref().ok_or("MTP weights not loaded")?;
                     self.stream.begin_capture()?;
                     let res = self.enqueue_mtp_round_fused(slot, mtp, k, dsa_bucket);
@@ -1128,9 +1228,13 @@ impl NemoChonkEngine {
         }
 
         self.stream.synchronize()?;
-        let verify_toks = self.scratch.tokens.download()?;
-        let v_ids = self.scratch.verify_ids.download()?;
-        let v_vals = self.scratch.verify_vals.download()?;
+        let packed = self.scratch.mtp_pack_out.download()?;
+        let verify_toks = &packed[0..verify_m];
+        let v_ids = &packed[5..5 + verify_m];
+        let mut v_vals = [0.0f32; 5];
+        for j in 0..verify_m {
+            v_vals[j] = f32::from_bits(packed[10 + j] as u32);
+        }
 
         let mut accepted = 0usize;
         let mut committed = Vec::with_capacity(verify_m);
@@ -1451,6 +1555,37 @@ impl NemoChonkEngine {
         Ok(out)
     }
 
+    /// GPU-sampled batched decode (temperature + top-p nucleus sampling on GPU, 0 CPU logits download).
+    pub fn decode_batch_sample(
+        &mut self,
+        slots: &[usize],
+        tokens: &[u32],
+        temps: &[f32],
+        top_ps: &[f32],
+        seeds: &[u64],
+    ) -> Result<Vec<u32>> {
+        self.run_decode_batch_inner(slots, tokens, false)?;
+        let m = slots.len();
+        self.scratch.sample_temps.upload_async(0, temps, &self.stream)?;
+        self.scratch.sample_top_ps.upload_async(0, top_ps, &self.stream)?;
+        self.scratch.sample_seeds.upload_async(0, seeds, &self.stream)?;
+        ck(unsafe {
+            nc_sample_topp_f32_batched(
+                self.stream.raw(),
+                self.scratch.verify_logits.raw(),
+                m as i32,
+                self.cfg.vocab_size as i32,
+                self.scratch.sample_temps.raw(),
+                self.scratch.sample_top_ps.raw(),
+                self.scratch.sample_seeds.raw(),
+                self.scratch.verify_ids.raw(),
+            )
+        }, "batch_sample_topp")?;
+        self.stream.synchronize()?;
+        let ids = self.scratch.verify_ids.download()?;
+        Ok(ids[..m].iter().map(|&id| id as u32).collect())
+    }
+
     /// Run one chunk (`1 <= tokens.len() <= max_m`) on session 0 and return `(argmax_id, argmax_val)`.
     pub fn forward_chunk_argmax(&mut self, tokens: &[u32], prof: Option<&mut ProfileStats>) -> Result<(usize, f32)> {
         let m = tokens.len();
@@ -1512,6 +1647,9 @@ impl NemoChonkEngine {
         } else {
             let bucket = ((kv_len + DSA_GRAPH_BUCKET - 1) / DSA_GRAPH_BUCKET) * DSA_GRAPH_BUCKET;
             if !self.decode_graphs_dsa.contains_key(&(0, bucket)) {
+                if self.decode_graphs_dsa.len() >= 16 {
+                    self.decode_graphs_dsa.clear();
+                }
                 let pos_ptr = self.scratch.pos_dev.raw() as *const c_void;
                 self.stream.begin_capture()?;
                 let res = self.enqueue_forward_body(0, 1, 0, pos_ptr, bucket, false, false, false, &[], None);

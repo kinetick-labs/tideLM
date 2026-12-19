@@ -6,7 +6,7 @@
 //! `/v1/completions`) with continuous multi-session batching (up to 6+ concurrent sessions,
 //! 1M-token shared paged KV pool) and Pixtral multimodal vision.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -15,6 +15,8 @@ use std::sync::{mpsc, Arc};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tidelm_cuda::DeviceBuffer;
 use tidelm_image::pixtral::{prepare_pixtral, PixtralPrepared};
 use tidelm_nemochonk::config::{is_nemochonk_dir, load_config};
 use tidelm_nemochonk::forward::{configure_kernels, MtpStats, NemoChonkEngine, ProfileStats, VisionSpan};
@@ -57,13 +59,16 @@ impl Rng64 {
     fn new(seed: u64) -> Self {
         Self(if seed == 0 { 0x9e3779b97f4a7c15 } else { seed })
     }
-    fn next_f32(&mut self) -> f32 {
+    fn next_u64(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x << 13;
         x ^= x >> 7;
         x ^= x << 17;
         self.0 = x;
-        ((x >> 40) as f32) / ((1u32 << 24) as f32)
+        x
+    }
+    fn next_f32(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32)
     }
 }
 
@@ -181,8 +186,16 @@ fn fetch_image_bytes(url: &str) -> Result<Vec<u8>, String> {
 
 struct PreparedImagePlacement {
     img: PixtralPrepared,
+    image_hash: [u8; 32],
     /// For each row r in 0..img.llm_h, the prompt token offset where that row's `llm_w` `[IMG]` tokens begin.
     row_token_offsets: Vec<usize>,
+}
+
+fn hash_image_bytes(raw_bytes: &[u8], vision_max_edge: usize) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update((vision_max_edge as u64).to_le_bytes());
+    h.update(raw_bytes);
+    h.finalize().into()
 }
 
 fn build_mistral_v15_prompt(
@@ -276,7 +289,7 @@ fn build_mistral_v15_prompt(
                                         ids.push(TOK_IMG_END);
                                     }
                                 }
-                                images.push(PreparedImagePlacement { img: prep, row_token_offsets: row_offsets });
+                                images.push(PreparedImagePlacement { img: prep, image_hash: hash_image_bytes(&raw_bytes, vision_max_edge), row_token_offsets: row_offsets });
                             }
                             other => {
                                 return Err(format!("unsupported message content part type: {other}"));
@@ -348,7 +361,7 @@ fn build_mistral_v15_prompt(
                                         ids.push(TOK_IMG_END);
                                     }
                                 }
-                                images.push(PreparedImagePlacement { img: prep, row_token_offsets: row_offsets });
+                                images.push(PreparedImagePlacement { img: prep, image_hash: hash_image_bytes(&raw_bytes, vision_max_edge), row_token_offsets: row_offsets });
                             }
                         }
                     }
@@ -504,6 +517,50 @@ impl ActiveSession {
     }
 }
 
+struct VitEmbedCache {
+    max_entries: usize,
+    entries: HashMap<[u8; 32], (Arc<DeviceBuffer<u16>>, u64)>,
+    clock: u64,
+}
+
+impl VitEmbedCache {
+    fn new(max_entries: usize) -> Self {
+        Self { max_entries, entries: HashMap::new(), clock: 0 }
+    }
+
+    fn get(&mut self, key: &[u8; 32]) -> Option<Arc<DeviceBuffer<u16>>> {
+        if let Some((buf, ts)) = self.entries.get_mut(key) {
+            self.clock += 1;
+            *ts = self.clock;
+            return Some(Arc::clone(buf));
+        }
+        None
+    }
+
+    fn insert(&mut self, key: [u8; 32], buf: Arc<DeviceBuffer<u16>>) {
+        if self.max_entries == 0 {
+            return;
+        }
+        if self.entries.len() >= self.max_entries && !self.entries.contains_key(&key) {
+            if let Some(victim) = self.entries.iter().min_by_key(|(_, (_, ts))| *ts).map(|(k, _)| *k) {
+                self.entries.remove(&victim);
+            }
+        }
+        self.clock += 1;
+        self.entries.insert(key, (buf, self.clock));
+    }
+}
+
+struct PrefillingSession {
+    job: NcJob,
+    slot: usize,
+    matched_prefix: usize,
+    offset: usize,
+    gpu_imgs: Vec<(Arc<DeviceBuffer<u16>>, usize, Vec<usize>)>,
+    prime_mtp: bool,
+    t_pf: Instant,
+}
+
 fn run_scheduler(
     mut engine: NemoChonkEngine,
     tokenizer: Arc<TekkenTokenizer>,
@@ -513,143 +570,183 @@ fn run_scheduler(
 ) {
     let mut active: Vec<ActiveSession> = Vec::new();
     let mut pending: VecDeque<NcJob> = VecDeque::new();
-    let sync_health = |eng: &NemoChonkEngine, act: &[ActiveSession], pend: &VecDeque<NcJob>| {
-        health.update(eng.free_kv_tokens(), act.len(), pend.len(), eng.prefix_cache_len(), eng.prefix_cache_tokens());
+    let mut prefilling: Option<PrefillingSession> = None;
+    let mut vit_cache = VitEmbedCache::new(16);
+
+    let sync_health = |eng: &NemoChonkEngine, act: &[ActiveSession], pf: &Option<PrefillingSession>, pend: &VecDeque<NcJob>| {
+        health.update(
+            eng.free_kv_tokens(),
+            act.len() + usize::from(pf.is_some()),
+            pend.len(),
+            eng.prefix_cache_len(),
+            eng.prefix_cache_tokens(),
+        );
     };
 
     loop {
-        sync_health(&engine, &active, &pending);
+        sync_health(&engine, &active, &prefilling, &pending);
         // 1. Receive commands (block if idle, non-blocking drain otherwise)
-        if active.is_empty() && pending.is_empty() {
+        if active.is_empty() && prefilling.is_none() && pending.is_empty() {
             match rx.recv() {
-                Ok(cmd) => handle_cmd(cmd, &mut engine, &mut active, &mut pending),
+                Ok(cmd) => handle_cmd(cmd, &mut engine, &mut active, &mut prefilling, &mut pending),
                 Err(_) => break,
             }
         }
         while let Ok(cmd) = rx.try_recv() {
-            handle_cmd(cmd, &mut engine, &mut active, &mut pending);
+            handle_cmd(cmd, &mut engine, &mut active, &mut prefilling, &mut pending);
         }
-        sync_health(&engine, &active, &pending);
+        sync_health(&engine, &active, &prefilling, &pending);
 
-        // 2. Admit pending jobs up to max_sessions while KV pool has room
-        while active.len() < engine.max_sessions() {
-            let Some(front) = pending.front() else { break };
-            let need_kv = front.prompt.len() + 256;
-            if engine.free_kv_tokens_with_eviction() < need_kv {
-                if active.is_empty() {
+        // 2. Admit one pending job into chunked prefill if slot + KV available
+        if prefilling.is_none() && active.len() < engine.max_sessions() {
+            if let Some(front) = pending.front() {
+                let need_kv = front.prompt.len() + 256;
+                if engine.free_kv_tokens_with_eviction() < need_kv {
+                    if active.is_empty() {
+                        let job = pending.pop_front().unwrap();
+                        let _ = job.tx.send(NcEvent::Error(format!(
+                            "prompt length {} exceeds available KV pool {}",
+                            job.prompt.len(),
+                            engine.free_kv_tokens_with_eviction()
+                        )));
+                    }
+                } else if let Some(slot) = engine.alloc_session() {
                     let job = pending.pop_front().unwrap();
-                    let _ = job.tx.send(NcEvent::Error(format!(
-                        "prompt length {} exceeds available KV pool {}",
-                        job.prompt.len(),
-                        engine.free_kv_tokens()
-                    )));
-                }
-                break;
-            }
-            let job = pending.pop_front().unwrap();
-            let Some(slot) = engine.alloc_session() else {
-                pending.push_front(job);
-                break;
-            };
+                    let t_pf = Instant::now();
 
-            let t_pf = Instant::now();
-            // Encode images on GPU if present
-            let mut gpu_imgs = Vec::with_capacity(job.images.len());
-            let mut img_err: Option<String> = None;
-            for imp in &job.images {
-                match engine.encode_image(imp.img.vit_h, imp.img.vit_w, &imp.img.patches_bf16) {
-                    Ok(buf) => gpu_imgs.push((buf, imp.img.llm_w, &imp.row_token_offsets)),
-                    Err(e) => {
-                        img_err = Some(e.to_string());
-                        break;
+                    // Encode images on GPU (with SHA-256 LRU ViT cache)
+                    let mut gpu_imgs: Vec<(Arc<DeviceBuffer<u16>>, usize, Vec<usize>)> = Vec::with_capacity(job.images.len());
+                    let mut img_err: Option<String> = None;
+                    for imp in &job.images {
+                        if let Some(cached) = vit_cache.get(&imp.image_hash) {
+                            gpu_imgs.push((cached, imp.img.llm_w, imp.row_token_offsets.clone()));
+                        } else {
+                            match engine.encode_image(imp.img.vit_h, imp.img.vit_w, &imp.img.patches_bf16) {
+                                Ok(buf) => {
+                                    let arc_buf = Arc::new(buf);
+                                    vit_cache.insert(imp.image_hash, Arc::clone(&arc_buf));
+                                    gpu_imgs.push((arc_buf, imp.img.llm_w, imp.row_token_offsets.clone()));
+                                }
+                                Err(e) => {
+                                    img_err = Some(e.to_string());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(e) = img_err {
+                        let _ = engine.free_session(slot);
+                        let _ = job.tx.send(NcEvent::Error(format!("vision encode failed: {e}")));
+                    } else {
+                        let matched_prefix = match engine.try_restore_prefix(slot, &job.prompt, !job.images.is_empty()) {
+                            Ok(m) => m,
+                            Err(e) => {
+                                eprintln!("[nemochonk] prefix restore failed (falling back to cold prefill): {e}");
+                                0
+                            }
+                        };
+                        let prime_mtp = mtp_k > 0 && job.sample.is_greedy() && active.is_empty() && pending.is_empty();
+                        prefilling = Some(PrefillingSession {
+                            job,
+                            slot,
+                            matched_prefix,
+                            offset: matched_prefix,
+                            gpu_imgs,
+                            prime_mtp,
+                            t_pf,
+                        });
                     }
                 }
             }
-            if let Some(e) = img_err {
-                let _ = engine.free_session(slot);
-                let _ = job.tx.send(NcEvent::Error(format!("vision encode failed: {e}")));
-                continue;
-            }
+        }
+
+        // 3. Advance chunked prefill by ONE chunk (interleaved with active decode below!)
+        if let Some(mut pf) = prefilling.take() {
+            let chunk = engine.chunk_size.max(1);
+            let prompt_len = pf.job.prompt.len();
+            let end = (pf.offset + chunk).min(prompt_len);
+            let is_last = end >= prompt_len;
+            let slice = &pf.job.prompt[pf.offset..end];
 
             let mut spans: Vec<VisionSpan<'_>> = Vec::new();
-            for (buf, llm_w, row_offsets) in &gpu_imgs {
+            for (buf, llm_w, row_offsets) in &pf.gpu_imgs {
                 for (r, &tok_off) in row_offsets.iter().enumerate() {
                     spans.push(VisionSpan {
                         token_offset: tok_off,
                         embed_offset: r * llm_w,
                         count: *llm_w,
-                        embeds: buf,
+                        embeds: buf.as_ref(),
                     });
                 }
             }
 
-            let matched_prefix = match engine.try_restore_prefix(slot, &job.prompt, !job.images.is_empty()) {
-                Ok(m) => m,
-                Err(e) => {
-                    eprintln!("[nemochonk] prefix restore failed (falling back to cold prefill): {e}");
-                    0
-                }
-            };
-            // Prime MTP KV when solo greedy + mtp_k > 0
-            let prime_mtp = mtp_k > 0 && job.sample.is_greedy() && active.is_empty() && pending.is_empty();
-            let suffix = &job.prompt[matched_prefix..];
-            let logits = match engine.prefill_session_logits(slot, suffix, &spans, prime_mtp) {
-                Ok(l) => l,
-                Err(e) => {
-                    let _ = engine.free_session(slot);
-                    let _ = job.tx.send(NcEvent::Error(format!("prefill failed: {e}")));
-                    continue;
-                }
-            };
-            if job.images.is_empty() {
-                if let Err(e) = engine.save_prefix_snapshot(slot, true) {
-                    eprintln!("[nemochonk] prefix save (post-prefill) skipped: {e}");
-                }
-            }
-            if matched_prefix > 0 {
-                eprintln!(
-                    "[nemochonk] req={} prefix_hit={}/{} ({:.1}%) suffix={} prefill={:.1}ms",
-                    job.id,
-                    matched_prefix,
-                    job.prompt.len(),
-                    100.0 * matched_prefix as f64 / job.prompt.len().max(1) as f64,
-                    suffix.len(),
-                    t_pf.elapsed().as_secs_f64() * 1000.0,
-                );
-            }
+            let step_res = engine.prefill_session_chunk(
+                pf.slot,
+                slice,
+                pf.offset,
+                &spans,
+                pf.prime_mtp,
+                is_last,
+            );
             drop(spans);
-            drop(gpu_imgs);
 
-            let pf_s = t_pf.elapsed().as_secs_f64();
-            let ttft_ms = job.submitted_at.elapsed().as_secs_f64() * 1000.0;
-            let prefill_tok_s = if pf_s > 0.0 { job.prompt.len() as f64 / pf_s } else { 0.0 };
+            match step_res {
+                Ok(Some(logits)) => {
+                    if pf.job.images.is_empty() {
+                        if let Err(e) = engine.save_prefix_snapshot(pf.slot, true) {
+                            eprintln!("[nemochonk] prefix save (post-prefill) skipped: {e}");
+                        }
+                    }
+                    let pf_s = pf.t_pf.elapsed().as_secs_f64();
+                    if pf.matched_prefix > 0 {
+                        eprintln!(
+                            "[nemochonk] req={} prefix_hit={}/{} ({:.1}%) suffix={} prefill={:.1}ms",
+                            pf.job.id,
+                            pf.matched_prefix,
+                            prompt_len,
+                            100.0 * pf.matched_prefix as f64 / prompt_len.max(1) as f64,
+                            prompt_len - pf.matched_prefix,
+                            pf_s * 1000.0,
+                        );
+                    }
+                    let ttft_ms = pf.job.submitted_at.elapsed().as_secs_f64() * 1000.0;
+                    let prefill_tok_s = if pf_s > 0.0 { prompt_len as f64 / pf_s } else { 0.0 };
+                    let mut rng = Rng64::new(pf.job.sample.seed ^ pf.job.id);
+                    let first_tok = sample_logits(&logits, &pf.job.sample, &mut rng);
 
-            let mut rng = Rng64::new(job.sample.seed ^ job.id);
-            let first_tok = sample_logits(&logits, &job.sample, &mut rng);
+                    let mut sess = ActiveSession {
+                        id: pf.job.id,
+                        slot: pf.slot,
+                        last_token: first_tok,
+                        generated: 0,
+                        max_tokens: pf.job.max_tokens,
+                        prompt_tokens: prompt_len,
+                        sample: pf.job.sample,
+                        rng,
+                        stop_seqs: pf.job.stop_seqs,
+                        accum_text: String::new(),
+                        tx: pf.job.tx,
+                        first_tok_at: Instant::now(),
+                        ttft_ms,
+                        prefill_tok_s,
+                    };
 
-            let mut sess = ActiveSession {
-                id: job.id,
-                slot,
-                last_token: first_tok,
-                generated: 0,
-                max_tokens: job.max_tokens,
-                prompt_tokens: job.prompt.len(),
-                sample: job.sample,
-                rng,
-                stop_seqs: job.stop_seqs,
-                accum_text: String::new(),
-                tx: job.tx,
-                first_tok_at: Instant::now(),
-                ttft_ms,
-                prefill_tok_s,
-            };
-
-            if let Some(reason) = sess.emit_and_check(first_tok, &tokenizer) {
-                let _ = engine.save_prefix_snapshot(slot, false);
-                let _ = engine.free_session(slot);
-                sess.finish(reason);
-            } else {
-                active.push(sess);
+                    if let Some(reason) = sess.emit_and_check(first_tok, &tokenizer) {
+                        let _ = engine.save_prefix_snapshot(pf.slot, false);
+                        let _ = engine.free_session(pf.slot);
+                        sess.finish(reason);
+                    } else {
+                        active.push(sess);
+                    }
+                }
+                Ok(None) => {
+                    pf.offset = end;
+                    prefilling = Some(pf);
+                }
+                Err(e) => {
+                    let _ = engine.free_session(pf.slot);
+                    let _ = pf.job.tx.send(NcEvent::Error(format!("prefill failed: {e}")));
+                }
             }
         }
 
@@ -657,8 +754,9 @@ fn run_scheduler(
             continue;
         }
 
-        // 3. Decode step: solo MTP CUDA Graph when N==1 & greedy & MTP primed, else batched N-session decode
+        // 4. Decode step: solo MTP CUDA Graph when N==1 & greedy & MTP primed, else batched N-session decode
         if active.len() == 1
+            && prefilling.is_none()
             && mtp_k > 0
             && active[0].sample.is_greedy()
             && engine.session_mtp_ready(active[0].slot)
@@ -695,6 +793,7 @@ fn run_scheduler(
             let slots: Vec<usize> = active.iter().map(|s| s.slot).collect();
             let toks: Vec<u32> = active.iter().map(|s| s.last_token).collect();
             let all_greedy = active.iter().all(|s| s.sample.is_greedy());
+            let can_gpu_sample = !all_greedy && active.iter().all(|s| s.sample.top_k == 0);
             if all_greedy {
                 match engine.decode_batch_argmax(&slots, &toks) {
                     Ok(next_toks) => {
@@ -707,6 +806,7 @@ fn run_scheduler(
                         }
                         for (idx, reason) in finished.into_iter().rev() {
                             let sess = active.remove(idx);
+                            let _ = engine.save_prefix_snapshot(sess.slot, false);
                             let _ = engine.free_session(sess.slot);
                             sess.finish(reason);
                         }
@@ -719,33 +819,61 @@ fn run_scheduler(
                         }
                     }
                 }
-            } else {
-            match engine.decode_batch(&slots, &toks) {
-                Ok(batch_logits) => {
-                    let mut finished: Vec<(usize, &'static str)> = Vec::new();
-                    for (i, logits) in batch_logits.iter().enumerate() {
-                        let sc = active[i].sample.clone(); let next_tok = sample_logits(logits, &sc, &mut active[i].rng);
-                        active[i].last_token = next_tok;
-                        if let Some(reason) = active[i].emit_and_check(next_tok, &tokenizer) {
-                            finished.push((i, reason));
+            } else if can_gpu_sample {
+                let temps: Vec<f32> = active.iter().map(|s| s.sample.temperature).collect();
+                let top_ps: Vec<f32> = active.iter().map(|s| s.sample.top_p).collect();
+                let seeds: Vec<u64> = active.iter_mut().map(|s| s.rng.next_u64()).collect();
+                match engine.decode_batch_sample(&slots, &toks, &temps, &top_ps, &seeds) {
+                    Ok(next_toks) => {
+                        let mut finished: Vec<(usize, &'static str)> = Vec::new();
+                        for (i, &next_tok) in next_toks.iter().enumerate() {
+                            active[i].last_token = next_tok;
+                            if let Some(reason) = active[i].emit_and_check(next_tok, &tokenizer) {
+                                finished.push((i, reason));
+                            }
+                        }
+                        for (idx, reason) in finished.into_iter().rev() {
+                            let sess = active.remove(idx);
+                            let _ = engine.save_prefix_snapshot(sess.slot, false);
+                            let _ = engine.free_session(sess.slot);
+                            sess.finish(reason);
                         }
                     }
-                    // Remove finished sessions in reverse index order
-                    for (idx, reason) in finished.into_iter().rev() {
-                        let sess = active.remove(idx);
-                        let _ = engine.save_prefix_snapshot(sess.slot, false);
-                        let _ = engine.free_session(sess.slot);
-                        sess.finish(reason);
+                    Err(e) => {
+                        let msg = format!("decode_batch_sample failed: {e}");
+                        for sess in active.drain(..) {
+                            let _ = engine.free_session(sess.slot);
+                            let _ = sess.tx.send(NcEvent::Error(msg.clone()));
+                        }
                     }
                 }
-                Err(e) => {
-                    let msg = format!("decode_batch failed: {e}");
-                    for sess in active.drain(..) {
-                        let _ = engine.free_session(sess.slot);
-                        let _ = sess.tx.send(NcEvent::Error(msg.clone()));
+            } else {
+                match engine.decode_batch(&slots, &toks) {
+                    Ok(batch_logits) => {
+                        let mut finished: Vec<(usize, &'static str)> = Vec::new();
+                        for (i, logits) in batch_logits.iter().enumerate() {
+                            let sc = active[i].sample.clone();
+                            let next_tok = sample_logits(logits, &sc, &mut active[i].rng);
+                            active[i].last_token = next_tok;
+                            if let Some(reason) = active[i].emit_and_check(next_tok, &tokenizer) {
+                                finished.push((i, reason));
+                            }
+                        }
+                        for (idx, reason) in finished.into_iter().rev() {
+                            let sess = active.remove(idx);
+                            let _ = engine.save_prefix_snapshot(sess.slot, false);
+                            let _ = engine.free_session(sess.slot);
+                            sess.finish(reason);
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("decode_batch failed: {e}");
+                        for sess in active.drain(..) {
+                            let _ = engine.free_session(sess.slot);
+                            let _ = sess.tx.send(NcEvent::Error(msg.clone()));
+                        }
                     }
                 }
-            }
             }
         }
     }
@@ -755,12 +883,20 @@ fn handle_cmd(
     cmd: NcCmd,
     engine: &mut NemoChonkEngine,
     active: &mut Vec<ActiveSession>,
+    prefilling: &mut Option<PrefillingSession>,
     pending: &mut VecDeque<NcJob>,
 ) {
     match cmd {
         NcCmd::Submit(job) => pending.push_back(job),
         NcCmd::Cancel(id) => {
             pending.retain(|j| j.id != id);
+            if let Some(ref pf) = prefilling {
+                if pf.job.id == id {
+                    let pf = prefilling.take().unwrap();
+                    let _ = engine.free_session(pf.slot);
+                    return;
+                }
+            }
             if let Some(pos) = active.iter().position(|s| s.id == id) {
                 let sess = active.remove(pos);
                 let _ = engine.free_session(sess.slot);

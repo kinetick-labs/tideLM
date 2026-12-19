@@ -67,4 +67,6 @@ extern "C" {
     pub fn nc_vision_patch_merge_bf16(stream: CudaStream, inp: *const c_void, out: *mut c_void, h_grid: c_int, w_grid: c_int, d: c_int) -> c_int;
     pub fn nc_vision_gelu_tanh_bf16(stream: CudaStream, x: *mut c_void, n: i64) -> c_int;
     pub fn nc_add_residual_bf16(stream: CudaStream, dst: *mut c_void, src: *const c_void, n: i64) -> c_int;
+    pub fn nc_mtp_pack_round_out(stream: CudaStream, tokens: *const c_void, verify_ids: *const c_void, verify_vals: *const c_void, pack_out: *mut c_void, verify_m: c_int) -> c_int;
+    pub fn nc_sample_topp_f32_batched(stream: CudaStream, logits: *const c_void, m: c_int, v: c_int, temps: *const c_void, top_ps: *const c_void, seeds: *const c_void, out_ids: *mut c_void) -> c_int;
 }

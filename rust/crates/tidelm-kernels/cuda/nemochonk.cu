@@ -213,6 +213,7 @@ __global__ void __launch_bounds__(256) nc_wide_read_rmsnorm_kernel(
 __global__ void nc_wide_write_kernel(
     __nv_bfloat16* __restrict__ R,
     const __nv_bfloat16* __restrict__ update,
+    const __nv_bfloat16* __restrict__ update2,
     const __nv_bfloat16* __restrict__ write_l,
     const __nv_bfloat16* __restrict__ ret_l,
     int M, int S, int H, float max_forget
@@ -234,6 +235,12 @@ __global__ void nc_wide_write_kernel(
         const int h = (int)((idx - (int64_t)m * H4) << 2);
         float u[4];
         load_bf16x4(update + (int64_t)m * H + h, u);
+        if (update2 != nullptr) {
+            float u2[4];
+            load_bf16x4(update2 + (int64_t)m * H + h, u2);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) u[i] = b2f(f2b(u[i] + u2[i]));
+        }
         __nv_bfloat16* r_row = R + (int64_t)m * S * H;
         for (int s = 0; s < S; ++s) {
             const float a_s = sh_a[s], w_s = sh_w[s];
@@ -250,7 +257,7 @@ __global__ void nc_wide_write_kernel(
     if (idx >= total) return;
     const int m = (int)(idx / H);
     const int h = (int)(idx - (int64_t)m * H);
-    const float u = b2f(update[idx]);
+    const float u = (update2 != nullptr) ? b2f(f2b(b2f(update[idx]) + b2f(update2[idx]))) : b2f(update[idx]);
     __nv_bfloat16* r_row = R + (int64_t)m * S * H;
     for (int s = 0; s < S; ++s) {
         const int64_t off = (int64_t)s * H + h;
@@ -1041,6 +1048,49 @@ __global__ void __launch_bounds__(32) nc_moe_up_clamped_relu2_rot_in_kernel(
     fwht128_warp(v, lane);
 
     __half* dst = xd + (int64_t)p * N + base;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) dst[i] = f2h(v[i]);
+}
+
+// Fused EXL3 dense_out + clamped-ReLU^2 + dense_rot (for shared expert & dense MLP w1 -> w2).
+// Bit-exact with exl3m_dense_out(bf16) -> nc_clamped_relu2_bf16 -> exl3m_dense_rot(bf16).
+__global__ void __launch_bounds__(32) nc_exl3_dense_out_relu2_rot_kernel(
+    const float* __restrict__ z,
+    const __half* __restrict__ w1_svh,
+    const __half* __restrict__ w2_suh,
+    __half* __restrict__ out_xh,
+    int rows, int N, int sk, float clamp_scale
+) {
+    const int r = (int)blockIdx.x;
+    const int blk = (int)blockIdx.y;
+    const int lane = (int)threadIdx.x;
+    if (r >= rows) return;
+    const int base = blk * 128 + lane * 4;
+
+    float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int s = 0; s < sk; ++s) {
+        const float* zp = z + (((int64_t)s * rows + r) * N + base);
+        v[0] += zp[0]; v[1] += zp[1]; v[2] += zp[2]; v[3] += zp[3];
+    }
+
+    fwht128_warp(v, lane);
+    const __half* svh = w1_svh + base;
+    const __half* suh = w2_suh + base;
+    const float inv_cs = 1.0f / clamp_scale;
+
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float u = b2f(f2b(v[i] * h2f(svh[i])));
+        float a = 0.0f;
+        if (u > 0.0f) {
+            float cl = b2f(f2b(clamp_scale * tanhf(u * inv_cs)));
+            a = b2f(f2b(cl * cl));
+        }
+        v[i] = a * h2f(suh[i]);
+    }
+    fwht128_warp(v, lane);
+
+    __half* dst = out_xh + (int64_t)r * N + base;
 #pragma unroll
     for (int i = 0; i < 4; ++i) dst[i] = f2h(v[i]);
 }
@@ -2189,6 +2239,18 @@ int nc_wide_write_bf16(void* stream, void* R, const void* update, const void* wr
     const int64_t n = ((H & 3) == 0) ? ((int64_t)M * (H >> 2)) : ((int64_t)M * H);
     nc_launch(nc_wide_write_kernel, dim3((unsigned)((n + 255) / 256)), dim3(256), 0, NC_ST,
               static_cast<__nv_bfloat16*>(R), static_cast<const __nv_bfloat16*>(update),
+              static_cast<const __nv_bfloat16*>(nullptr),
+              static_cast<const __nv_bfloat16*>(write_logit), static_cast<const __nv_bfloat16*>(ret_logit),
+              M, S, H, max_forget);
+    NC_RET;
+}
+
+int nc_wide_write_add_bf16(void* stream, void* R, const void* update, const void* update2, const void* write_logit, const void* ret_logit, int M, int S, int H, float max_forget) {
+    if (M <= 0 || H <= 0) return 0;
+    const int64_t n = ((H & 3) == 0) ? ((int64_t)M * (H >> 2)) : ((int64_t)M * H);
+    nc_launch(nc_wide_write_kernel, dim3((unsigned)((n + 255) / 256)), dim3(256), 0, NC_ST,
+              static_cast<__nv_bfloat16*>(R), static_cast<const __nv_bfloat16*>(update),
+              static_cast<const __nv_bfloat16*>(update2),
               static_cast<const __nv_bfloat16*>(write_logit), static_cast<const __nv_bfloat16*>(ret_logit),
               M, S, H, max_forget);
     NC_RET;
@@ -2406,6 +2468,14 @@ int nc_moe_up_clamped_relu2_rot_in(void* stream, const void* z, const void* pick
               static_cast<const float*>(z), static_cast<const int32_t*>(pick),
               static_cast<const __half*>(up_svh), static_cast<const __half*>(dn_suh),
               static_cast<__half*>(xd), P, N, sk, clamp_scale);
+    NC_RET;
+}
+
+int nc_exl3_dense_out_relu2_rot(void* stream, const void* z, const void* w1_svh, const void* w2_suh, void* out_xh, int rows, int N, int sk, float clamp_scale) {
+    if (rows <= 0 || N <= 0 || (N % 128) != 0) return 0;
+    nc_launch(nc_exl3_dense_out_relu2_rot_kernel, dim3((unsigned)rows, (unsigned)(N / 128)), dim3(32), 0, NC_ST,
+              static_cast<const float*>(z), static_cast<const __half*>(w1_svh),
+              static_cast<const __half*>(w2_suh), static_cast<__half*>(out_xh), rows, N, sk, clamp_scale);
     NC_RET;
 }
 

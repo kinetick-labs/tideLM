@@ -98,7 +98,7 @@ if [[ -n "${NEMOCHONK_MODEL_DIR:-}" ]]; then
           --max-sessions "${NC_MAX_SESSIONS:-6}"
           --chunk "${NC_CHUNK:-1024}"
           --vision "${NC_VISION:-1}"
-          --vision-max-edge "${NC_VISION_MAX_EDGE:-1540}"
+          --vision-max-edge "${TIDELM_VISION_MAX_EDGE:-${NC_VISION_MAX_EDGE:-1540}}"
           --mtp "${NC_MTP:-3}"
           --pdl "${NC_PDL:-1}"
           --evict-first "${NC_EVICT_FIRST:-1}"

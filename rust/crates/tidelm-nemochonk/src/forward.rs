@@ -248,6 +248,10 @@ impl Scratch {
             verify_logits: DeviceBuffer::zeroed(max_verify * cfg.vocab_size)?,
             verify_ids: DeviceBuffer::zeroed(max_verify)?,
             verify_vals: DeviceBuffer::zeroed(max_verify)?,
+            mtp_pack_out: DeviceBuffer::zeroed(16)?,
+            sample_temps: DeviceBuffer::zeroed(max_verify)?,
+            sample_top_ps: DeviceBuffer::zeroed(max_verify)?,
+            sample_seeds: DeviceBuffer::zeroed(max_verify)?,
         })
     }
 }

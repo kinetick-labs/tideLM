@@ -175,7 +175,7 @@ impl Scratch {
         Ok(Self {
             max_m,
             tokens: DeviceBuffer::zeroed(max_m)?,
-            pos_dev: DeviceBuffer::zeroed(1)?,
+            pos_dev: DeviceBuffer::zeroed(max_sessions.max(8))?,
             embed: DeviceBuffer::zeroed(max_m * h)?,
             r: DeviceBuffer::zeroed(max_m * cfg.wide_residual_streams * h)?,
             x: DeviceBuffer::zeroed(max_m * h)?,
@@ -271,6 +271,7 @@ pub struct NemoChonkEngine {
     decode_graphs_dsa: HashMap<(usize, usize), GraphExec>,
     mtp_step_graphs_full: HashMap<(usize, usize), GraphExec>,
     mtp_step_graphs_dsa: HashMap<(usize, usize, usize), GraphExec>,
+    batch_graphs: HashMap<(Vec<usize>, Vec<usize>, bool), GraphExec>,
 }
 
 impl NemoChonkEngine {
@@ -314,6 +315,7 @@ impl NemoChonkEngine {
             decode_graphs_dsa: HashMap::new(),
             mtp_step_graphs_full: HashMap::new(),
             mtp_step_graphs_dsa: HashMap::new(),
+            batch_graphs: HashMap::new(),
         })
     }
 
@@ -1105,24 +1107,13 @@ impl NemoChonkEngine {
     /// sessions (1 token per session), while executing each session's isolated GDP-3 recurrence
     /// and paged SMQA/DSA attention on its own `SessionState`.
     /// Returns per-session FP32 logits `[slots.len()][vocab_size]`.
-    pub fn decode_batch(&mut self, slots: &[usize], tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
+    fn enqueue_decode_batch(&self, slots: &[usize], dsa_buckets: &[usize], do_argmax: bool) -> Result<()> {
         let m = slots.len();
-        if m == 0 || m != tokens.len() {
-            return Err("decode_batch: empty or mismatched slots/tokens".into());
-        }
-        for &slot in slots {
-            let need = self.sessions[slot].pos + 1;
-            self.sessions[slot].ensure_pages(&mut self.kv_pool, need, &self.stream)?;
-        }
-
         let st = self.stream.raw();
         let h = self.cfg.hidden_size;
         let s = self.cfg.wide_residual_streams as i32;
         let eps = self.cfg.rms_norm_eps;
         let max_forget = self.cfg.wide_residual_max_forget;
-
-        let tok_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
-        self.scratch.tokens.upload_async(0, &tok_i32, &self.stream)?;
 
         ck(unsafe { nc_embed_gather_bf16(st, self.weights.embed.raw(), self.scratch.tokens.raw(), self.scratch.embed.raw(), m as i32, h as i32) }, "batch_embed")?;
         ck(unsafe { nc_wide_begin_bf16(st, self.scratch.embed.raw(), self.scratch.r.raw(), m as i32, s, h as i32) }, "batch_wide_begin")?;
@@ -1203,7 +1194,7 @@ impl NemoChonkEngine {
                     self.bf16_linear(&smqa.idx_wk, self.scratch.x.raw(), m, self.scratch.dsa_k_raw.raw(), std::ptr::null_mut())?;
                     ck(unsafe { nc_layernorm_bf16(st, self.scratch.dsa_k_raw.raw(), smqa.idx_k_norm_w.raw(), smqa.idx_k_norm_b.raw(), self.scratch.dsa_k_norm.raw(), m as i32, self.cfg.dsa_head_dim as i32, self.cfg.dsa_norm_eps) }, "batch_dsa_knorm")?;
 
-                    let any_dsa = slots.iter().any(|&slot| self.sessions[slot].pos + 1 > self.cfg.dsa_topk);
+                    let any_dsa = dsa_buckets.iter().any(|&b| b > 0);
                     if any_dsa {
                         ck(unsafe { nc_layernorm_bf16(st, self.scratch.x.raw(), smqa.idx_q_in_w.raw(), smqa.idx_q_in_b.raw(), self.scratch.dsa_q_in.raw(), m as i32, h as i32, self.cfg.dsa_norm_eps) }, "batch_dsa_qin")?;
                         self.bf16_linear(&smqa.idx_wq_b, self.scratch.dsa_q_in.raw(), m, self.scratch.dsa_q.raw(), std::ptr::null_mut())?;
@@ -1213,17 +1204,17 @@ impl NemoChonkEngine {
                     let sstate = &self.kv_pool.smqa[spec.mixer_slot];
                     for (ri, &slot) in slots.iter().enumerate() {
                         let sess = &self.sessions[slot];
-                        let sp = sess.pos;
-                        let kv_len = sp + 1;
                         let pt = sess.page_table_ptr();
-                        ck(unsafe { nc_dsa_write_k_fp8(st, self.scratch.dsa_k_norm.ptr_at(ri * self.cfg.dsa_head_dim), sstate.dsa_k_cache.raw(), sstate.dsa_ks_cache.raw(), pt, sp as i32, std::ptr::null(), 1) }, "batch_dsa_wk")?;
-                        ck(unsafe { nc_smqa_write_kv_fp8(st, self.scratch.smqa_k.ptr_at(ri * kv_dim), self.scratch.smqa_v.ptr_at(ri * kv_dim), sstate.k_cache_fp8.raw(), sstate.v_cache_fp8.raw(), sstate.ks_cache.raw(), sstate.vs_cache.raw(), pt, sp as i32, std::ptr::null(), 1) }, "batch_smqa_wkv")?;
+                        let pos_ptr = self.scratch.pos_dev.ptr_at(ri) as *const c_void;
+                        let cap = dsa_buckets[ri];
+                        ck(unsafe { nc_dsa_write_k_fp8(st, self.scratch.dsa_k_norm.ptr_at(ri * self.cfg.dsa_head_dim), sstate.dsa_k_cache.raw(), sstate.dsa_ks_cache.raw(), pt, 0, pos_ptr, 1) }, "batch_dsa_wk")?;
+                        ck(unsafe { nc_smqa_write_kv_fp8(st, self.scratch.smqa_k.ptr_at(ri * kv_dim), self.scratch.smqa_v.ptr_at(ri * kv_dim), sstate.k_cache_fp8.raw(), sstate.v_cache_fp8.raw(), sstate.ks_cache.raw(), sstate.vs_cache.raw(), pt, 0, pos_ptr, 1) }, "batch_smqa_wkv")?;
 
-                        let topk_ptr = if kv_len <= self.cfg.dsa_topk {
+                        let topk_ptr = if cap == 0 {
                             std::ptr::null()
                         } else {
-                            ck(unsafe { nc_dsa_scores_f32(st, self.scratch.dsa_q.ptr_at(ri * dsa_q_dim), self.scratch.dsa_w.ptr_at(ri * dsa_w_dim), sstate.dsa_k_cache.raw(), sstate.dsa_ks_cache.raw(), pt, self.scratch.dsa_scores.raw(), 1, sp as i32, std::ptr::null(), kv_len as i32) }, "batch_dsa_scores")?;
-                            ck(unsafe { nc_dsa_topk_select_f32(st, self.scratch.dsa_scores.raw(), kv_len as i64, 1, sp as i32, std::ptr::null(), self.cfg.dsa_topk as i32, self.scratch.dsa_topk_idx.raw()) }, "batch_dsa_topk")?;
+                            ck(unsafe { nc_dsa_scores_f32(st, self.scratch.dsa_q.ptr_at(ri * dsa_q_dim), self.scratch.dsa_w.ptr_at(ri * dsa_w_dim), sstate.dsa_k_cache.raw(), sstate.dsa_ks_cache.raw(), pt, self.scratch.dsa_scores.raw(), 1, 0, pos_ptr, cap as i32) }, "batch_dsa_scores")?;
+                            ck(unsafe { nc_dsa_topk_select_f32(st, self.scratch.dsa_scores.raw(), cap as i64, 1, 0, pos_ptr, self.cfg.dsa_topk as i32, self.scratch.dsa_topk_idx.raw()) }, "batch_dsa_topk")?;
                             self.scratch.dsa_topk_idx.raw() as *const c_void
                         };
 
@@ -1242,8 +1233,8 @@ impl NemoChonkEngine {
                                 self.scratch.smqa_split_m.raw(),
                                 self.scratch.smqa_split_l.raw(),
                                 1,
-                                sp as i32,
-                                std::ptr::null(),
+                                0,
+                                pos_ptr,
                                 self.cfg.dsa_topk as i32,
                                 SMQA_DECODE_SPLITS as i32,
                                 scale,
@@ -1270,7 +1261,7 @@ impl NemoChonkEngine {
                     }
                     FfnWeights::MoE(moe) => {
                         let lat = self.cfg.moe_expert_latent_dim;
-                        ck(unsafe { nc_wide_read_rmsnorm_bf16(st, self.scratch.r.raw(), moe.sc_read_logit.raw(), moe.sc_norm.raw(), self.scratch.x_sc.raw(), m as i32, s, h as i32, eps) }, "batch_wide_read_moe_sc")?;
+                        // NOTE: x_sc was computed BEFORE the mixer (parallel shortcut read), matching enqueue_forward_body!
                         self.bf16_linear(&moe.gate, self.scratch.x_sc.raw(), m, std::ptr::null_mut(), self.scratch.moe_logits.raw())?;
                         ck(unsafe { nc_route_sigmoid_bias_topk(st, self.scratch.moe_logits.raw(), 1, moe.router_bias.raw(), self.scratch.moe_ids.raw(), self.scratch.moe_wts.raw(), m as i32, self.cfg.moe_num_experts as i32, self.cfg.moe_num_experts_per_tok as i32, self.cfg.moe_routed_scale) }, "batch_moe_route")?;
                         self.exl3_dense(&moe.down_proj, self.scratch.x_sc.raw(), h, self.scratch.moe_z.raw(), lat, m, true)?;
@@ -1294,17 +1285,83 @@ impl NemoChonkEngine {
 
         ck(unsafe { nc_wide_read_rmsnorm_bf16(st, self.scratch.r.raw(), self.weights.readout_logit.raw(), self.weights.final_norm.raw(), self.scratch.h_tgt.raw(), m as i32, s, h as i32, eps) }, "batch_wide_readout")?;
         self.exl3_dense(&self.weights.lm_head, self.scratch.h_tgt.raw(), h, self.scratch.verify_logits.raw(), self.cfg.vocab_size, m, false)?;
+        if do_argmax {
+            ck(unsafe {
+                nc_argmax_f32_batched(
+                    st,
+                    self.scratch.verify_logits.raw(),
+                    m as i32,
+                    self.cfg.vocab_size as i32,
+                    std::ptr::null(),
+                    self.scratch.verify_ids.raw(),
+                    self.scratch.verify_vals.raw(),
+                )
+            }, "batch_argmax")?;
+        }
+        Ok(())
+    }
+
+    fn run_decode_batch_inner(&mut self, slots: &[usize], tokens: &[u32], do_argmax: bool) -> Result<()> {
+        let m = slots.len();
+        if m == 0 || m != tokens.len() {
+            return Err("decode_batch: empty or mismatched slots/tokens".into());
+        }
+        let mut pos_i32 = Vec::with_capacity(m);
+        let mut dsa_buckets = Vec::with_capacity(m);
+        for &slot in slots {
+            let sp = self.sessions[slot].pos;
+            let kv_len = sp + 1;
+            self.sessions[slot].ensure_pages(&mut self.kv_pool, kv_len, &self.stream)?;
+            pos_i32.push(sp as i32);
+            let bucket = if kv_len <= self.cfg.dsa_topk {
+                0
+            } else {
+                ((kv_len + DSA_GRAPH_BUCKET - 1) / DSA_GRAPH_BUCKET) * DSA_GRAPH_BUCKET
+            };
+            dsa_buckets.push(bucket);
+        }
+
+        let tok_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+        self.scratch.tokens.upload_async(0, &tok_i32, &self.stream)?;
+        self.scratch.pos_dev.upload_async(0, &pos_i32, &self.stream)?;
+
+        if self.use_cuda_graph {
+            let key = (slots.to_vec(), dsa_buckets.clone(), do_argmax);
+            if !self.batch_graphs.contains_key(&key) {
+                if self.batch_graphs.len() >= 32 {
+                    self.batch_graphs.clear();
+                }
+                self.stream.begin_capture()?;
+                let res = self.enqueue_decode_batch(slots, &dsa_buckets, do_argmax);
+                let graph = self.stream.end_capture()?;
+                res?;
+                self.batch_graphs.insert(key.clone(), graph);
+            }
+            self.batch_graphs.get(&key).unwrap().launch(&self.stream)?;
+        } else {
+            self.enqueue_decode_batch(slots, &dsa_buckets, do_argmax)?;
+        }
 
         for &slot in slots {
             self.sessions[slot].pos += 1;
             self.sessions[slot].mtp_pos = 0;
         }
         self.stream.synchronize()?;
+        Ok(())
+    }
 
+    pub fn decode_batch_argmax(&mut self, slots: &[usize], tokens: &[u32]) -> Result<Vec<u32>> {
+        self.run_decode_batch_inner(slots, tokens, true)?;
+        let ids = self.scratch.verify_ids.download()?;
+        Ok(ids[..slots.len()].iter().map(|&id| id as u32).collect())
+    }
+
+    pub fn decode_batch(&mut self, slots: &[usize], tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
+        self.run_decode_batch_inner(slots, tokens, false)?;
         let all_logits = self.scratch.verify_logits.download()?;
         let v = self.cfg.vocab_size;
-        let mut out = Vec::with_capacity(m);
-        for ri in 0..m {
+        let mut out = Vec::with_capacity(slots.len());
+        for ri in 0..slots.len() {
             out.push(all_logits[ri * v..(ri + 1) * v].to_vec());
         }
         Ok(out)

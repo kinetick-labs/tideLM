@@ -567,6 +567,32 @@ fn run_scheduler(
         } else {
             let slots: Vec<usize> = active.iter().map(|s| s.slot).collect();
             let toks: Vec<u32> = active.iter().map(|s| s.last_token).collect();
+            let all_greedy = active.iter().all(|s| s.sample.is_greedy());
+            if all_greedy {
+                match engine.decode_batch_argmax(&slots, &toks) {
+                    Ok(next_toks) => {
+                        let mut finished: Vec<(usize, &'static str)> = Vec::new();
+                        for (i, &next_tok) in next_toks.iter().enumerate() {
+                            active[i].last_token = next_tok;
+                            if let Some(reason) = active[i].emit_and_check(next_tok, &tokenizer) {
+                                finished.push((i, reason));
+                            }
+                        }
+                        for (idx, reason) in finished.into_iter().rev() {
+                            let sess = active.remove(idx);
+                            let _ = engine.free_session(sess.slot);
+                            sess.finish(reason);
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("decode_batch_argmax failed: {e}");
+                        for sess in active.drain(..) {
+                            let _ = engine.free_session(sess.slot);
+                            let _ = sess.tx.send(NcEvent::Error(msg.clone()));
+                        }
+                    }
+                }
+            } else {
             match engine.decode_batch(&slots, &toks) {
                 Ok(batch_logits) => {
                     let mut finished: Vec<(usize, &'static str)> = Vec::new();
@@ -591,6 +617,7 @@ fn run_scheduler(
                         let _ = sess.tx.send(NcEvent::Error(msg.clone()));
                     }
                 }
+            }
             }
         }
     }

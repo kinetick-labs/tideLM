@@ -21,7 +21,7 @@ use crate::{ck, Result};
 
 const EXL3_DECODE_MAX_M: usize = 16;
 const DSA_GRAPH_BUCKET: usize = 2048;
-const DSA_SCORE_ROWS: usize = 16;
+const DSA_SCORE_ROWS: usize = 64;
 const SMQA_DECODE_SPLITS: usize = 16;
 
 pub fn configure_kernels(pdl: bool, evict_first: bool) {
@@ -111,6 +111,7 @@ struct Scratch {
     dsa_w: DeviceBuffer<u16>,
     dsa_scores: DeviceBuffer<f32>,
     dsa_topk_idx: DeviceBuffer<i32>,
+    dsa_topk_ws: DeviceBuffer<i32>,
     moe_logits: DeviceBuffer<f32>,
     moe_ids: DeviceBuffer<i32>,
     moe_wts: DeviceBuffer<f32>,
@@ -204,6 +205,7 @@ impl Scratch {
             dsa_w: DeviceBuffer::zeroed(max_m * cfg.dsa_n_heads)?,
             dsa_scores: DeviceBuffer::zeroed(DSA_SCORE_ROWS * dsa_scores_cap)?,
             dsa_topk_idx: DeviceBuffer::zeroed(max_m * cfg.dsa_topk)?,
+            dsa_topk_ws: DeviceBuffer::zeroed(8 * 512)?,
             moe_logits: DeviceBuffer::zeroed(max_m * cfg.moe_num_experts)?,
             moe_ids: DeviceBuffer::zeroed(max_p)?,
             moe_wts: DeviceBuffer::zeroed(max_p)?,
@@ -666,7 +668,7 @@ impl NemoChonkEngine {
                             let step = (m - off).min(DSA_SCORE_ROWS);
                             let sub_sp = if pos_dev.is_null() { (start_pos + off) as i32 } else { 0 };
                             ck(unsafe { nc_dsa_scores_f32(st, self.scratch.dsa_q.ptr_at(off * dsa_q_dim), self.scratch.dsa_w.ptr_at(off * dsa_w_dim), sstate.dsa_k_cache.raw(), sstate.dsa_ks_cache.raw(), pt, self.scratch.dsa_scores.raw(), step as i32, sub_sp, pos_dev, dsa_kv_cap as i32) }, "dsa_scores")?;
-                            ck(unsafe { nc_dsa_topk_select_f32(st, self.scratch.dsa_scores.raw(), dsa_kv_cap as i64, step as i32, sub_sp, pos_dev, self.cfg.dsa_topk as i32, self.scratch.dsa_topk_idx.ptr_at(off * self.cfg.dsa_topk)) }, "dsa_topk_select")?;
+                            ck(unsafe { nc_dsa_topk_select_f32_ws(st, self.scratch.dsa_scores.raw(), dsa_kv_cap as i64, step as i32, sub_sp, pos_dev, self.cfg.dsa_topk as i32, self.scratch.dsa_topk_idx.ptr_at(off * self.cfg.dsa_topk), self.scratch.dsa_topk_ws.raw()) }, "dsa_topk_select")?;
                             off += step;
                         }
                         self.scratch.dsa_topk_idx.raw() as *const c_void
@@ -825,7 +827,7 @@ impl NemoChonkEngine {
             self.bf16_linear(&mtp.idx_wq_b, self.scratch.dsa_q_in.raw(), 1, self.scratch.dsa_q.raw(), std::ptr::null_mut())?;
             self.bf16_linear(&mtp.idx_weights_proj, self.scratch.x.raw(), 1, self.scratch.dsa_w.raw(), std::ptr::null_mut())?;
             ck(unsafe { nc_dsa_scores_f32(st, self.scratch.dsa_q.raw(), self.scratch.dsa_w.raw(), sstate.dsa_k_cache.raw(), sstate.dsa_ks_cache.raw(), pt, self.scratch.dsa_scores.raw(), 1, 0, pos_dev, dsa_kv_cap as i32) }, "mtp_dsa_scores")?;
-            ck(unsafe { nc_dsa_topk_select_f32(st, self.scratch.dsa_scores.raw(), dsa_kv_cap as i64, 1, 0, pos_dev, self.cfg.dsa_topk as i32, self.scratch.dsa_topk_idx.raw()) }, "mtp_dsa_topk")?;
+            ck(unsafe { nc_dsa_topk_select_f32_ws(st, self.scratch.dsa_scores.raw(), dsa_kv_cap as i64, 1, 0, pos_dev, self.cfg.dsa_topk as i32, self.scratch.dsa_topk_idx.raw(), self.scratch.dsa_topk_ws.raw()) }, "mtp_dsa_topk")?;
             self.scratch.dsa_topk_idx.raw() as *const c_void
         };
         ck(unsafe { nc_smqa_attn_splitkv_bf16(st, self.scratch.smqa_q.raw(), sstate.k_cache_fp8.raw(), sstate.v_cache_fp8.raw(), sstate.ks_cache.raw(), sstate.vs_cache.raw(), topk_ptr, pt, self.scratch.smqa_o.raw(), self.scratch.smqa_split_o.raw(), self.scratch.smqa_split_m.raw(), self.scratch.smqa_split_l.raw(), 1, 0, pos_dev, self.cfg.dsa_topk as i32, SMQA_DECODE_SPLITS as i32, scale) }, "mtp_smqa_attn")?;
@@ -1214,7 +1216,7 @@ impl NemoChonkEngine {
                             std::ptr::null()
                         } else {
                             ck(unsafe { nc_dsa_scores_f32(st, self.scratch.dsa_q.ptr_at(ri * dsa_q_dim), self.scratch.dsa_w.ptr_at(ri * dsa_w_dim), sstate.dsa_k_cache.raw(), sstate.dsa_ks_cache.raw(), pt, self.scratch.dsa_scores.raw(), 1, 0, pos_ptr, cap as i32) }, "batch_dsa_scores")?;
-                            ck(unsafe { nc_dsa_topk_select_f32(st, self.scratch.dsa_scores.raw(), cap as i64, 1, 0, pos_ptr, self.cfg.dsa_topk as i32, self.scratch.dsa_topk_idx.raw()) }, "batch_dsa_topk")?;
+                            ck(unsafe { nc_dsa_topk_select_f32_ws(st, self.scratch.dsa_scores.raw(), cap as i64, 1, 0, pos_ptr, self.cfg.dsa_topk as i32, self.scratch.dsa_topk_idx.raw(), self.scratch.dsa_topk_ws.raw()) }, "batch_dsa_topk")?;
                             self.scratch.dsa_topk_idx.raw() as *const c_void
                         };
 

@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -398,20 +398,45 @@ struct NcJob {
     submitted_at: Instant,
 }
 
-struct HealthInfo {
-    max_sessions: usize,
-    active_sessions: usize,
-    pending_sessions: usize,
-    kv_tokens: usize,
-    free_kv_tokens: usize,
+struct HealthMetrics {
+    kv_tokens: AtomicUsize,
+    free_kv_tokens: AtomicUsize,
+    max_sessions: AtomicUsize,
+    active_sessions: AtomicUsize,
+    pending_sessions: AtomicUsize,
+    cached_prefixes: AtomicUsize,
+    cached_prefix_tokens: AtomicUsize,
     vision: bool,
     mtp_k: usize,
+}
+
+impl HealthMetrics {
+    fn new(kv_tokens: usize, max_sessions: usize, vision: bool, mtp_k: usize) -> Self {
+        Self {
+            kv_tokens: AtomicUsize::new(kv_tokens),
+            free_kv_tokens: AtomicUsize::new(kv_tokens),
+            max_sessions: AtomicUsize::new(max_sessions),
+            active_sessions: AtomicUsize::new(0),
+            pending_sessions: AtomicUsize::new(0),
+            cached_prefixes: AtomicUsize::new(0),
+            cached_prefix_tokens: AtomicUsize::new(0),
+            vision,
+            mtp_k,
+        }
+    }
+
+    fn update(&self, free_kv_tokens: usize, active: usize, pending: usize, cached_prefixes: usize, cached_tokens: usize) {
+        self.free_kv_tokens.store(free_kv_tokens, Ordering::Relaxed);
+        self.active_sessions.store(active, Ordering::Relaxed);
+        self.pending_sessions.store(pending, Ordering::Relaxed);
+        self.cached_prefixes.store(cached_prefixes, Ordering::Relaxed);
+        self.cached_prefix_tokens.store(cached_tokens, Ordering::Relaxed);
+    }
 }
 
 enum NcCmd {
     Submit(NcJob),
     Cancel(u64),
-    Health(mpsc::Sender<HealthInfo>),
 }
 
 struct ActiveSession {
@@ -484,21 +509,27 @@ fn run_scheduler(
     tokenizer: Arc<TekkenTokenizer>,
     rx: mpsc::Receiver<NcCmd>,
     mtp_k: usize,
+    health: Arc<HealthMetrics>,
 ) {
     let mut active: Vec<ActiveSession> = Vec::new();
     let mut pending: VecDeque<NcJob> = VecDeque::new();
+    let sync_health = |eng: &NemoChonkEngine, act: &[ActiveSession], pend: &VecDeque<NcJob>| {
+        health.update(eng.free_kv_tokens(), act.len(), pend.len(), 0, 0);
+    };
 
     loop {
+        sync_health(&engine, &active, &pending);
         // 1. Receive commands (block if idle, non-blocking drain otherwise)
         if active.is_empty() && pending.is_empty() {
             match rx.recv() {
-                Ok(cmd) => handle_cmd(cmd, &mut engine, &mut active, &mut pending, mtp_k),
+                Ok(cmd) => handle_cmd(cmd, &mut engine, &mut active, &mut pending),
                 Err(_) => break,
             }
         }
         while let Ok(cmd) = rx.try_recv() {
-            handle_cmd(cmd, &mut engine, &mut active, &mut pending, mtp_k);
+            handle_cmd(cmd, &mut engine, &mut active, &mut pending);
         }
+        sync_health(&engine, &active, &pending);
 
         // 2. Admit pending jobs up to max_sessions while KV pool has room
         while active.len() < engine.max_sessions() {
@@ -698,7 +729,6 @@ fn handle_cmd(
     engine: &mut NemoChonkEngine,
     active: &mut Vec<ActiveSession>,
     pending: &mut VecDeque<NcJob>,
-    mtp_k: usize,
 ) {
     match cmd {
         NcCmd::Submit(job) => pending.push_back(job),
@@ -708,17 +738,6 @@ fn handle_cmd(
                 let sess = active.remove(pos);
                 let _ = engine.free_session(sess.slot);
             }
-        }
-        NcCmd::Health(reply) => {
-            let _ = reply.send(HealthInfo {
-                max_sessions: engine.max_sessions(),
-                active_sessions: active.len(),
-                pending_sessions: pending.len(),
-                kv_tokens: engine.kv_pool.total_tokens,
-                free_kv_tokens: engine.free_kv_tokens(),
-                vision: engine.has_vision(),
-                mtp_k,
-            });
         }
     }
 }
@@ -739,6 +758,7 @@ struct NcServerCtx {
     patch_size: usize,
     merge_size: usize,
     api_keys: Vec<String>,
+    health: Arc<HealthMetrics>,
 }
 
 fn now_unix() -> u64 {
@@ -830,29 +850,24 @@ fn handle_connection(mut stream: TcpStream, ctx: Arc<NcServerCtx>) {
 
     match (method.as_str(), path) {
         ("GET", "/health" | "") => {
-            let (htx, hrx) = mpsc::channel();
-            if ctx.tx.send(NcCmd::Health(htx)).is_ok() {
-                if let Ok(info) = hrx.recv() {
-                    write_json(
-                        &mut stream,
-                        200,
-                        &json!({
-                            "status": "ok",
-                            "model": ctx.model_name,
-                            "max_seq": ctx.max_seq,
-                            "kv_tokens": info.kv_tokens,
-                            "free_kv_tokens": info.free_kv_tokens,
-                            "max_sessions": info.max_sessions,
-                            "active_sessions": info.active_sessions,
-                            "pending_sessions": info.pending_sessions,
-                            "vision": info.vision,
-                            "mtp": info.mtp_k,
-                        }),
-                    );
-                    return;
-                }
-            }
-            write_json(&mut stream, 503, &json!({"status": "unavailable"}));
+            write_json(
+                &mut stream,
+                200,
+                &json!({
+                    "status": "ok",
+                    "model": ctx.model_name,
+                    "max_seq": ctx.max_seq,
+                    "kv_tokens": ctx.health.kv_tokens.load(Ordering::Relaxed),
+                    "free_kv_tokens": ctx.health.free_kv_tokens.load(Ordering::Relaxed),
+                    "max_sessions": ctx.health.max_sessions.load(Ordering::Relaxed),
+                    "active_sessions": ctx.health.active_sessions.load(Ordering::Relaxed),
+                    "pending_sessions": ctx.health.pending_sessions.load(Ordering::Relaxed),
+                    "cached_prefixes": ctx.health.cached_prefixes.load(Ordering::Relaxed),
+                    "cached_prefix_tokens": ctx.health.cached_prefix_tokens.load(Ordering::Relaxed),
+                    "vision": ctx.health.vision,
+                    "mtp": ctx.health.mtp_k,
+                }),
+            );
         }
         ("GET", "/v1/models") => {
             write_json(
@@ -1698,11 +1713,18 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
         }
     }
 
+    let health = Arc::new(HealthMetrics::new(
+        engine.kv_pool.total_tokens,
+        engine.max_sessions(),
+        engine.has_vision(),
+        active_mtp,
+    ));
     let (tx, rx) = mpsc::channel::<NcCmd>();
     let tok_for_sched = Arc::clone(&tokenizer);
+    let health_for_sched = Arc::clone(&health);
     std::thread::Builder::new()
         .name("nemochonk-sched".into())
-        .spawn(move || run_scheduler(engine, tok_for_sched, rx, active_mtp))?;
+        .spawn(move || run_scheduler(engine, tok_for_sched, rx, active_mtp, health_for_sched))?;
 
     let ctx = Arc::new(NcServerCtx {
         model_name: model_name.clone(),
@@ -1716,12 +1738,13 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
         patch_size,
         merge_size,
         api_keys,
+        health,
     });
 
     let bind_addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&bind_addr)?;
     eprintln!(
-        "[nemochonk] OpenAI HTTP server listening on http://{bind_addr} (model={model_name}, max_seq={max_seq}, kv_tokens={kv_tokens}, max_sessions={max_sessions}, vision={has_vision}, mtp={active_mtp})"
+        "[nemochonk] serving OpenAI HTTP on http://{bind_addr} (model={model_name}, max_seq={max_seq}, kv_tokens={kv_tokens}, max_sessions={max_sessions}, vision={has_vision}, mtp={active_mtp})"
     );
 
     for incoming in listener.incoming() {

@@ -420,7 +420,7 @@ fi
 # TIDELM_GLM_HOT_TRACE: GLM, rank 0 appends every decode pass's routing table and async hot reads to
 # this path (in a mounted directory), for tools/glm_hot_sim.py
 for v in TIDELM_MEM_LOG_MB TIDELM_GRAPH_CACHE TIDELM_STEP_SPLIT TIDELM_GLM_WIDE_DECODE_FROM TIDELM_GLM_ROUND_LOG TIDELM_PDL \
-         TIDELM_L2_PREFETCH TIDELM_GLM_EVICT_FIRST TIDELM_GLM_MLA_HALF TIDELM_GLM_INDEX_SIDE TIDELM_GLM_FAT TIDELM_GLM_HOT_TRACE TIDELM_GLM_VERIFY_PLAN TIDELM_GLM_ACT_PLAN TIDELM_GLM_PREFILL_CHECK TIDELM_GLM_HOT_ORACLE TIDELM_FLASH_HC_FUSED TIDELM_FLASH_PF TIDELM_FLASH_PF_O TIDELM_FLASH_PF_SH TIDELM_GLM_STAGE_LOG TIDELM_GLM_MTP_FAT EXL3_ROT4 TIDELM_KDA3 TIDELM_FP8_GU TIDELM_MLA_LOOP TIDELM_HC_FUSE EXL3_ROTW TIDELM_SKINNY_TALL TIDELM_GEMM_TUNE TIDELM_GEMM_TUNE_LOG TIDELM_TIGHT_GRID TIDELM_MLA_FP8K TIDELM_EXPERT_SKIP_DECODE TIDELM_EXPERT_SKIP_PREFILL TIDELM_FAT_ROT TIDELM_KDA_CHUNK TIDELM_INT8_DENSE TIDELM_INT8_DENSE_MIN TIDELM_ADAPT_ASYNC_TTFT TIDELM_ADAPT_LOG TIDELM_GLM_DOORBELL TIDELM_DS_HEAD_FP8 TIDELM_DS_HC_FUSED; do [[ -n "${!v:-}" ]] && envs+=("$v=${!v}"); done
+         TIDELM_L2_PREFETCH TIDELM_GLM_EVICT_FIRST TIDELM_GLM_MLA_HALF TIDELM_GLM_INDEX_SIDE TIDELM_GLM_FAT TIDELM_GLM_HOT_TRACE TIDELM_GLM_VERIFY_PLAN TIDELM_GLM_ACT_PLAN TIDELM_GLM_PREFILL_CHECK TIDELM_GLM_HOT_ORACLE TIDELM_FLASH_HC_FUSED TIDELM_FLASH_PF TIDELM_FLASH_PF_O TIDELM_FLASH_PF_SH TIDELM_GLM_STAGE_LOG TIDELM_GLM_MTP_FAT EXL3_ROT4 TIDELM_KDA3 TIDELM_FP8_GU TIDELM_MLA_LOOP TIDELM_HC_FUSE EXL3_ROTW TIDELM_SKINNY_TALL TIDELM_GEMM_TUNE TIDELM_GEMM_TUNE_LOG TIDELM_TIGHT_GRID TIDELM_MLA_FP8K TIDELM_EXPERT_SKIP_DECODE TIDELM_EXPERT_SKIP_PREFILL TIDELM_FAT_ROT TIDELM_KDA_CHUNK TIDELM_INT8_DENSE TIDELM_INT8_DENSE_MIN TIDELM_ADAPT_ASYNC_TTFT TIDELM_ADAPT_LOG TIDELM_GLM_DOORBELL TIDELM_DS_HEAD_FP8 TIDELM_DS_HC_FUSED TIDELM_PREFIX_CACHE_MAX_ENTRIES; do [[ -n "${!v:-}" ]] && envs+=("$v=${!v}"); done
 for e in "${envs[@]}"; do envf+=(-e "$e"); done
 vols=() seen=" "
 for p in "${rw[@]}"; do [[ $seen == *" $p "* ]] && continue; seen+="$p "; vols+=(-v "$p:$p"); done
@@ -475,9 +475,13 @@ if [[ "${RUST_ARGS:-}" == *--bench* ]]; then
     exit 0
 fi
 running() { [[ $(docker inspect -f '{{.State.Running}}' tidelm-rank0 2>/dev/null) == true ]]; }
+ready=0
 for _ in $(seq 600); do
     log=$(docker logs tidelm-rank0 2>&1)
-    grep -q "serving" <<< "$log" && break
+    if grep -qE "serving|listening on http://" <<< "$log" || curl -fsS --max-time 2 "http://127.0.0.1:${PORT:-8000}/health" > /dev/null 2>&1; then
+        ready=1
+        break
+    fi
     if grep -qiE "error|panicked|GUARD" <<< "$log" || ! running; then
         tail -20 <<< "$log" >&2
         [[ -n "${PEER:-}" ]] && ssh "$PEER" 'docker logs --tail 10 tidelm-rank1 2>&1' | sed 's/^/rank 1: /' >&2
@@ -485,6 +489,6 @@ for _ in $(seq 600); do
     fi
     sleep 1
 done
-grep -q "serving" <<< "$log" || err "the Rust server is still not up after 600 s (docker logs tidelm-rank0)"
-grep -E "engine up" <<< "$log"
+[[ $ready == 1 ]] || err "the Rust server is still not up after 600 s (docker logs tidelm-rank0)"
+grep -E "engine up|serving|listening on http://" <<< "$log" || true
 echo "--- logs: scripts/tide.sh logs -f${PEER:+   (--rank 1 for the worker)}"

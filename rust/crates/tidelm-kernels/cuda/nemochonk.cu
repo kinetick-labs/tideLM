@@ -3225,3 +3225,52 @@ extern "C" int nc_sample_topp_f32_batched(
         static_cast<int32_t*>(out_ids));
     NC_RET;
 }
+
+
+// DFlash2 block_readout tap capture: reduces Wide Residual R [M, S, H] into out_taps [M, num_taps, H] at slot tap_slot.
+// mode 0 = "block_readout" (exact sigmoid(read_logit[s]) weighted sum, without final RMSNorm)
+// mode 1 = "mean" (1/S mean across streams)
+// mode 2 = "stream0" (stream 0 copy)
+__global__ void __launch_bounds__(256) nc_wide_readout_tap_kernel(
+    const __nv_bfloat16* __restrict__ R,
+    const __nv_bfloat16* __restrict__ read_logit,
+    __nv_bfloat16* __restrict__ out_taps,
+    int M, int S, int H, int num_taps, int tap_slot, int mode
+) {
+    __shared__ float sh_fac[8];
+    if (threadIdx.x < S) {
+        if (mode == 0) {
+            sh_fac[threadIdx.x] = b2f(f2b(nc_sigmoid(b2f(read_logit[threadIdx.x]))));
+        } else if (mode == 1) {
+            sh_fac[threadIdx.x] = 1.0f / (float)S;
+        } else {
+            sh_fac[threadIdx.x] = (threadIdx.x == 0) ? 1.0f : 0.0f;
+        }
+    }
+    __syncthreads();
+
+    const int m = (int)blockIdx.x;
+    const int h = (int)blockIdx.y * 256 + (int)threadIdx.x;
+    if (m >= M || h >= H) return;
+    float acc = 0.0f;
+    for (int s = 0; s < S; ++s) {
+        acc += sh_fac[s] * b2f(R[((int64_t)m * S + s) * H + h]);
+    }
+    out_taps[((int64_t)m * num_taps + tap_slot) * H + h] = f2b(acc);
+}
+
+extern "C" int nc_wide_readout_tap_bf16(
+    void* stream,
+    const void* R,
+    const void* read_logit,
+    void* out_taps,
+    int M, int S, int H, int num_taps, int tap_slot, int mode
+) {
+    if (M <= 0 || H <= 0) return 0;
+    nc_launch(nc_wide_readout_tap_kernel, dim3((unsigned)M, (unsigned)((H + 255) / 256)), dim3(256), 0, NC_ST,
+        static_cast<const __nv_bfloat16*>(R),
+        static_cast<const __nv_bfloat16*>(read_logit),
+        static_cast<__nv_bfloat16*>(out_taps),
+        M, S, H, num_taps, tap_slot, mode);
+    NC_RET;
+}

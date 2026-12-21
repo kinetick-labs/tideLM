@@ -587,3 +587,635 @@ extern "C" int glm_df_launch_select(cudaStream_t st, const void* pred, const voi
                                                 (const int*)rsel, (int*)out, rank);
     return df_check();
 }
+
+
+// ============================================================================
+// Generic DFlash2 kernels (config-driven D, QH, KVH, HD, K, group_size, top_k,
+// sliding-window ring + full-attention linear KV, optional NoPE layers, and
+// single-launch CandidateSelector walk with greedy + stochastic proposal).
+// ============================================================================
+
+namespace df2 {
+
+__device__ __forceinline__ float bf(__nv_bfloat16 x) { return __bfloat162float(x); }
+__device__ __forceinline__ __nv_bfloat16 tobf(float x) { return __float2bfloat16_rn(x); }
+
+__device__ __forceinline__ void norm_maybe_rope_128(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* w,
+    float eps,
+    long long pos,
+    float theta,
+    int use_rope,
+    __nv_bfloat16* out,
+    float* red
+) {
+    const int d = threadIdx.x;  // 0..63
+    const float a = bf(x[d]), b = bf(x[d + 64]);
+    float s = a * a + b * b;
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if ((d & 31) == 0) red[d >> 5] = s;
+    __syncthreads();
+    const float rinv = rsqrtf((red[0] + red[1]) / 128.0f + eps);
+    __syncthreads();
+    const float na = bf(tobf(bf(w[d]) * bf(tobf(a * rinv))));
+    const float nb = bf(tobf(bf(w[d + 64]) * bf(tobf(b * rinv))));
+    if (use_rope) {
+        const float inv = powf(theta, -(float)(2 * d) / 128.0f);
+        const float ang = (float)pos * inv;
+        const float c = cosf(ang), sn = sinf(ang);
+        out[d] = tobf(na * c - nb * sn);
+        out[d + 64] = tobf(nb * c + na * sn);
+    } else {
+        out[d] = tobf(na);
+        out[d + 64] = tobf(nb);
+    }
+}
+
+__global__ void __launch_bounds__(256) rmsnorm_k(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* __restrict__ out,
+    int D,
+    float eps
+) {
+    __shared__ float red[8];
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const __nv_bfloat16* xr = x + (long long)r * D;
+    __nv_bfloat16* orow = out + (long long)r * D;
+    float s = 0.0f;
+    for (int d = tid; d < D; d += 256) {
+        float v = bf(xr[d]);
+        s += v * v;
+    }
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if ((tid & 31) == 0) red[tid >> 5] = s;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int i = 0; i < 8; ++i) tot += red[i];
+        red[0] = rsqrtf(tot / (float)D + eps);
+    }
+    __syncthreads();
+    const float rinv = red[0];
+    for (int d = tid; d < D; d += 256) {
+        orow[d] = tobf(bf(w[d]) * bf(tobf(bf(xr[d]) * rinv)));
+    }
+}
+
+__global__ void __launch_bounds__(64) block_qkv_k(
+    const __nv_bfloat16* __restrict__ q_in,
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    const __nv_bfloat16* __restrict__ qn,
+    const __nv_bfloat16* __restrict__ kn,
+    long long pos_start,
+    int QH,
+    int KVH,
+    float eps,
+    float theta,
+    int use_rope,
+    __nv_bfloat16* __restrict__ q_out,
+    __nv_bfloat16* __restrict__ kb_out,
+    __nv_bfloat16* __restrict__ vb_out
+) {
+    __shared__ float red[2];
+    const int r = blockIdx.x;
+    const int h = blockIdx.y;
+    const long long pos = pos_start + r;
+    const int kvw = KVH * 128;
+    if (h < QH) {
+        const __nv_bfloat16* src = q_in + (long long)r * (QH * 128) + h * 128;
+        __nv_bfloat16* dst = q_out + (long long)r * (QH * 128) + h * 128;
+        norm_maybe_rope_128(src, qn, eps, pos, theta, use_rope, dst, red);
+    } else {
+        const int kh = h - QH;
+        const __nv_bfloat16* ksrc = k_in + (long long)r * kvw + kh * 128;
+        __nv_bfloat16* kdst = kb_out + (long long)r * kvw + kh * 128;
+        norm_maybe_rope_128(ksrc, kn, eps, pos, theta, use_rope, kdst, red);
+        const __nv_bfloat16* vsrc = v_in + (long long)r * kvw + kh * 128;
+        __nv_bfloat16* vdst = vb_out + (long long)r * kvw + kh * 128;
+        vdst[threadIdx.x] = vsrc[threadIdx.x];
+        vdst[threadIdx.x + 64] = vsrc[threadIdx.x + 64];
+    }
+}
+
+__global__ void __launch_bounds__(64) ctx_kv_write_k(
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    const __nv_bfloat16* __restrict__ kn,
+    long long pos_start,
+    int KVH,
+    float eps,
+    float theta,
+    int use_rope,
+    long long kv_cap,
+    int is_ring,
+    __nv_bfloat16* __restrict__ k_cache,
+    __nv_bfloat16* __restrict__ v_cache
+) {
+    __shared__ float red[2];
+    const int r = blockIdx.x;
+    const int kh = blockIdx.y;
+    const long long pos = pos_start + r;
+    const long long slot = is_ring ? (pos % kv_cap) : pos;
+    if (!is_ring && slot >= kv_cap) return;
+    const int kvw = KVH * 128;
+    const __nv_bfloat16* ksrc = k_in + (long long)r * kvw + kh * 128;
+    __nv_bfloat16* kdst = k_cache + slot * kvw + kh * 128;
+    norm_maybe_rope_128(ksrc, kn, eps, pos, theta, use_rope, kdst, red);
+    const __nv_bfloat16* vsrc = v_in + (long long)r * kvw + kh * 128;
+    __nv_bfloat16* vdst = v_cache + slot * kvw + kh * 128;
+    vdst[threadIdx.x] = vsrc[threadIdx.x];
+    vdst[threadIdx.x + 64] = vsrc[threadIdx.x + 64];
+}
+
+__global__ void __launch_bounds__(256) dyn_conv_k(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ dyn_w,
+    const __nv_bfloat16* __restrict__ base_kernel,
+    const __nv_bfloat16* __restrict__ residual_in,
+    __nv_bfloat16* __restrict__ out,
+    int D,
+    int block_len,
+    int K,
+    int group_size,
+    int which,
+    int add_residual
+) {
+    const int r = blockIdx.x;
+    const int c = blockIdx.y * 256 + threadIdx.x;
+    if (c >= D) return;
+    const int t = r % block_len;
+    const int G = D / group_size;
+    const int g = c / group_size;
+    const __nv_bfloat16* dyn_row = dyn_w + ((long long)r * 2 + which) * ((long long)K * G);
+    const __nv_bfloat16* base_w = base_kernel + (long long)which * ((long long)K * D);
+    float acc = 0.0f;
+    const int max_o = (t < K - 1) ? t : (K - 1);
+    for (int o = 0; o <= max_o; ++o) {
+        const float w = bf(base_w[(long long)o * D + c]) + bf(dyn_row[(long long)o * G + g]);
+        acc += w * bf(x[(long long)(r - o) * D + c]);
+    }
+    const long long idx = (long long)r * D + c;
+    if (add_residual) {
+        out[idx] = tobf(bf(residual_in[idx]) + bf(tobf(acc)));
+    } else {
+        out[idx] = tobf(acc);
+    }
+}
+
+__global__ void __launch_bounds__(256) swiglu_sep_k(
+    const __nv_bfloat16* __restrict__ gate,
+    const __nv_bfloat16* __restrict__ up,
+    __nv_bfloat16* __restrict__ out,
+    int inter
+) {
+    const int r = blockIdx.x;
+    const int c = blockIdx.y * 256 + threadIdx.x;
+    if (c >= inter) return;
+    const long long idx = (long long)r * inter + c;
+    const float g = bf(gate[idx]);
+    const float s = bf(tobf(g / (1.0f + expf(-g))));
+    out[idx] = tobf(s * bf(up[idx]));
+}
+
+// 4 warps (128 threads) per (q_idx, q_head), HD = 128 (each lane owns 4 dims: lane, lane+32, lane+64, lane+96).
+__global__ void __launch_bounds__(128) attn_k(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ kb,
+    const __nv_bfloat16* __restrict__ vb,
+    const __nv_bfloat16* __restrict__ k_cache,
+    const __nv_bfloat16* __restrict__ v_cache,
+    long long ctx_len,
+    long long kv_cap,
+    int is_ring,
+    int sliding_window,
+    int is_causal,
+    int block_len,
+    int QH,
+    int KVH,
+    float scale,
+    __nv_bfloat16* __restrict__ out
+) {
+    const int q_idx = blockIdx.x;
+    const int qh = blockIdx.y;
+    const int kvh = qh / (QH / KVH);
+    const int kvw = KVH * 128;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+
+    const __nv_bfloat16* qrow = q + (long long)q_idx * (QH * 128) + qh * 128;
+    const float q0 = bf(qrow[lane]);
+    const float q1 = bf(qrow[lane + 32]);
+    const float q2 = bf(qrow[lane + 64]);
+    const float q3 = bf(qrow[lane + 96]);
+
+    float m = -1e30f;
+    float l = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    const long long query_pos = ctx_len + q_idx;
+    long long p_lo = 0;
+    if (sliding_window > 0) {
+        const long long w_lo = query_pos - (long long)sliding_window + 1;
+        if (w_lo > 0) p_lo = w_lo;
+    }
+    if (is_ring && ctx_len - kv_cap > p_lo) {
+        p_lo = ctx_len - kv_cap;
+    }
+    const long long p_hi = is_ring ? ctx_len : ((ctx_len < kv_cap) ? ctx_len : kv_cap);
+
+    for (long long p = p_lo + warp; p < p_hi; p += 4) {
+        const long long slot = is_ring ? (p % kv_cap) : p;
+        const __nv_bfloat16* kr = k_cache + slot * kvw + kvh * 128;
+        const __nv_bfloat16* vr = v_cache + slot * kvw + kvh * 128;
+        float dot = q0 * bf(kr[lane]) + q1 * bf(kr[lane + 32]) + q2 * bf(kr[lane + 64]) + q3 * bf(kr[lane + 96]);
+        for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+        dot *= scale;
+        const float mn = fmaxf(m, dot);
+        const float ea = expf(m - mn);
+        const float eb = expf(dot - mn);
+        l = l * ea + eb;
+        a0 = a0 * ea + eb * bf(vr[lane]);
+        a1 = a1 * ea + eb * bf(vr[lane + 32]);
+        a2 = a2 * ea + eb * bf(vr[lane + 64]);
+        a3 = a3 * ea + eb * bf(vr[lane + 96]);
+        m = mn;
+    }
+
+    const int b_hi = is_causal ? (q_idx + 1) : block_len;
+    for (int b = warp; b < b_hi; b += 4) {
+        const __nv_bfloat16* kr = kb + (long long)b * kvw + kvh * 128;
+        const __nv_bfloat16* vr = vb + (long long)b * kvw + kvh * 128;
+        float dot = q0 * bf(kr[lane]) + q1 * bf(kr[lane + 32]) + q2 * bf(kr[lane + 64]) + q3 * bf(kr[lane + 96]);
+        for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+        dot *= scale;
+        const float mn = fmaxf(m, dot);
+        const float ea = expf(m - mn);
+        const float eb = expf(dot - mn);
+        l = l * ea + eb;
+        a0 = a0 * ea + eb * bf(vr[lane]);
+        a1 = a1 * ea + eb * bf(vr[lane + 32]);
+        a2 = a2 * ea + eb * bf(vr[lane + 64]);
+        a3 = a3 * ea + eb * bf(vr[lane + 96]);
+        m = mn;
+    }
+
+    __shared__ float sm[4];
+    __shared__ float sl[4];
+    __shared__ float sa[4][128];
+    if (lane == 0) {
+        sm[warp] = m;
+        sl[warp] = l;
+    }
+    sa[warp][lane] = a0;
+    sa[warp][lane + 32] = a1;
+    sa[warp][lane + 64] = a2;
+    sa[warp][lane + 96] = a3;
+    __syncthreads();
+
+    const int d = threadIdx.x;  // 0..127
+    float gm = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
+    float gl = 0.0f;
+    float ga = 0.0f;
+    for (int w = 0; w < 4; ++w) {
+        if (sl[w] > 0.0f) {
+            const float ew = expf(sm[w] - gm);
+            gl += sl[w] * ew;
+            ga += sa[w][d] * ew;
+        }
+    }
+    __nv_bfloat16* orow = out + (long long)q_idx * (QH * 128) + qh * 128;
+    orow[d] = tobf(gl > 0.0f ? (ga / gl) : 0.0f);
+}
+
+// Exact chunked top-K (K <= 32) over f32 logits [rows, vocab].
+__global__ void __launch_bounds__(256) topk_f32_part_k(
+    const float* __restrict__ logits,
+    int vocab,
+    int chunks,
+    int top_k,
+    float* __restrict__ part_vals,
+    int* __restrict__ part_ids
+) {
+    __shared__ float sw_v[8];
+    __shared__ int sw_i[8];
+    __shared__ int picked_ids[32];
+    const int r = blockIdx.x;
+    const int ch = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int chunk_sz = (vocab + chunks - 1) / chunks;
+    const int c0 = ch * chunk_sz;
+    const int c1 = (c0 + chunk_sz < vocab) ? (c0 + chunk_sz) : vocab;
+    const float* row = logits + (long long)r * vocab;
+
+    for (int k = 0; k < top_k; ++k) {
+        float best_v = -1e38f;
+        int best_i = vocab;
+        for (int c = c0 + tid; c < c1; c += 256) {
+            bool used = false;
+            for (int p = 0; p < k; ++p) {
+                if (picked_ids[p] == c) { used = true; break; }
+            }
+            if (!used) {
+                const float v = row[c];
+                if (v > best_v || (v == best_v && c < best_i)) {
+                    best_v = v;
+                    best_i = c;
+                }
+            }
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, best_v, o);
+            const int oi = __shfl_down_sync(0xffffffffu, best_i, o);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0) {
+            sw_v[warp] = best_v;
+            sw_i[warp] = best_i;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float bv = sw_v[0];
+            int bi = sw_i[0];
+            for (int w = 1; w < 8; ++w) {
+                if (sw_v[w] > bv || (sw_v[w] == bv && sw_i[w] < bi)) {
+                    bv = sw_v[w];
+                    bi = sw_i[w];
+                }
+            }
+            picked_ids[k] = bi;
+            const long long out_off = ((long long)r * chunks + ch) * top_k + k;
+            part_vals[out_off] = bv;
+            part_ids[out_off] = bi;
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void __launch_bounds__(256) topk_f32_merge_k(
+    const float* __restrict__ part_vals,
+    const int* __restrict__ part_ids,
+    int total_cands,
+    int top_k,
+    float* __restrict__ out_vals,
+    int* __restrict__ out_ids
+) {
+    __shared__ float sw_v[8];
+    __shared__ int sw_i[8];
+    __shared__ int sw_p[8];
+    __shared__ int picked_pos[32];
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const float* pv = part_vals + (long long)r * total_cands;
+    const int* pi = part_ids + (long long)r * total_cands;
+
+    for (int k = 0; k < top_k; ++k) {
+        float best_v = -1e38f;
+        int best_i = 0x7fffffff;
+        int best_pos = -1;
+        for (int idx = tid; idx < total_cands; idx += 256) {
+            bool used = false;
+            for (int p = 0; p < k; ++p) {
+                if (picked_pos[p] == idx) { used = true; break; }
+            }
+            if (!used) {
+                const float v = pv[idx];
+                const int id = pi[idx];
+                if (v > best_v || (v == best_v && id < best_i)) {
+                    best_v = v;
+                    best_i = id;
+                    best_pos = idx;
+                }
+            }
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, best_v, o);
+            const int oi = __shfl_down_sync(0xffffffffu, best_i, o);
+            const int op = __shfl_down_sync(0xffffffffu, best_pos, o);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+                best_pos = op;
+            }
+        }
+        if (lane == 0) {
+            sw_v[warp] = best_v;
+            sw_i[warp] = best_i;
+            sw_p[warp] = best_pos;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float bv = sw_v[0];
+            int bi = sw_i[0];
+            int bp = sw_p[0];
+            for (int w = 1; w < 8; ++w) {
+                if (sw_v[w] > bv || (sw_v[w] == bv && sw_i[w] < bi)) {
+                    bv = sw_v[w];
+                    bi = sw_i[w];
+                    bp = sw_p[w];
+                }
+            }
+            picked_pos[k] = bp;
+            out_vals[(long long)r * top_k + k] = bv;
+            out_ids[(long long)r * top_k + k] = bi;
+        }
+        __syncthreads();
+    }
+}
+
+// Single-launch sequential CandidateSelector walk over all steps (= block_size - 1) draft positions.
+__global__ void __launch_bounds__(256) selector_walk_k(
+    const __nv_bfloat16* __restrict__ pred_cb,
+    const __nv_bfloat16* __restrict__ succ_cb,
+    const __nv_bfloat16* __restrict__ sel_z,
+    const float* __restrict__ cand_vals,
+    const int* __restrict__ cand_ids,
+    int anchor_token,
+    int steps,
+    int top_k,
+    int rank,
+    float temperature,
+    unsigned long long seed,
+    int* __restrict__ out_tokens,
+    float* __restrict__ out_probs
+) {
+    __shared__ float pg[512];
+    __shared__ float scores[64];
+    __shared__ int cur_pred;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    if (tid == 0) cur_pred = anchor_token;
+    __syncthreads();
+
+    unsigned long long rng = seed ? seed : 0x9e3779b97f4a7c15ULL;
+
+    for (int pos = 0; pos < steps; ++pos) {
+        const int p = cur_pred;
+        const __nv_bfloat16* pr = pred_cb + (long long)p * rank;
+        const __nv_bfloat16* zr = sel_z + (long long)pos * rank;
+        for (int r = tid; r < rank; r += 256) {
+            pg[r] = bf(pr[r]) * bf(zr[r]);
+        }
+        __syncthreads();
+
+        for (int k = warp; k < top_k; k += 8) {
+            const int cid = cand_ids[(long long)pos * top_k + k];
+            const __nv_bfloat16* sr = succ_cb + (long long)cid * rank;
+            float dot = 0.0f;
+            for (int r = lane; r < rank; r += 32) {
+                dot += pg[r] * bf(sr[r]);
+            }
+            for (int o = 16; o > 0; o >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, o);
+            if (lane == 0) {
+                scores[k] = cand_vals[(long long)pos * top_k + k] + dot;
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            int pick_k = 0;
+            if (temperature <= 0.0f) {
+                float best_s = scores[0];
+                for (int k = 1; k < top_k; ++k) {
+                    if (scores[k] > best_s) {
+                        best_s = scores[k];
+                        pick_k = k;
+                    }
+                }
+            } else {
+                float max_s = scores[0];
+                for (int k = 1; k < top_k; ++k) {
+                    if (scores[k] > max_s) max_s = scores[k];
+                }
+                const float inv_t = 1.0f / fmaxf(temperature, 1e-5f);
+                float sum_p = 0.0f;
+                for (int k = 0; k < top_k; ++k) {
+                    scores[k] = expf((scores[k] - max_s) * inv_t);
+                    sum_p += scores[k];
+                }
+                const float inv_sum = (sum_p > 0.0f) ? (1.0f / sum_p) : (1.0f / (float)top_k);
+                for (int k = 0; k < top_k; ++k) {
+                    scores[k] *= inv_sum;
+                    if (out_probs != nullptr) {
+                        out_probs[(long long)pos * top_k + k] = scores[k];
+                    }
+                }
+                rng ^= rng >> 12;
+                rng ^= rng << 25;
+                rng ^= rng >> 27;
+                const unsigned long long rv = rng * 0x2545F4914F6CDD1DULL;
+                const float u = (float)(rv >> 40) * (1.0f / 16777216.0f);
+                float cdf = 0.0f;
+                pick_k = top_k - 1;
+                for (int k = 0; k < top_k; ++k) {
+                    cdf += scores[k];
+                    if (u < cdf) {
+                        pick_k = k;
+                        break;
+                    }
+                }
+            }
+            cur_pred = cand_ids[(long long)pos * top_k + pick_k];
+            out_tokens[pos] = cur_pred;
+        }
+        __syncthreads();
+    }
+}
+
+}  // namespace df2
+
+extern "C" int df2_launch_rmsnorm(cudaStream_t st, const void* x, const void* w, void* out, int rows, int D, float eps) {
+    if (rows <= 0) return 0;
+    df2::rmsnorm_k<<<dim3((unsigned)rows), 256, 0, st>>>(
+        (const __nv_bfloat16*)x, (const __nv_bfloat16*)w, (__nv_bfloat16*)out, D, eps);
+    return df_check();
+}
+
+extern "C" int df2_launch_block_qkv(cudaStream_t st, const void* q_in, const void* k_in, const void* v_in,
+                                    const void* qn, const void* kn, long long pos_start, int rows, int QH, int KVH,
+                                    float eps, float theta, int use_rope, void* q_out, void* kb_out, void* vb_out) {
+    if (rows <= 0) return 0;
+    df2::block_qkv_k<<<dim3((unsigned)rows, (unsigned)(QH + KVH)), 64, 0, st>>>(
+        (const __nv_bfloat16*)q_in, (const __nv_bfloat16*)k_in, (const __nv_bfloat16*)v_in,
+        (const __nv_bfloat16*)qn, (const __nv_bfloat16*)kn, pos_start, QH, KVH, eps, theta, use_rope,
+        (__nv_bfloat16*)q_out, (__nv_bfloat16*)kb_out, (__nv_bfloat16*)vb_out);
+    return df_check();
+}
+
+extern "C" int df2_launch_ctx_kv_write(cudaStream_t st, const void* k_in, const void* v_in, const void* kn,
+                                       long long pos_start, int rows, int KVH, float eps, float theta, int use_rope,
+                                       long long kv_cap, int is_ring, void* k_cache, void* v_cache) {
+    if (rows <= 0) return 0;
+    df2::ctx_kv_write_k<<<dim3((unsigned)rows, (unsigned)KVH), 64, 0, st>>>(
+        (const __nv_bfloat16*)k_in, (const __nv_bfloat16*)v_in, (const __nv_bfloat16*)kn,
+        pos_start, KVH, eps, theta, use_rope, kv_cap, is_ring,
+        (__nv_bfloat16*)k_cache, (__nv_bfloat16*)v_cache);
+    return df_check();
+}
+
+extern "C" int df2_launch_dyn_conv(cudaStream_t st, const void* x, const void* dyn_w, const void* base_kernel,
+                                   const void* residual_in, void* out, int rows, int D, int block_len, int K,
+                                   int group_size, int which, int add_residual) {
+    if (rows <= 0) return 0;
+    df2::dyn_conv_k<<<dim3((unsigned)rows, (unsigned)((D + 255) / 256)), 256, 0, st>>>(
+        (const __nv_bfloat16*)x, (const __nv_bfloat16*)dyn_w, (const __nv_bfloat16*)base_kernel,
+        (const __nv_bfloat16*)residual_in, (__nv_bfloat16*)out, D, block_len, K, group_size, which, add_residual);
+    return df_check();
+}
+
+extern "C" int df2_launch_swiglu_sep(cudaStream_t st, const void* gate, const void* up, void* out, int rows, int inter) {
+    if (rows <= 0) return 0;
+    df2::swiglu_sep_k<<<dim3((unsigned)rows, (unsigned)((inter + 255) / 256)), 256, 0, st>>>(
+        (const __nv_bfloat16*)gate, (const __nv_bfloat16*)up, (__nv_bfloat16*)out, inter);
+    return df_check();
+}
+
+extern "C" int df2_launch_attn(cudaStream_t st, const void* q, const void* kb, const void* vb,
+                               const void* k_cache, const void* v_cache, long long ctx_len, long long kv_cap,
+                               int is_ring, int sliding_window, int is_causal, int block_len, int QH, int KVH,
+                               float scale, void* out) {
+    if (block_len <= 0) return 0;
+    df2::attn_k<<<dim3((unsigned)block_len, (unsigned)QH), 128, 0, st>>>(
+        (const __nv_bfloat16*)q, (const __nv_bfloat16*)kb, (const __nv_bfloat16*)vb,
+        (const __nv_bfloat16*)k_cache, (const __nv_bfloat16*)v_cache,
+        ctx_len, kv_cap, is_ring, sliding_window, is_causal, block_len, QH, KVH, scale, (__nv_bfloat16*)out);
+    return df_check();
+}
+
+extern "C" int df2_launch_topk_f32(cudaStream_t st, const void* logits_f32, int rows, int vocab, int chunks, int top_k,
+                                   void* part_vals, void* part_ids, void* out_vals, void* out_ids) {
+    if (rows <= 0) return 0;
+    df2::topk_f32_part_k<<<dim3((unsigned)rows, (unsigned)chunks), 256, 0, st>>>(
+        (const float*)logits_f32, vocab, chunks, top_k, (float*)part_vals, (int*)part_ids);
+    int rc = df_check();
+    if (rc != 0) return rc;
+    df2::topk_f32_merge_k<<<dim3((unsigned)rows), 256, 0, st>>>(
+        (const float*)part_vals, (const int*)part_ids, chunks * top_k, top_k, (float*)out_vals, (int*)out_ids);
+    return df_check();
+}
+
+extern "C" int df2_launch_selector_walk(cudaStream_t st, const void* pred_cb, const void* succ_cb, const void* sel_z,
+                                        const void* cand_vals, const void* cand_ids, int anchor_token, int steps,
+                                        int top_k, int rank, float temperature, unsigned long long seed,
+                                        void* out_tokens, void* out_probs) {
+    if (steps <= 0) return 0;
+    df2::selector_walk_k<<<dim3(1), 256, 0, st>>>(
+        (const __nv_bfloat16*)pred_cb, (const __nv_bfloat16*)succ_cb, (const __nv_bfloat16*)sel_z,
+        (const float*)cand_vals, (const int*)cand_ids, anchor_token, steps, top_k, rank,
+        temperature, seed, (int*)out_tokens, (float*)out_probs);
+    return df_check();
+}

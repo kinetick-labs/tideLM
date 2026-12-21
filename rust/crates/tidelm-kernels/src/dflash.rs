@@ -77,3 +77,46 @@ pub const GROUP: usize = 16;
 pub const CH: usize = 16;
 /// Tap slots: `target_layer_ids` in `config.json` (5 for this checkpoint).
 pub const TAPS: usize = 5;
+
+extern "C" {
+    pub fn df2_launch_rmsnorm(
+        stream: CudaStream, x: *const c_void, w: *const c_void, out: *mut c_void,
+        rows: c_int, d: c_int, eps: f32,
+    ) -> c_int;
+    pub fn df2_launch_block_qkv(
+        stream: CudaStream, q_in: *const c_void, k_in: *const c_void, v_in: *const c_void,
+        qn: *const c_void, kn: *const c_void, pos_start: i64, rows: c_int, qh: c_int, kvh: c_int,
+        eps: f32, theta: f32, use_rope: c_int, q_out: *mut c_void, kb_out: *mut c_void, vb_out: *mut c_void,
+    ) -> c_int;
+    pub fn df2_launch_ctx_kv_write(
+        stream: CudaStream, k_in: *const c_void, v_in: *const c_void, kn: *const c_void,
+        pos_start: i64, rows: c_int, kvh: c_int, eps: f32, theta: f32, use_rope: c_int,
+        kv_cap: i64, is_ring: c_int, k_cache: *mut c_void, v_cache: *mut c_void,
+    ) -> c_int;
+    pub fn df2_launch_dyn_conv(
+        stream: CudaStream, x: *const c_void, dyn_w: *const c_void, base_kernel: *const c_void,
+        residual_in: *const c_void, out: *mut c_void, rows: c_int, d: c_int, block_len: c_int,
+        k: c_int, group_size: c_int, which: c_int, add_residual: c_int,
+    ) -> c_int;
+    pub fn df2_launch_swiglu_sep(
+        stream: CudaStream, gate: *const c_void, up: *const c_void, out: *mut c_void,
+        rows: c_int, inter: c_int,
+    ) -> c_int;
+    pub fn df2_launch_attn(
+        stream: CudaStream, q: *const c_void, kb: *const c_void, vb: *const c_void,
+        k_cache: *const c_void, v_cache: *const c_void, ctx_len: i64, kv_cap: i64,
+        is_ring: c_int, sliding_window: c_int, is_causal: c_int, block_len: c_int,
+        qh: c_int, kvh: c_int, scale: f32, out: *mut c_void,
+    ) -> c_int;
+    pub fn df2_launch_topk_f32(
+        stream: CudaStream, logits_f32: *const c_void, rows: c_int, vocab: c_int, chunks: c_int,
+        top_k: c_int, part_vals: *mut c_void, part_ids: *mut c_void, out_vals: *mut c_void,
+        out_ids: *mut c_void,
+    ) -> c_int;
+    pub fn df2_launch_selector_walk(
+        stream: CudaStream, pred_cb: *const c_void, succ_cb: *const c_void, sel_z: *const c_void,
+        cand_vals: *const c_void, cand_ids: *const c_void, anchor_token: c_int, steps: c_int,
+        top_k: c_int, rank: c_int, temperature: f32, seed: u64, out_tokens: *mut c_void,
+        out_probs: *mut c_void,
+    ) -> c_int;
+}

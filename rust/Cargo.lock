@@ -1106,6 +1106,8 @@ version = "0.1.0"
 name = "tidelm-dflash"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "tidelm-cuda",
  "tidelm-kernels",
  "tidelm-model",
@@ -1183,6 +1185,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tidelm-cuda",
+ "tidelm-dflash",
  "tidelm-kernels",
  "tidelm-model",
 ]

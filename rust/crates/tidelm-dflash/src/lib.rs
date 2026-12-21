@@ -7,6 +7,10 @@
 
 //! The DFlash2 drafter's weights and buffers, loaded from `models/glm53-dflash2`.
 
+pub mod dflash2;
+
+#[cfg(feature = "cuda")]
+mod glm_dflash {
 /// Errors here are messages: the drafter's failures are a missing tensor, a shape that disagrees
 /// with the checkpoint, or a CUDA launcher's status, and none of them wants a taxonomy.
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -798,3 +802,7 @@ fn bf16(ck: &tidelm_model::Checkpoint, name: &str) -> Result<DeviceBuffer<u16>> 
     DeviceBuffer::from_slice(&v).map_err(|e| format!("{name}: {e}").into())
 }
 
+
+}
+#[cfg(feature = "cuda")]
+pub use glm_dflash::*;

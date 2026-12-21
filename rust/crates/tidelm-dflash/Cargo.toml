@@ -5,7 +5,13 @@ edition.workspace = true
 license.workspace = true
 description = "The DFlash2 drafter's driver: its weights, the block pass over dflash.cu, and the selector's walk. Sits below both the bench (tidelm-glm) and the serving loop (tidelm-engine)"
 
+[features]
+default = ["cuda"]
+cuda = ["dep:tidelm-cuda", "dep:tidelm-kernels"]
+
 [dependencies]
-tidelm-cuda = { path = "../tidelm-cuda" }
-tidelm-kernels = { path = "../tidelm-kernels" }
+tidelm-cuda = { path = "../tidelm-cuda", optional = true }
+tidelm-kernels = { path = "../tidelm-kernels", optional = true }
 tidelm-model = { path = "../tidelm-model" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

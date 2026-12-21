@@ -20,6 +20,7 @@ use tidelm_cuda::DeviceBuffer;
 use tidelm_image::pixtral::{prepare_pixtral, PixtralPrepared};
 use tidelm_nemochonk::config::{is_nemochonk_dir, load_config};
 use tidelm_nemochonk::forward::{configure_kernels, MtpStats, NemoChonkEngine, ProfileStats, VisionSpan};
+use tidelm_nemochonk::DFlashSampleParams;
 use tidelm_nemochonk::pack::PackLayout;
 use tidelm_nemochonk::vision::PixtralVisionWeights;
 use tidelm_nemochonk::weights::NemoChonkWeights;
@@ -45,6 +46,7 @@ struct SampleParams {
     temperature: f32,
     top_p: f32,
     top_k: usize,
+    min_p: f32,
     seed: u64,
 }
 
@@ -421,10 +423,11 @@ struct HealthMetrics {
     cached_prefix_tokens: AtomicUsize,
     vision: bool,
     mtp_k: usize,
+    dflash_block_size: usize,
 }
 
 impl HealthMetrics {
-    fn new(kv_tokens: usize, max_sessions: usize, vision: bool, mtp_k: usize) -> Self {
+    fn new(kv_tokens: usize, max_sessions: usize, vision: bool, mtp_k: usize, dflash_block_size: usize) -> Self {
         Self {
             kv_tokens: AtomicUsize::new(kv_tokens),
             free_kv_tokens: AtomicUsize::new(kv_tokens),
@@ -435,6 +438,7 @@ impl HealthMetrics {
             cached_prefix_tokens: AtomicUsize::new(0),
             vision,
             mtp_k,
+            dflash_block_size,
         }
     }
 
@@ -754,8 +758,47 @@ fn run_scheduler(
             continue;
         }
 
-        // 4. Decode step: solo MTP CUDA Graph when N==1 & greedy & MTP primed, else batched N-session decode
+        // 4. Decode step: solo DFlash2 (greedy & stochastic) or solo MTP CUDA Graph (greedy), else batched decode
         if active.len() == 1
+            && prefilling.is_none()
+            && engine.has_dflash()
+            && engine.session_dflash_ready(active[0].slot)
+        {
+            let rem = active[0].max_tokens.saturating_sub(active[0].generated);
+            let b = engine.dflash_block_size().min(rem.max(2));
+            let slot = active[0].slot;
+            let cur = active[0].last_token;
+            let sp = DFlashSampleParams {
+                temperature: active[0].sample.temperature,
+                top_p: active[0].sample.top_p,
+                top_k: active[0].sample.top_k,
+                min_p: active[0].sample.min_p,
+            };
+            let seed = active[0].rng.next_u64();
+            match engine.decode_session_dflash(slot, cur, b, &sp, seed) {
+                Ok((committed, _acc)) => {
+                    let mut done_reason: Option<&'static str> = None;
+                    for (tid, _val) in committed {
+                        let t = tid as u32;
+                        active[0].last_token = t;
+                        if let Some(r) = active[0].emit_and_check(t, &tokenizer) {
+                            done_reason = Some(r);
+                            break;
+                        }
+                    }
+                    if let Some(reason) = done_reason {
+                        let sess = active.remove(0);
+                        let _ = engine.free_session(sess.slot);
+                        sess.finish(reason);
+                    }
+                }
+                Err(e) => {
+                    let sess = active.remove(0);
+                    let _ = engine.free_session(sess.slot);
+                    let _ = sess.tx.send(NcEvent::Error(format!("decode_dflash failed: {e}")));
+                }
+            }
+        } else if active.len() == 1
             && prefilling.is_none()
             && mtp_k > 0
             && active[0].sample.is_greedy()
@@ -1029,6 +1072,7 @@ fn handle_connection(mut stream: TcpStream, ctx: Arc<NcServerCtx>) {
                     "cached_prefix_tokens": ctx.health.cached_prefix_tokens.load(Ordering::Relaxed),
                     "vision": ctx.health.vision,
                     "mtp": ctx.health.mtp_k,
+                    "dflash_block_size": ctx.health.dflash_block_size,
                 }),
             );
         }
@@ -1069,6 +1113,7 @@ fn parse_sample(req: &Value) -> SampleParams {
         temperature: req["temperature"].as_f64().unwrap_or(0.0) as f32,
         top_p: req["top_p"].as_f64().unwrap_or(1.0) as f32,
         top_k: req["top_k"].as_u64().unwrap_or(0) as usize,
+        min_p: req["min_p"].as_f64().unwrap_or(0.0) as f32,
         seed: req["seed"].as_u64().unwrap_or(42),
     }
 }
@@ -1704,11 +1749,45 @@ fn run_mtp_decode(
     Ok((gen, stats, ms))
 }
 
+fn run_dflash_decode(
+    engine: &mut NemoChonkEngine,
+    first_tok: usize,
+    first_logit: f32,
+    steps: usize,
+    block_size: usize,
+) -> tidelm_engine::Result<(Vec<(usize, f32)>, MtpStats, f64)> {
+    let mut gen = Vec::with_capacity(steps);
+    gen.push((first_tok, first_logit));
+    let mut cur = first_tok as u32;
+    let mut stats = MtpStats::default();
+    let sample = DFlashSampleParams::greedy();
+    let t_dec = Instant::now();
+    while gen.len() < steps {
+        let rem = steps - gen.len();
+        let b = block_size.min(rem + 1).max(2);
+        let (committed, acc) = engine.decode_session_dflash(0, cur, b, &sample, 42)?;
+        stats.rounds += 1;
+        stats.proposed += b - 1;
+        stats.accepted += acc;
+        for (tid, val) in committed {
+            if gen.len() >= steps {
+                break;
+            }
+            gen.push((tid, val));
+            cur = tid as u32;
+            stats.emitted += 1;
+        }
+    }
+    let ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+    Ok((gen, stats, ms))
+}
+
 pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
-    const VALUED: [&str; 21] = [
+    const VALUED: [&str; 23] = [
         "--model-dir", "--max-seq", "--kv-tokens", "--lanes", "--max-sessions", "--chunk",
         "--host", "--port", "--served-model-name", "--vision", "--vision-max-edge",
-        "--mtp", "--smoke-tokens", "--smoke-steps", "--pdl", "--evict-first", "--graph",
+        "--mtp", "--dflash-dir", "--dflash-block-size",
+        "--smoke-tokens", "--smoke-steps", "--pdl", "--evict-first", "--graph",
         "--profile", "--bench-prefill", "--default-max-tokens", "--api-key",
     ];
     let mut i = 1;
@@ -1743,7 +1822,19 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
     let chunk = num("--chunk", 1024)?;
     let vision_flag = num("--vision", if smoke_mode { 0 } else { 1 })?;
     let vision_max_edge = num("--vision-max-edge", 1540)?;
-    let mtp_k = num("--mtp", 3)?;
+    let dflash_dir = arg(args, "--dflash-dir").map(PathBuf::from);
+    let dflash_block_size = arg(args, "--dflash-block-size")
+        .map(|v| v.parse::<usize>())
+        .transpose()
+        .map_err(|e| format!("--dflash-block-size: {e}"))?;
+    let explicit_mtp = arg(args, "--mtp")
+        .map(|v| v.parse::<usize>())
+        .transpose()
+        .map_err(|e| format!("--mtp: {e}"))?;
+    if dflash_dir.is_some() && explicit_mtp.unwrap_or(0) > 0 {
+        return Err("--dflash-dir and --mtp > 0 cannot be combined; pass --mtp 0 or omit --mtp when using --dflash-dir".into());
+    }
+    let mtp_k = if dflash_dir.is_some() { 0 } else { explicit_mtp.unwrap_or(3) };
     let pdl = num("--pdl", 1)?;
     let evict_first = num("--evict-first", 1)?;
     let use_graph = num("--graph", 1)? != 0;
@@ -1781,6 +1872,9 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
 
     let mut engine = NemoChonkEngine::new_multi(cfg, weights, vision_weights, max_seq, kv_tokens, chunk, max_sessions)?;
     engine.use_cuda_graph = use_graph;
+    if let Some(ref df_dir) = dflash_dir {
+        engine.attach_dflash(df_dir, dflash_block_size)?;
+    }
     eprintln!(
         "[nemochonk] loaded weights + paged KV ({} pages / {} tokens) in {:.2}s",
         engine.kv_pool.num_pages,
@@ -1820,7 +1914,11 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
         };
         let pf_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
 
-        let (gen, dec_ms, mtp_stats) = if active_mtp > 0 && !profile {
+        let (gen, dec_ms, mtp_stats) = if engine.has_dflash() && !profile {
+            let b = engine.dflash_block_size();
+            let (g, st, ms) = run_dflash_decode(&mut engine, first_tok, first_logit, steps, b)?;
+            (g, ms, Some(st))
+        } else if active_mtp > 0 && !profile {
             let (g, st, ms) = run_mtp_decode(&mut engine, first_tok, first_logit, steps, active_mtp)?;
             (g, ms, Some(st))
         } else {
@@ -1849,8 +1947,13 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
             prompt.len(), pf_ms, prompt.len() as f64 / (pf_ms / 1000.0), dec_toks, dec_ms, dec_tps
         );
         if let Some(st) = mtp_stats {
+            let label = if engine.has_dflash() {
+                format!("DFlash2(B={})", engine.dflash_block_size())
+            } else {
+                format!("MTP(k={active_mtp})")
+            };
             eprintln!(
-                "[nemochonk] MTP(k={active_mtp}): rounds={}, proposed={}, accepted={} ({:.1}%), avg_tok/round={:.2}",
+                "[nemochonk] {label}: rounds={}, proposed={}, accepted={} ({:.1}%), avg_tok/round={:.2}",
                 st.rounds, st.proposed, st.accepted,
                 if st.proposed > 0 { 100.0 * st.accepted as f64 / st.proposed as f64 } else { 0.0 },
                 if st.rounds > 0 { st.emitted as f64 / st.rounds as f64 } else { 0.0 },
@@ -1881,6 +1984,7 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
         engine.max_sessions(),
         engine.has_vision(),
         active_mtp,
+        engine.dflash_block_size(),
     ));
     let (tx, rx) = mpsc::channel::<NcCmd>();
     let tok_for_sched = Arc::clone(&tokenizer);

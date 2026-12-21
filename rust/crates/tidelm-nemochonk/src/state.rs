@@ -17,6 +17,7 @@ use crate::config::NemoChonkConfig;
 use crate::Result;
 
 pub const MAX_MTP_SNAPS: usize = 4;
+pub const MAX_DFLASH_SNAPS: usize = 16;
 pub const KV_PAGE_SIZE: usize = 256;
 
 pub struct SmqaLayerState {
@@ -191,6 +192,11 @@ pub struct MtpSnaps {
 
 impl MtpSnaps {
     pub fn new(cfg: &NemoChonkConfig) -> Result<Self> {
+        Self::new_with_slots(cfg, MAX_MTP_SNAPS)
+    }
+
+    pub fn new_with_slots(cfg: &NemoChonkConfig, max_snaps: usize) -> Result<Self> {
+        let max_snaps = max_snaps.max(MAX_MTP_SNAPS);
         let num_gdp = cfg.num_gdp_layers;
         let gdp_s_elems = cfg.gdp_n_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim;
         let gdp_conv_elems = cfg.gdp_conv_channels() * (cfg.gdp_conv_kernel_size - 1);
@@ -198,8 +204,8 @@ impl MtpSnaps {
             num_gdp,
             gdp_s_elems,
             gdp_conv_elems,
-            gdp_s_snaps_all: DeviceBuffer::zeroed(MAX_MTP_SNAPS * num_gdp * gdp_s_elems)?,
-            gdp_conv_snaps_all: DeviceBuffer::zeroed(MAX_MTP_SNAPS * num_gdp * gdp_conv_elems)?,
+            gdp_s_snaps_all: DeviceBuffer::zeroed(max_snaps * num_gdp * gdp_s_elems)?,
+            gdp_conv_snaps_all: DeviceBuffer::zeroed(max_snaps * num_gdp * gdp_conv_elems)?,
         })
     }
 

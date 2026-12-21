@@ -2,6 +2,7 @@
 //! for NemoChonk-Nano-95B-A7B on CUDA.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::os::raw::c_void;
 use tidelm_cuda::{memcpy_async, DeviceBuffer, Event, GraphExec, Stream, MEMCPY_DEVICE_TO_DEVICE};
 use tidelm_kernels::ds41::{ds_linear_bf16, ds_mma_bf16, ds_route_blocks, ds_route_large};
@@ -11,10 +12,15 @@ use tidelm_kernels::exl3::{
     exl3m_set_evict_first, exl3m_set_pdl, MAX_MEMBERS,
 };
 use tidelm_kernels::glm::{glm_count_live, glm_member_codes};
+use tidelm_dflash::dflash2::{
+    rejection_sample_greedy, rejection_sample_stochastic, target_sampling_probs, DFlash2Drafter,
+    DFlash2SessionKv, DFlashSampleParams,
+};
+use tidelm_kernels::blas::Blas;
 use tidelm_kernels::nemochonk::*;
 
 use crate::config::{MixerKind, NemoChonkConfig};
-use crate::state::{KvPool, MtpSnaps, PrefixCache, SessionState, KV_PAGE_SIZE, MAX_MTP_SNAPS};
+use crate::state::{KvPool, MtpSnaps, PrefixCache, SessionState, KV_PAGE_SIZE, MAX_DFLASH_SNAPS, MAX_MTP_SNAPS};
 use crate::vision::PixtralVisionWeights;
 use crate::weights::{Bf16Linear, Exl3Linear, Exl3Relu2Bank, FfnWeights, MixerWeights, MtpWeights, NemoChonkWeights};
 use crate::{ck, Result};
@@ -265,6 +271,16 @@ pub struct VisionSpan<'a> {
     pub embeds: &'a DeviceBuffer<u16>,
 }
 
+struct DFlashState {
+    drafter: DFlash2Drafter,
+    blas: Blas,
+    block_size: usize,
+    taps: DeviceBuffer<u16>,
+    tap_layers: Vec<usize>,
+    tap_mode: i32,
+    session_kv: Vec<DFlash2SessionKv>,
+}
+
 pub struct NemoChonkEngine {
     pub cfg: NemoChonkConfig,
     pub weights: NemoChonkWeights,
@@ -284,6 +300,7 @@ pub struct NemoChonkEngine {
     mtp_step_graphs_dsa: HashMap<(usize, usize, usize), GraphExec>,
     mtp_prime_graphs: HashMap<(usize, usize), GraphExec>,
     batch_graphs: HashMap<(Vec<usize>, Vec<usize>, bool), GraphExec>,
+    dflash: Option<DFlashState>,
 }
 
 impl NemoChonkEngine {
@@ -335,11 +352,92 @@ impl NemoChonkEngine {
             mtp_step_graphs_dsa: HashMap::new(),
             mtp_prime_graphs: HashMap::new(),
             batch_graphs: HashMap::new(),
+            dflash: None,
         })
     }
 
     pub fn has_mtp(&self) -> bool { self.weights.mtp.is_some() }
     pub fn has_vision(&self) -> bool { self.vision.is_some() }
+    pub fn has_dflash(&self) -> bool { self.dflash.is_some() }
+    pub fn dflash_block_size(&self) -> usize { self.dflash.as_ref().map(|d| d.block_size).unwrap_or(0) }
+    pub fn session_dflash_ready(&self, slot: usize) -> bool {
+        self.dflash
+            .as_ref()
+            .map(|d| self.sessions[slot].pos > 0 && d.session_kv[slot].ctx_len == self.sessions[slot].pos)
+            .unwrap_or(false)
+    }
+
+    /// Attach a DFlash2 drafter (EXL3 8bpw or BF16) to this engine.
+    /// Resizes rollback snapshots and verify buffers to block_size (up to 16) and allocates
+    /// per-session drafter KV caches. Default path without attach_dflash has zero overhead.
+    pub fn attach_dflash(&mut self, dir: &Path, block_size: Option<usize>) -> Result<()> {
+        let drafter = DFlash2Drafter::load(dir, block_size)?;
+        if drafter.cfg.hidden_size != self.cfg.hidden_size {
+            return Err(format!(
+                "dflash2 hidden_size {} != target {}",
+                drafter.cfg.hidden_size, self.cfg.hidden_size
+            )
+            .into());
+        }
+        if drafter.cfg.vocab_size != self.cfg.vocab_size {
+            return Err(format!(
+                "dflash2 vocab_size {} != target {}",
+                drafter.cfg.vocab_size, self.cfg.vocab_size
+            )
+            .into());
+        }
+        for &lid in &drafter.cfg.target_layer_ids {
+            if lid >= self.cfg.num_blocks() {
+                return Err(format!(
+                    "dflash2 target_layer_id {lid} >= target num_blocks {}",
+                    self.cfg.num_blocks()
+                )
+                .into());
+            }
+        }
+        let eff_block = drafter.max_block_size.clamp(2, MAX_DFLASH_SNAPS);
+        let max_seq = self.sessions[0].max_seq;
+        let mut session_kv = Vec::with_capacity(self.sessions.len());
+        for _ in 0..self.sessions.len() {
+            session_kv.push(DFlash2SessionKv::new(&drafter.cfg, max_seq)?);
+        }
+        let tap_layers = drafter.cfg.target_layer_ids.clone();
+        let tap_mode = drafter.cfg.tap_mode_code();
+        let taps = DeviceBuffer::zeroed(self.scratch.max_m * tap_layers.len() * self.cfg.hidden_size)?;
+        let blas = Blas::new(self.stream.raw()).map_err(|e| format!("dflash2 blas: {e}"))?;
+
+        // Expand rollback snaps & verify buffers to eff_block (up to 16)
+        self.mtp_snaps = MtpSnaps::new_with_slots(&self.cfg, eff_block)?;
+        self.scratch.verify_logits = DeviceBuffer::zeroed(eff_block * self.cfg.vocab_size)?;
+        self.scratch.verify_ids = DeviceBuffer::zeroed(eff_block)?;
+        self.scratch.verify_vals = DeviceBuffer::zeroed(eff_block)?;
+
+        let w_gib = drafter.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+        let kv_mib: f64 = session_kv.iter().map(|k| k.bytes()).sum::<usize>() as f64 / (1024.0 * 1024.0);
+        eprintln!(
+            "[nemochonk] attached DFlash2 drafter {} ({:.3} GiB weights, {:.1} MiB KV x {}, layers={}, block={}, exl3={}, taps={:?}, tap_mode={})",
+            dir.display(),
+            w_gib,
+            kv_mib,
+            session_kv.len(),
+            drafter.cfg.num_hidden_layers,
+            eff_block,
+            drafter.cfg.is_exl3,
+            tap_layers,
+            tap_mode
+        );
+
+        self.dflash = Some(DFlashState {
+            drafter,
+            blas,
+            block_size: eff_block,
+            taps,
+            tap_layers,
+            tap_mode,
+            session_kv,
+        });
+        Ok(())
+    }
     pub fn max_sessions(&self) -> usize { self.sessions.len() }
     pub fn free_kv_tokens(&self) -> usize { self.kv_pool.free_tokens() }
     pub fn prefix_cache_len(&self) -> usize { self.prefix_cache.len() }
@@ -366,7 +464,7 @@ impl NemoChonkEngine {
     /// Try to restore the longest cached text prefix matching `prompt[0..L]` (with `L < prompt.len()`)
     /// into empty session `slot`. Returns `L` (0 on cache miss).
     pub fn try_restore_prefix(&mut self, slot: usize, prompt: &[u32], has_vision: bool) -> Result<usize> {
-        if has_vision || self.sessions[slot].pos != 0 {
+        if has_vision || self.dflash.is_some() || self.sessions[slot].pos != 0 {
             return Ok(0);
         }
         let Some(idx) = self.prefix_cache.find_longest_match(prompt) else {
@@ -425,6 +523,7 @@ impl NemoChonkEngine {
 
     pub fn free_session(&mut self, slot: usize) -> Result<()> {
         self.sessions[slot].reset(&mut self.kv_pool, &self.stream)?;
+        if let Some(ref mut df) = self.dflash { df.session_kv[slot].reset(); }
         self.sessions[slot].active = false;
         self.stream.synchronize()?;
         Ok(())
@@ -439,6 +538,7 @@ impl NemoChonkEngine {
 
     pub fn reset(&mut self) -> Result<()> {
         self.sessions[0].reset(&mut self.kv_pool, &self.stream)?;
+        if let Some(ref mut df) = self.dflash { df.session_kv[0].reset(); }
         self.stream.synchronize()?;
         Ok(())
     }
@@ -907,6 +1007,25 @@ impl NemoChonkEngine {
                 }
                 if let Some(p) = prof.as_deref_mut() { p.embed_wide_ms += mark_end(&ev_a, &ev_b)?; }
             }
+
+            if let Some(ref df) = self.dflash {
+                if let Some(tap_slot) = df.tap_layers.iter().position(|&id| id == bi) {
+                    ck(unsafe {
+                        nc_wide_readout_tap_bf16(
+                            st,
+                            self.scratch.r.raw(),
+                            self.weights.readout_logit.raw(),
+                            df.taps.raw(),
+                            m as i32,
+                            s,
+                            h as i32,
+                            df.tap_layers.len() as i32,
+                            tap_slot as i32,
+                            df.tap_mode,
+                        )
+                    }, "dflash_tap")?;
+                }
+            }
         }
 
         mark_start(&ev_a)?;
@@ -1142,6 +1261,9 @@ impl NemoChonkEngine {
             self.enqueue_forward_body(slot, m, start_pos, std::ptr::null(), dsa_kv_cap, false, do_mtp, false, &overlays, None)?;
             self.sessions[slot].pos += m;
             self.sessions[slot].fed_tokens.extend_from_slice(slice);
+            if let Some(ref mut df) = self.dflash {
+                df.drafter.ingest_taps(&self.stream, &df.blas, &mut df.session_kv[slot], df.taps.raw(), m)?;
+            }
 
             if do_mtp {
                 if let Some(ref mtp) = self.weights.mtp {
@@ -1225,6 +1347,9 @@ impl NemoChonkEngine {
         self.enqueue_forward_body(slot, m, start_pos, std::ptr::null(), dsa_kv_cap, false, do_mtp, false, &overlays, None)?;
         self.sessions[slot].pos += m;
         self.sessions[slot].fed_tokens.extend_from_slice(tokens);
+        if let Some(ref mut df) = self.dflash {
+            df.drafter.ingest_taps(&self.stream, &df.blas, &mut df.session_kv[slot], df.taps.raw(), m)?;
+        }
 
         if do_mtp {
             if let Some(ref mtp) = self.weights.mtp {
@@ -1646,6 +1771,130 @@ impl NemoChonkEngine {
         Ok(ids[..slots.len()].iter().map(|&id| id as u32).collect())
     }
 
+
+    /// Run one DFlash2 block-diffusion speculative round on session slot with anchor x0.
+    /// Supports BOTH 100% bit-exact greedy AND 100% lossless stochastic rejection sampling.
+    /// Returns (committed_tokens_with_logit_or_prob, accepted_draft_count).
+    pub fn decode_session_dflash(
+        &mut self,
+        slot: usize,
+        x0: u32,
+        block_size: usize,
+        sample: &DFlashSampleParams,
+        rng_seed: u64,
+    ) -> Result<(Vec<(usize, f32)>, usize)> {
+        let df = self.dflash.take().ok_or("DFlash2 drafter is not attached")?;
+        let eff_block = block_size.clamp(2, df.block_size);
+        let old_pos = self.sessions[slot].pos;
+
+        // 1. Draft (eff_block - 1) tokens reusing target embed_tokens and lm_head
+        let embed_ptr = self.weights.embed.raw();
+        let temp = if sample.is_greedy() { 0.0 } else { sample.temperature };
+        let proposal_res = df.drafter.draft_block(
+            &self.stream,
+            &df.blas,
+            &df.session_kv[slot],
+            embed_ptr,
+            x0,
+            eff_block,
+            temp,
+            rng_seed,
+            |h_ptr, rows, logits_out| {
+                self.exl3_dense(
+                    &self.weights.lm_head,
+                    h_ptr,
+                    self.cfg.hidden_size,
+                    logits_out,
+                    self.cfg.vocab_size,
+                    rows,
+                    false,
+                )
+            },
+        );
+        self.dflash = Some(df);
+        let proposal = proposal_res?;
+
+        // 2. Batched target verify on [x0, d_1, ..., d_{B-1}] with GDP-3 rollback snapshots
+        let verify_m = 1 + proposal.tokens.len();
+        self.ensure_session_pages(slot, old_pos + verify_m)?;
+        let mut verify_toks = Vec::with_capacity(verify_m);
+        verify_toks.push(x0 as i32);
+        for &dt in &proposal.tokens {
+            verify_toks.push(dt as i32);
+        }
+        self.scratch.tokens.upload_async(0, &verify_toks, &self.stream)?;
+        let kv_len = old_pos + verify_m;
+        let dsa_kv_cap = if kv_len <= self.cfg.dsa_topk { 0 } else { kv_len };
+        self.enqueue_forward_body(
+            slot,
+            verify_m,
+            old_pos,
+            std::ptr::null(),
+            dsa_kv_cap,
+            true,
+            true,
+            true,
+            &[],
+            None,
+        )?;
+        self.stream.synchronize()?;
+
+        // 3. 100% lossless greedy or stochastic rejection sampling
+        let (accepted, committed): (usize, Vec<(usize, f32)>) = if sample.is_greedy() {
+            let v_ids = self.scratch.verify_ids.download()?;
+            let v_vals = self.scratch.verify_vals.download()?;
+            let target_argmax: Vec<u32> = v_ids[..verify_m].iter().map(|&x| x as u32).collect();
+            let (acc, bonus) = rejection_sample_greedy(&proposal.tokens, &target_argmax);
+            let mut out = Vec::with_capacity(acc + 1);
+            for j in 0..acc {
+                out.push((proposal.tokens[j] as usize, v_vals[j]));
+            }
+            out.push((bonus as usize, v_vals[acc]));
+            (acc, out)
+        } else {
+            let all_logits = self.scratch.verify_logits.download()?;
+            let v = self.cfg.vocab_size;
+            let mut target_probs = Vec::with_capacity(verify_m);
+            for j in 0..verify_m {
+                target_probs.push(target_sampling_probs(&all_logits[j * v..(j + 1) * v], sample));
+            }
+            let top_k = self.dflash.as_ref().unwrap().drafter.cfg.selector_top_k;
+            let q_probs = proposal.q_probs.as_deref().ok_or("dflash2: missing stochastic q_probs")?;
+            let (acc, bonus) = rejection_sample_stochastic(
+                &proposal.tokens,
+                &target_probs,
+                &proposal.cand_ids,
+                q_probs,
+                top_k,
+                rng_seed ^ 0x517cc1b727220a95,
+            );
+            let mut out = Vec::with_capacity(acc + 1);
+            for j in 0..acc {
+                let tok = proposal.tokens[j] as usize;
+                let logit = all_logits[j * v + tok];
+                out.push((tok, logit));
+            }
+            let bonus_logit = all_logits[acc * v + (bonus as usize)];
+            out.push((bonus as usize, bonus_logit));
+            (acc, out)
+        };
+
+        // 4. Exact GDP-3 rollback + advance session pos + ingest accepted taps into drafter KV
+        let num_committed = accepted + 1;
+        if accepted < proposal.tokens.len() {
+            self.sessions[slot].restore_gdp_snap(&self.mtp_snaps, accepted, &self.stream)?;
+        }
+        self.sessions[slot].pos = old_pos + num_committed;
+        self.sessions[slot].fed_tokens.push(x0);
+        for j in 0..accepted {
+            self.sessions[slot].fed_tokens.push(committed[j].0 as u32);
+        }
+        if let Some(ref mut df) = self.dflash {
+            df.drafter.ingest_taps(&self.stream, &df.blas, &mut df.session_kv[slot], df.taps.raw(), num_committed)?;
+        }
+        Ok((committed, accepted))
+    }
+
     pub fn decode_batch(&mut self, slots: &[usize], tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
         self.run_decode_batch_inner(slots, tokens, false)?;
         let all_logits = self.scratch.verify_logits.download()?;
@@ -1704,6 +1953,9 @@ impl NemoChonkEngine {
         self.enqueue_forward_body(0, m, start_pos, std::ptr::null(), dsa_kv_cap, false, false, false, &[], prof)?;
         self.sessions[0].pos += m;
         self.sessions[0].fed_tokens.extend_from_slice(tokens);
+        if let Some(ref mut df) = self.dflash {
+            df.drafter.ingest_taps(&self.stream, &df.blas, &mut df.session_kv[0], df.taps.raw(), m)?;
+        }
         self.stream.synchronize()?;
 
         let id = self.scratch.argmax_id.download()?[0] as usize;

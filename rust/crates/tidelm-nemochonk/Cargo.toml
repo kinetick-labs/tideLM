@@ -7,10 +7,11 @@ description = "NemoChonk (Mistral 5 hybrid: 3-stream wide residual, GDP-3, DSA S
 
 [features]
 default = ["cuda"]
-cuda = ["dep:tidelm-cuda", "dep:tidelm-kernels"]
+cuda = ["dep:tidelm-cuda", "dep:tidelm-kernels", "tidelm-dflash/cuda"]
 
 [dependencies]
 tidelm-model = { path = "../tidelm-model" }
+tidelm-dflash = { path = "../tidelm-dflash", default-features = false }
 tidelm-cuda = { path = "../tidelm-cuda", optional = true }
 tidelm-kernels = { path = "../tidelm-kernels", optional = true }
 serde = { version = "1", features = ["derive"] }

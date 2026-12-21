@@ -27,3 +27,5 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub fn ck(rc: i32, what: &str) -> Result<()> {
     if rc == 0 { Ok(()) } else { Err(format!("{what}: CUDA error {rc}").into()) }
 }
+
+pub use tidelm_dflash::dflash2::DFlashSampleParams;

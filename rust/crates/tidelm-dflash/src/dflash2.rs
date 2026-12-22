@@ -882,8 +882,11 @@ mod cuda_impl {
             let max_rows = INGEST_CHUNK.max(max_block_size);
 
             let single_uid = DeviceBuffer::from_slice(&[0i32])?;
-            let single_cnts: Vec<i32> = (0..=EXL3_DECODE_MAX_M).map(|r| r as i32).collect();
-            let mut single_mem = vec![0i32; (EXL3_DECODE_MAX_M + 1) * (MAX_MEMBERS as usize)];
+            // Per-rows member table: for rows=r (1..=16), entries 0..r are j*32 and r..16 are -1 sentinel.
+            // Without -1 sentinels, exl3m_grouped_cap/out writes RMAX rows (4/8/16) onto row 0!
+            // ucount must always be 1 (single dense matrix = 1 active expert).
+            let single_cnts: Vec<i32> = vec![1i32; EXL3_DECODE_MAX_M + 1];
+            let mut single_mem = vec![-1i32; (EXL3_DECODE_MAX_M + 1) * (MAX_MEMBERS as usize)];
             for r in 1..=EXL3_DECODE_MAX_M {
                 for j in 0..r {
                     single_mem[r * (MAX_MEMBERS as usize) + j] = (j as i32) * 32;
@@ -984,6 +987,19 @@ mod cuda_impl {
                     ptr_table,
                     k2_table,
                 } => {
+                    // dense_prefill_fat_kernel<CB, 16> hits CUDA 715 on sm_121a for 8bpw (k2=16);
+                    // chunk rows > 16 into 16-row exl3m_grouped_cap calls (96 CTAs, full SM saturation).
+                    if rows > EXL3_DECODE_MAX_M && *k2 > 8 {
+                        let mut r0 = 0usize;
+                        while r0 < rows {
+                            let chunk = (rows - r0).min(EXL3_DECODE_MAX_M);
+                            let x_sub = unsafe { (x as *const u16).add(r0 * (*k)) as *const c_void };
+                            let out_sub = unsafe { (out as *mut u16).add(r0 * (*n)) as *mut c_void };
+                            self.run_linear(stream, blas, lin, x_sub, out_sub, chunk)?;
+                            r0 += chunk;
+                        }
+                        return Ok(());
+                    }
                     unsafe {
                         exl3m_dense_rot(
                             x,

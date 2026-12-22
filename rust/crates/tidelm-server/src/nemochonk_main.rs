@@ -471,6 +471,10 @@ struct ActiveSession {
     first_tok_at: Instant,
     ttft_ms: f64,
     prefill_tok_s: f64,
+    spec_label: Option<&'static str>,
+    spec_rounds: usize,
+    spec_proposed: usize,
+    spec_accepted: usize,
 }
 
 impl ActiveSession {
@@ -510,6 +514,20 @@ impl ActiveSession {
         } else {
             0.0
         };
+        if let Some(lbl) = self.spec_label {
+            if self.spec_rounds > 0 {
+                let acc_pct = if self.spec_proposed > 0 {
+                    100.0 * (self.spec_accepted as f64) / (self.spec_proposed as f64)
+                } else {
+                    0.0
+                };
+                let avg_tpr = (self.spec_accepted + self.spec_rounds) as f64 / (self.spec_rounds as f64);
+                eprintln!(
+                    "[nemochonk] req={} spec={} rounds={} proposed={} accepted={} ({:.1}%) avg_tok/round={:.2} decode_tok_s={:.2} gen={}",
+                    self.id, lbl, self.spec_rounds, self.spec_proposed, self.spec_accepted, acc_pct, avg_tpr, decode_tok_s, self.generated
+                );
+            }
+        }
         let _ = self.tx.send(NcEvent::Done {
             finish_reason: reason,
             prompt_tokens: self.prompt_tokens,
@@ -733,6 +751,10 @@ fn run_scheduler(
                         first_tok_at: Instant::now(),
                         ttft_ms,
                         prefill_tok_s,
+                        spec_label: None,
+                        spec_rounds: 0,
+                        spec_proposed: 0,
+                        spec_accepted: 0,
                     };
 
                     if let Some(reason) = sess.emit_and_check(first_tok, &tokenizer) {
@@ -776,7 +798,11 @@ fn run_scheduler(
             };
             let seed = active[0].rng.next_u64();
             match engine.decode_session_dflash(slot, cur, b, &sp, seed) {
-                Ok((committed, _acc)) => {
+                Ok((committed, acc)) => {
+                    active[0].spec_label = Some("dflash2");
+                    active[0].spec_rounds += 1;
+                    active[0].spec_proposed += b.saturating_sub(1);
+                    active[0].spec_accepted += acc;
                     let mut done_reason: Option<&'static str> = None;
                     for (tid, _val) in committed {
                         let t = tid as u32;
@@ -809,7 +835,11 @@ fn run_scheduler(
             let slot = active[0].slot;
             let cur = active[0].last_token;
             match engine.decode_session_mtp(slot, cur, k) {
-                Ok((committed, _acc)) => {
+                Ok((committed, acc)) => {
+                    active[0].spec_label = Some("mtp");
+                    active[0].spec_rounds += 1;
+                    active[0].spec_proposed += k;
+                    active[0].spec_accepted += acc;
                     let mut done_reason: Option<&'static str> = None;
                     for (tid, _val) in committed {
                         let t = tid as u32;

@@ -1,8 +1,8 @@
-# systemd USER unit: NemoChonk-Nano-95B EXL3 on tideLM (Rust engine), 1M context, 6 sessions, Vision + MTP.
+# systemd USER unit: NemoChonk-Nano-95B EXL3 on tideLM (Rust engine), 6M KV pool (6 x 1M context), 6 sessions, Vision + MTP.
 # Install: cp deploy/prod/nemochonk-tidelm.service ~/.config/systemd/user/ && systemctl --user daemon-reload
 # Start:   systemctl --user enable --now nemochonk-tidelm.service
 [Unit]
-Description=NemoChonk-Nano-95B EXL3 on tideLM (1M context, 6 sessions, Pixtral Vision, MTP k=3), OpenAI API on :8083
+Description=NemoChonk-Nano-95B EXL3 on tideLM (6M KV pool = 6 x 1M context, 6 sessions, Pixtral Vision, MTP k=3), OpenAI API on :8083
 After=docker.service
 Wants=docker.service
 Conflicts=glm53-tidelm.service glm53-tensorfold.service qwen38-flash-next-tensorfold.service

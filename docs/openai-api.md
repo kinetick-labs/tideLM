@@ -83,6 +83,9 @@ Other stream details worth knowing:
   `thinking_budget` (off unless the flag is set; 0 or absent keeps the server default) caps
   reasoning, forces the close, and continues with the answer. `--thinking-reserve N` keeps
   `max_tokens` for the answer (docs/glm-flash.md).
+* `usage.prompt_tokens_details.cached_tokens` is the number of prompt tokens served from the
+  server's prefix cache (reported by the Rust NemoChonk route). `prompt_tokens` remains the
+  full prompt length; the cached count is a subset of it, not subtracted from it.
 * `x_engine_stats` rides on non-stream responses and on the final SSE chunk (the one with
   `finish_reason`). It is `Engine.stats()` — hit rate, NVMe GB, engram rows, accepted
   length, the attention/MoE split — plus `server_completion_tok_per_s`. On a recipe that

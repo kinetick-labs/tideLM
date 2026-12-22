@@ -14,7 +14,9 @@ use tidelm_kernels::glm::{glm_count_live, glm_member_codes};
 use tidelm_kernels::nemochonk::*;
 
 use crate::config::{MixerKind, NemoChonkConfig};
-use crate::state::{KvPool, MtpSnaps, PrefixCache, SessionState, KV_PAGE_SIZE, MAX_MTP_SNAPS};
+use crate::state::{
+    KvPool, MtpSnaps, PrefixCache, SessionState, ImageSpanSig, KV_PAGE_SIZE, MAX_MTP_SNAPS,
+};
 use crate::vision::PixtralVisionWeights;
 use crate::weights::{Bf16Linear, Exl3Linear, Exl3Relu2Bank, FfnWeights, MixerWeights, MtpWeights, NemoChonkWeights};
 use crate::{ck, Result};
@@ -363,13 +365,14 @@ impl NemoChonkEngine {
         self.sessions[slot].ensure_pages(&mut self.kv_pool, needed_tokens, &self.stream)
     }
 
-    /// Try to restore the longest cached text prefix matching `prompt[0..L]` (with `L < prompt.len()`)
-    /// into empty session `slot`. Returns `L` (0 on cache miss).
-    pub fn try_restore_prefix(&mut self, slot: usize, prompt: &[u32], has_vision: bool) -> Result<usize> {
-        if has_vision || self.sessions[slot].pos != 0 {
+    /// Try to restore the longest cached prefix matching `prompt[0..L]` (with `L < prompt.len()`)
+    /// into empty session `slot`, reusing cached KV only where the image spans agree with
+    /// `image_spans`. Returns `L` (0 on cache miss).
+    pub fn try_restore_prefix(&mut self, slot: usize, prompt: &[u32], image_spans: &[ImageSpanSig]) -> Result<usize> {
+        if self.sessions[slot].pos != 0 {
             return Ok(0);
         }
-        let Some(idx) = self.prefix_cache.find_longest_match(prompt) else {
+        let Some(idx) = self.prefix_cache.find_longest_match(prompt, image_spans) else {
             return Ok(0);
         };
         let entry_pos = self.prefix_cache.entries[idx].pos;
@@ -379,7 +382,11 @@ impl NemoChonkEngine {
             if !self.prefix_cache.evict_lru(&mut self.kv_pool) {
                 return Ok(0);
             }
-            let Some(new_idx) = self.prefix_cache.find_longest_match(&saved_tokens).or_else(|| self.prefix_cache.find_longest_match(prompt)) else {
+            let Some(new_idx) = self
+                .prefix_cache
+                .find_longest_match(&saved_tokens, image_spans)
+                .or_else(|| self.prefix_cache.find_longest_match(prompt, image_spans))
+            else {
                 return Ok(0);
             };
             return self.prefix_cache.restore_into_session(
@@ -397,6 +404,13 @@ impl NemoChonkEngine {
             &mut self.kv_pool,
             &self.stream,
         )
+    }
+
+    /// Record the image span signatures of the prompt being prefilled in `slot`, so prefix
+    /// snapshots of the session carry the image inputs their cached KV rows depend on.
+    pub fn set_session_image_spans(&mut self, slot: usize, image_spans: &[ImageSpanSig]) {
+        self.sessions[slot].image_spans.clear();
+        self.sessions[slot].image_spans.extend_from_slice(image_spans);
     }
 
     /// Save an immutable snapshot of session `slot` into the LRU prefix cache.

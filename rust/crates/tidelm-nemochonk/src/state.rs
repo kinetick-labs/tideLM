@@ -19,6 +19,39 @@ use crate::Result;
 pub const MAX_MTP_SNAPS: usize = 4;
 pub const KV_PAGE_SIZE: usize = 256;
 
+/// Identity of one image's token span inside a prompt. An image's KV rows are computed from
+/// its ViT embeddings while the prompt only carries `[IMG]` placeholder token IDs shared by
+/// every image — so a cached prefix may only be reused when every image span it covers has
+/// the same boundaries and the same image fingerprint, and the restore boundary never falls
+/// inside an image span (an image is restored whole or not at all).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageSpanSig {
+    /// Prompt token offset of the image's first `[IMG]` token (row 0, column 0).
+    pub start: usize,
+    /// One past the image's last prompt token (the trailing `[IMG_BREAK]`/`[IMG_END]` of its last row).
+    pub end: usize,
+    /// SHA-256 of the image input, keyed the way the vision embed cache keys it.
+    pub hash: [u8; 32],
+}
+
+/// True when the cached entry's image spans (`entry_spans`, all ending at or before `pos`)
+/// agree with the request's image spans (`req_spans`, sorted by `start`) for every token
+/// before `pos`, and `pos` does not fall strictly inside a request image span.
+pub fn image_spans_compatible(entry_spans: &[ImageSpanSig], req_spans: &[ImageSpanSig], pos: usize) -> bool {
+    if req_spans.iter().any(|s| s.start < pos && pos < s.end) {
+        return false;
+    }
+    let mut i = 0usize;
+    for s in req_spans.iter().take_while(|s| s.end <= pos) {
+        let Some(e) = entry_spans.get(i) else { return false };
+        if e.start != s.start || e.end != s.end || e.hash != s.hash {
+            return false;
+        }
+        i += 1;
+    }
+    i == entry_spans.len()
+}
+
 pub struct SmqaLayerState {
     pub k_cache_fp8: DeviceBuffer<u8>,
     pub v_cache_fp8: DeviceBuffer<u8>,
@@ -235,6 +268,8 @@ pub struct SessionState {
     pub page_table_dev: DeviceBuffer<i32>,
     pub fed_tokens: Vec<u32>,
     pub has_vision: bool,
+    /// Image span signatures of the prompt this session has been fed (see [`ImageSpanSig`]).
+    pub image_spans: Vec<ImageSpanSig>,
 }
 
 impl SessionState {
@@ -257,6 +292,7 @@ impl SessionState {
             page_table_dev: DeviceBuffer::zeroed(max_pages)?,
             fed_tokens: Vec::new(),
             has_vision: false,
+            image_spans: Vec::new(),
         })
     }
 
@@ -294,6 +330,7 @@ impl SessionState {
         self.mtp_pos = 0;
         self.fed_tokens.clear();
         self.has_vision = false;
+        self.image_spans.clear();
         if !self.page_table.is_empty() {
             pool.release_pages(&self.page_table);
             self.page_table.clear();
@@ -330,6 +367,9 @@ impl SessionState {
 /// One cached prefix checkpoint: immutable refcounted KV pages + 27.1 MiB GDP-3 state + h_last.
 pub struct PrefixEntry {
     pub tokens: Vec<u32>,
+    /// Image spans covered by this snapshot's tokens; they bind the cached KV rows to the
+    /// exact image inputs that produced them.
+    pub image_spans: Vec<ImageSpanSig>,
     pub kv_pages: Vec<i32>,
     pub pos: usize,
     pub mtp_pos: usize,
@@ -391,15 +431,20 @@ impl PrefixCache {
         true
     }
 
-    /// Find the longest cached prefix that strictly matches `prompt[0..entry.pos]` with `entry.pos < prompt.len()`.
-    pub fn find_longest_match(&mut self, prompt: &[u32]) -> Option<usize> {
+    /// Find the longest cached prefix that strictly matches `prompt[0..entry.pos]` with
+    /// `entry.pos < prompt.len()` and whose image spans agree with `image_spans`.
+    pub fn find_longest_match(&mut self, prompt: &[u32], image_spans: &[ImageSpanSig]) -> Option<usize> {
         if self.max_entries == 0 || prompt.len() <= 1 {
             return None;
         }
         let mut best_idx: Option<usize> = None;
         let mut best_len = 0usize;
         for (i, e) in self.entries.iter().enumerate() {
-            if e.pos < prompt.len() && e.pos > best_len && prompt[..e.pos] == e.tokens[..] {
+            if e.pos < prompt.len()
+                && e.pos > best_len
+                && prompt[..e.pos] == e.tokens[..]
+                && image_spans_compatible(&e.image_spans, image_spans, e.pos)
+            {
                 best_len = e.pos;
                 best_idx = Some(i);
             }
@@ -411,7 +456,9 @@ impl PrefixCache {
         best_idx
     }
 
-    /// Save an immutable snapshot of `sess` (must have `sess.pos == sess.fed_tokens.len()` and `!sess.has_vision`).
+    /// Save an immutable snapshot of `sess` (must have `sess.pos == sess.fed_tokens.len()`).
+    /// Image sessions are saved too: the snapshot records the session's image spans so a later
+    /// request can only reuse it when those images are identical (see [`ImageSpanSig`]).
     /// If `copy_partial_tail` is true and `sess.pos % KV_PAGE_SIZE != 0`, the partial tail page is COW-cloned
     /// so the active session can keep mutating its own tail page without corrupting the cache.
     pub fn save_session(
@@ -422,12 +469,18 @@ impl PrefixCache {
         stream: &Stream,
         copy_partial_tail: bool,
     ) -> Result<bool> {
-        if self.max_entries == 0 || sess.has_vision || sess.pos < KV_PAGE_SIZE || sess.fed_tokens.len() != sess.pos {
+        if self.max_entries == 0 || sess.pos < KV_PAGE_SIZE || sess.fed_tokens.len() != sess.pos {
             return Ok(false);
         }
+        let spans: Vec<ImageSpanSig> = sess
+            .image_spans
+            .iter()
+            .filter(|s| s.end <= sess.pos)
+            .cloned()
+            .collect();
         // Refresh LRU if identical prefix already cached
         for e in &mut self.entries {
-            if e.pos == sess.pos && e.tokens == sess.fed_tokens {
+            if e.pos == sess.pos && e.tokens == sess.fed_tokens && e.image_spans == spans {
                 self.clock += 1;
                 e.last_used = self.clock;
                 return Ok(false);
@@ -493,6 +546,7 @@ impl PrefixCache {
         self.clock += 1;
         self.entries.push(PrefixEntry {
             tokens: sess.fed_tokens.clone(),
+            image_spans: spans,
             kv_pages: pages,
             pos: sess.pos,
             mtp_pos: sess.mtp_pos,
@@ -566,7 +620,67 @@ impl PrefixCache {
         sess.mtp_pos = entry_mtp_pos;
         sess.fed_tokens.clear();
         sess.fed_tokens.extend_from_slice(&entry.tokens);
-        sess.has_vision = false;
+        sess.image_spans.clear();
+        sess.image_spans.extend_from_slice(&entry.image_spans);
+        sess.has_vision = !sess.image_spans.is_empty();
         Ok(entry_pos)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ImageSpanSig;
+
+    fn sig(start: usize, end: usize, tag: u8) -> ImageSpanSig {
+        ImageSpanSig { start, end, hash: [tag; 32] }
+    }
+
+    #[test]
+    fn text_only_prefixes_are_always_compatible() {
+        assert!(super::image_spans_compatible(&[], &[], 100));
+        assert!(!super::image_spans_compatible(&[], &[sig(10, 20, 1)], 100));
+        assert!(!super::image_spans_compatible(&[sig(10, 20, 1)], &[], 100));
+    }
+
+    #[test]
+    fn identical_image_spans_match() {
+        let entry = vec![sig(10, 20, 1)];
+        let req = vec![sig(10, 20, 1)];
+        assert!(super::image_spans_compatible(&entry, &req, 30));
+    }
+
+    #[test]
+    fn a_different_image_at_same_span_never_matches() {
+        let entry = vec![sig(10, 20, 1)];
+        let req = vec![sig(10, 20, 2)];
+        assert!(!super::image_spans_compatible(&entry, &req, 30));
+    }
+
+    #[test]
+    fn restore_never_stops_inside_an_image_span() {
+        // Entry saved before the image ends (e.g. pos 15 inside span 10..20) cannot be restored
+        assert!(!super::image_spans_compatible(&[], &[sig(10, 20, 1)], 15));
+        // The span's exact end boundary is fine (restores the whole image)
+        assert!(!super::image_spans_compatible(&[], &[sig(10, 20, 1)], 20));
+        assert!(super::image_spans_compatible(&[sig(10, 20, 1)], &[sig(10, 20, 1)], 20));
+        // A span starting later does not block an earlier prefix
+        assert!(super::image_spans_compatible(&[], &[sig(10, 20, 1)], 10));
+    }
+
+    #[test]
+    fn spans_after_the_restore_boundary_are_ignored() {
+        let entry = vec![sig(10, 20, 1)];
+        let req = vec![sig(10, 20, 1), sig(50, 60, 2)];
+        assert!(super::image_spans_compatible(&entry, &req, 40));
+        assert!(!super::image_spans_compatible(&entry, &req, 70));
+    }
+
+    #[test]
+    fn entry_missing_or_extra_image_spans_never_matches() {
+        let req = vec![sig(10, 20, 1)];
+        let entry_without = vec![];
+        let entry_more = vec![sig(1, 5, 9), sig(10, 20, 1)];
+        assert!(!super::image_spans_compatible(&entry_without, &req, 30));
+        assert!(!super::image_spans_compatible(&entry_more, &req, 30));
     }
 }

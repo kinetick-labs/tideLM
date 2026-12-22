@@ -21,6 +21,7 @@ use tidelm_image::pixtral::{prepare_pixtral, PixtralPrepared};
 use tidelm_nemochonk::config::{is_nemochonk_dir, load_config};
 use tidelm_nemochonk::forward::{configure_kernels, MtpStats, NemoChonkEngine, ProfileStats, VisionSpan};
 use tidelm_nemochonk::pack::PackLayout;
+use tidelm_nemochonk::state::ImageSpanSig;
 use tidelm_nemochonk::vision::PixtralVisionWeights;
 use tidelm_nemochonk::weights::NemoChonkWeights;
 use tidelm_text::tekken::{
@@ -196,6 +197,26 @@ fn hash_image_bytes(raw_bytes: &[u8], vision_max_edge: usize) -> [u8; 32] {
     h.update((vision_max_edge as u64).to_le_bytes());
     h.update(raw_bytes);
     h.finalize().into()
+}
+
+/// Image span signatures of a job's prompt, built from the placements recorded while the
+/// prompt tokens were emitted: each span covers the image's `[IMG]` rows plus the trailing
+/// `[IMG_BREAK]`/`[IMG_END]` token of its last row, and carries the image fingerprint.
+fn image_span_sigs(images: &[PreparedImagePlacement]) -> Vec<ImageSpanSig> {
+    let mut sigs: Vec<ImageSpanSig> = images
+        .iter()
+        .filter_map(|imp| {
+            let start = *imp.row_token_offsets.first()?;
+            let last_row = *imp.row_token_offsets.last()?;
+            Some(ImageSpanSig {
+                start,
+                end: last_row + imp.img.llm_w + 1,
+                hash: imp.image_hash,
+            })
+        })
+        .collect();
+    sigs.sort_by_key(|s| s.start);
+    sigs
 }
 
 fn build_mistral_v15_prompt(
@@ -393,6 +414,8 @@ enum NcEvent {
         finish_reason: &'static str,
         prompt_tokens: usize,
         completion_tokens: usize,
+        /// Prompt tokens served from the cached prefix (OpenAI `prompt_tokens_details.cached_tokens`).
+        cached_tokens: usize,
         ttft_ms: f64,
         decode_tok_s: f64,
         prefill_tok_s: f64,
@@ -459,6 +482,7 @@ struct ActiveSession {
     generated: usize,
     max_tokens: usize,
     prompt_tokens: usize,
+    cached_tokens: usize,
     sample: SampleParams,
     rng: Rng64,
     stop_seqs: Vec<String>,
@@ -510,6 +534,7 @@ impl ActiveSession {
             finish_reason: reason,
             prompt_tokens: self.prompt_tokens,
             completion_tokens: self.generated,
+            cached_tokens: self.cached_tokens,
             ttft_ms: self.ttft_ms,
             decode_tok_s,
             prefill_tok_s: self.prefill_tok_s,
@@ -638,13 +663,15 @@ fn run_scheduler(
                         let _ = engine.free_session(slot);
                         let _ = job.tx.send(NcEvent::Error(format!("vision encode failed: {e}")));
                     } else {
-                        let matched_prefix = match engine.try_restore_prefix(slot, &job.prompt, !job.images.is_empty()) {
+                        let img_sigs = image_span_sigs(&job.images);
+                        let matched_prefix = match engine.try_restore_prefix(slot, &job.prompt, &img_sigs) {
                             Ok(m) => m,
                             Err(e) => {
                                 eprintln!("[nemochonk] prefix restore failed (falling back to cold prefill): {e}");
                                 0
                             }
                         };
+                        engine.set_session_image_spans(slot, &img_sigs);
                         let prime_mtp = mtp_k > 0 && job.sample.is_greedy() && active.is_empty() && pending.is_empty();
                         prefilling = Some(PrefillingSession {
                             job,
@@ -692,10 +719,8 @@ fn run_scheduler(
 
             match step_res {
                 Ok(Some(logits)) => {
-                    if pf.job.images.is_empty() {
-                        if let Err(e) = engine.save_prefix_snapshot(pf.slot, true) {
-                            eprintln!("[nemochonk] prefix save (post-prefill) skipped: {e}");
-                        }
+                    if let Err(e) = engine.save_prefix_snapshot(pf.slot, true) {
+                        eprintln!("[nemochonk] prefix save (post-prefill) skipped: {e}");
                     }
                     let pf_s = pf.t_pf.elapsed().as_secs_f64();
                     if pf.matched_prefix > 0 {
@@ -721,6 +746,7 @@ fn run_scheduler(
                         generated: 0,
                         max_tokens: pf.job.max_tokens,
                         prompt_tokens: prompt_len,
+                        cached_tokens: pf.matched_prefix,
                         sample: pf.job.sample,
                         rng,
                         stop_seqs: pf.job.stop_seqs,
@@ -1322,6 +1348,7 @@ fn handle_chat_completions(stream: &mut TcpStream, ctx: &NcServerCtx, body: &[u8
                     finish_reason,
                     prompt_tokens,
                     completion_tokens,
+                    cached_tokens,
                     ttft_ms,
                     decode_tok_s,
                     prefill_tok_s,
@@ -1362,6 +1389,7 @@ fn handle_chat_completions(stream: &mut TcpStream, ctx: &NcServerCtx, body: &[u8
                             "prompt_tokens": prompt_tokens,
                             "completion_tokens": completion_tokens,
                             "total_tokens": prompt_tokens + completion_tokens,
+                            "prompt_tokens_details": {"cached_tokens": cached_tokens},
                         });
                         final_chunk["x_engine_stats"] = json!({
                             "ttft_ms": ttft_ms,
@@ -1388,6 +1416,7 @@ fn handle_chat_completions(stream: &mut TcpStream, ctx: &NcServerCtx, body: &[u8
         let mut finish_reason = "stop";
         let mut prompt_tokens = 0usize;
         let mut completion_tokens = 0usize;
+        let mut cached_tokens = 0usize;
         let mut ttft_ms = 0.0f64;
         let mut decode_tok_s = 0.0f64;
         let mut prefill_tok_s = 0.0f64;
@@ -1459,6 +1488,7 @@ fn handle_chat_completions(stream: &mut TcpStream, ctx: &NcServerCtx, body: &[u8
                     finish_reason: fr,
                     prompt_tokens: pt,
                     completion_tokens: ct,
+                    cached_tokens: cc,
                     ttft_ms: tm,
                     decode_tok_s: dt,
                     prefill_tok_s: pf,
@@ -1479,6 +1509,7 @@ fn handle_chat_completions(stream: &mut TcpStream, ctx: &NcServerCtx, body: &[u8
                     finish_reason = fr;
                     prompt_tokens = pt;
                     completion_tokens = ct;
+                    cached_tokens = cc;
                     ttft_ms = tm;
                     decode_tok_s = dt;
                     prefill_tok_s = pf;
@@ -1523,6 +1554,7 @@ fn handle_chat_completions(stream: &mut TcpStream, ctx: &NcServerCtx, body: &[u8
                     "prompt_tokens": prompt_tokens,
                     "completion_tokens": completion_tokens,
                     "total_tokens": prompt_tokens + completion_tokens,
+                    "prompt_tokens_details": {"cached_tokens": cached_tokens},
                 },
                 "x_engine_stats": {
                     "ttft_ms": ttft_ms,
@@ -1608,7 +1640,7 @@ fn handle_text_completions(stream: &mut TcpStream, ctx: &NcServerCtx, body: &[u8
                         return;
                     }
                 }
-                NcEvent::Done { finish_reason, prompt_tokens, completion_tokens, .. } => {
+                NcEvent::Done { finish_reason, prompt_tokens, completion_tokens, cached_tokens, .. } => {
                     let rem = dec.flush();
                     let chunk = json!({
                         "id": cmpl_id,
@@ -1620,6 +1652,7 @@ fn handle_text_completions(stream: &mut TcpStream, ctx: &NcServerCtx, body: &[u8
                             "prompt_tokens": prompt_tokens,
                             "completion_tokens": completion_tokens,
                             "total_tokens": prompt_tokens + completion_tokens,
+                            "prompt_tokens_details": {"cached_tokens": cached_tokens},
                         }
                     });
                     let _ = write_sse_data(stream, &chunk.to_string());
@@ -1638,14 +1671,16 @@ fn handle_text_completions(stream: &mut TcpStream, ctx: &NcServerCtx, body: &[u8
         let mut finish_reason = "stop";
         let mut pt = 0usize;
         let mut ct = 0usize;
+        let mut cc = 0usize;
         while let Ok(ev) = erx.recv() {
             match ev {
                 NcEvent::Token(tid) => text.push_str(&dec.push(&ctx.tokenizer, tid)),
-                NcEvent::Done { finish_reason: fr, prompt_tokens, completion_tokens, .. } => {
+                NcEvent::Done { finish_reason: fr, prompt_tokens, completion_tokens, cached_tokens, .. } => {
                     text.push_str(&dec.flush());
                     finish_reason = fr;
                     pt = prompt_tokens;
                     ct = completion_tokens;
+                    cc = cached_tokens;
                     break;
                 }
                 NcEvent::Error(e) => {
@@ -1663,7 +1698,12 @@ fn handle_text_completions(stream: &mut TcpStream, ctx: &NcServerCtx, body: &[u8
                 "created": created,
                 "model": ctx.model_name,
                 "choices": [{"index": 0, "text": text, "finish_reason": finish_reason}],
-                "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
+                "usage": {
+                    "prompt_tokens": pt,
+                    "completion_tokens": ct,
+                    "total_tokens": pt + ct,
+                    "prompt_tokens_details": {"cached_tokens": cc},
+                }
             }),
         );
     }

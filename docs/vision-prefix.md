@@ -63,3 +63,26 @@ prefill: 6.337 s for 1,462 tokens. The follow-up reused 1,462/1,477 tokens (99.0
 prefilled only 15 new tokens, and took 1.061 s prefill / 2.363 s HTTP wall time.
 This verifies image history no longer forces a full miss in the serving path.
 Local log: `/tmp/dsv41-vision-prefix-http.log`.
+
+## Rust engine (NemoChonk)
+
+The NemoChonk Rust engine (`tidelm-nemochonk` state/forward, `TIDE_ENGINE=rust`) applies the
+same rules to its paged in-GPU prefix cache:
+
+- Each `PreparedImagePlacement` already records `row_token_offsets` and the SHA-256 image
+  fingerprint. The server turns them into `ImageSpanSig { start, end, hash }` spans — the
+  image's `[IMG]` rows plus the trailing `[IMG_BREAK]` / `[IMG_END]` token of its last row —
+  and passes them to `NemoChonkEngine::try_restore_prefix`.
+- `PrefixCache::find_longest_match` accepts a cached snapshot only when every image span it
+  covers has identical boundaries and image hash, and `entry.pos` does not fall strictly
+  inside a request image span: an image is restored whole or not at all.
+- Snapshots of image sessions are saved (post-prefill and at response end) and carry the
+  session's image spans, so a changed image reuses only the boundary before it and a text
+  request can never reuse an image session's KV.
+- `usage.prompt_tokens_details.cached_tokens` reports the prompt tokens reused from the
+  cache on the Rust route; `prompt_tokens` stays the full prompt length.
+
+Validation: `cargo test -p tidelm-nemochonk state::tests` covers the span-matching rules
+(text-only, identical, changed image at the same span, mid-image boundary, spans after the
+boundary, missing/extra spans). On the Spark a two-turn image conversation logs
+`prefix_hit=...` and returns non-zero `cached_tokens` on the second turn.

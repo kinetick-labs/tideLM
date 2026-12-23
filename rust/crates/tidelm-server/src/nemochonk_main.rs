@@ -1236,7 +1236,20 @@ fn handle_chat_completions(stream: &mut TcpStream, ctx: &NcServerCtx, body: &[u8
             write_sse_data(stream, &chunk.to_string()).is_ok()
         };
 
-        while let Ok(ev) = erx.recv() {
+        loop {
+            let ev = match erx.recv_timeout(std::time::Duration::from_secs(15)) {
+                Ok(ev) => ev,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    // Long prefills can take minutes with no token; keep the HTTP body alive
+                    // (beats client body timeouts) and detect a disconnected client early.
+                    if stream.write_all(b": keepalive\n\n").and_then(|()| stream.flush()).is_err() {
+                        let _ = ctx.tx.send(NcCmd::Cancel(req_id));
+                        return;
+                    }
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
             match ev {
                 NcEvent::Token(tid) => {
                     if tid == TOK_THINK {

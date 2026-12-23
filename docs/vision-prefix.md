@@ -77,12 +77,16 @@ same rules to its paged in-GPU prefix cache:
   covers has identical boundaries and image hash, and `entry.pos` does not fall strictly
   inside a request image span: an image is restored whole or not at all.
 - Snapshots of image sessions are saved (post-prefill and at response end) and carry the
-  session's image spans, so a changed image reuses only the boundary before it and a text
-  request can never reuse an image session's KV.
+  session's image spans: a snapshot whose spans do not match the request (changed image,
+  image removed, or a text request against an image session) is never reused, and a
+  request can only reuse an older snapshot that ends before the changed image.
 - `usage.prompt_tokens_details.cached_tokens` reports the prompt tokens reused from the
   cache on the Rust route; `prompt_tokens` stays the full prompt length.
 
 Validation: `cargo test -p tidelm-nemochonk state::tests` covers the span-matching rules
 (text-only, identical, changed image at the same span, mid-image boundary, spans after the
-boundary, missing/extra spans). On the Spark a two-turn image conversation logs
-`prefix_hit=...` and returns non-zero `cached_tokens` on the second turn.
+boundary, missing/extra spans). On the Spark (NemoChonk 95B, 64x64 PNG, 6M pool) a two-turn
+conversation with an unchanged image in history returned `cached_tokens=334/345` (96.8%,
+`prefix_hit=334/345`, prefill 46 ms) where the previous binary restored 0; a text-only
+two-turn conversation returned 319/329 (97.0%); replacing the image with a different one
+returned 0/347, i.e. no KV that depended on the other image was reused.

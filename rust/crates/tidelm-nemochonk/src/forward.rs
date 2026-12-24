@@ -7,7 +7,7 @@ use tidelm_cuda::{memcpy_async, DeviceBuffer, Event, GraphExec, Stream, MEMCPY_D
 use tidelm_kernels::ds41::{ds_linear_bf16, ds_mma_bf16, ds_route_blocks, ds_route_large};
 use tidelm_kernels::exl3::{
     exl3m_dense_out, exl3m_dense_prefill_fat, exl3m_dense_rot, exl3m_down_combine_bf,
-    exl3m_group, exl3m_grouped_cap, exl3m_grouped_out_strided, exl3m_prefill_fat, exl3m_rot_in,
+    exl3m_group, exl3m_grouped_cap, exl3m_grouped_out_strided, exl3m_multi_dense, exl3m_prefill_fat, exl3m_rot_in,
     exl3m_set_evict_first, exl3m_set_pdl, MAX_MEMBERS,
 };
 use tidelm_kernels::glm::{glm_count_live, glm_member_codes};
@@ -18,13 +18,33 @@ use crate::state::{
     KvPool, MtpSnaps, PrefixCache, SessionState, ImageSpanSig, KV_PAGE_SIZE, MAX_MTP_SNAPS,
 };
 use crate::vision::PixtralVisionWeights;
-use crate::weights::{Bf16Linear, Exl3Linear, Exl3Relu2Bank, FfnWeights, MixerWeights, MtpWeights, NemoChonkWeights};
+use crate::weights::{Bf16Linear, Exl3Linear, Exl3Relu2Bank, FfnWeights, GdpWeights, MixerWeights, MtpWeights, NemoChonkWeights, SparseMqaWeights};
 use crate::{ck, Result};
 
 const EXL3_DECODE_MAX_M: usize = 16;
 const DSA_GRAPH_BUCKET: usize = 2048;
 const DSA_SCORE_ROWS: usize = 64;
 const SMQA_DECODE_SPLITS: usize = 16;
+
+/// Decode (rows <= EXL3_DECODE_MAX_M) split-K / tile width of one dense EXL3 matrix: saturate the 48
+/// GB10 SMs on small/medium-N projections.
+/// - N<=256 (wk/wv/idx_wk): nt=4, SK=8 -> 16-32 CTAs
+/// - N<=768 (moe.down_proj): nt=4, SK=4 -> 48 CTAs (1 full wave)
+/// - N==3072 (gdp.out, moe.up/shared_w2, dense.w2): nt=8, SK=4 -> 96 CTAs (2 full waves)
+/// - N==4096 (smqa.wq, moe.shared_w1): nt=8, SK=3 -> 96 CTAs (2 full waves)
+fn exl3_decode_tiling(w: &Exl3Linear) -> (i32, i32) {
+    if w.n <= 256 && w.k % 512 == 0 {
+        (8, 4)
+    } else if w.n <= 768 && w.k % 256 == 0 {
+        (4, 4)
+    } else if w.n <= 3072 && w.k % 256 == 0 {
+        (4, 8)
+    } else if w.n == 4096 && w.k % 192 == 0 {
+        (3, 8)
+    } else {
+        (1, 8)
+    }
+}
 
 pub fn configure_kernels(pdl: bool, evict_first: bool) {
     unsafe {
@@ -139,6 +159,11 @@ struct Scratch {
     exl3_z_b: DeviceBuffer<f32>,
     /// Routed-MoE output of the side stream (the serial path writes it to 'y').
     y_moe: DeviceBuffer<u16>,
+    /// GDP in-projection decode fusion (exl3m_multi_dense): one rotated x a matrix, split-K partials.
+    gdp_fuse: bool,
+    smqa_fuse: bool,
+    gdp_xh4: DeviceBuffer<u16>,
+    gdp_z: DeviceBuffer<f32>,
     /// Opt-in trunk overlay: fused [q|k|v(|z)] projection output [max_m, 18432] BF16.
     ov_fused: DeviceBuffer<u16>,
     logits_f32: DeviceBuffer<f32>,
@@ -242,6 +267,11 @@ impl Scratch {
             exl3_xh_b: DeviceBuffer::zeroed((EXL3_DECODE_MAX_M * h).max(EXL3_DECODE_MAX_M * topk * cfg.moe_expert_latent_dim))?,
             exl3_z_b: DeviceBuffer::zeroed((EXL3_DECODE_MAX_M * topk * cfg.moe_expert_hidden_dim).max(EXL3_DECODE_MAX_M * 8 * h))?,
             y_moe: DeviceBuffer::zeroed(EXL3_DECODE_MAX_M * h)?,
+            // TIDELM_GDP_FUSE=0 restores the per-matrix launches (bit-identical either way)
+            gdp_fuse: std::env::var("TIDELM_GDP_FUSE").map(|v| v != "0").unwrap_or(true),
+            smqa_fuse: std::env::var("TIDELM_SMQA_FUSE").map(|v| v != "0").unwrap_or(true),
+            gdp_xh4: DeviceBuffer::zeroed(4 * EXL3_DECODE_MAX_M * h)?,
+            gdp_z: DeviceBuffer::zeroed(4 * EXL3_DECODE_MAX_M * (c + gdp_out))?,
             ov_fused: DeviceBuffer::zeroed(max_m * (cfg.gdp_conv_channels() + cfg.gdp_out_dim()).max(cfg.num_attention_heads * cfg.head_dim + 2 * cfg.head_dim))?,
             logits_f32: DeviceBuffer::zeroed(cfg.vocab_size)?,
             argmax_id: DeviceBuffer::zeroed(1)?,
@@ -478,6 +508,91 @@ impl NemoChonkEngine {
         Ok(())
     }
 
+    /// Decode (m <= 16) of up to four EXL3 matrices that read scratch.x (K = hidden): one
+    /// exl3m_multi_dense call (3 launches instead of 2-3 a matrix), bit-identical to the exl3_dense
+    /// calls it replaces: each matrix keeps exl3_decode_tiling's split-K (the per-column accumulation
+    /// order), only the CTA mapping and launch count change. Ok(false): not taken, run exl3_dense.
+    fn exl3_multi_decode(&self, mats: &[(&Exl3Linear, *mut c_void, usize)], m: usize) -> Result<bool> {
+        let h = self.cfg.hidden_size;
+        if m == 0 || m > EXL3_DECODE_MAX_M || mats.is_empty() || mats.len() > 4 {
+            return Ok(false);
+        }
+        if !mats.iter().all(|(w, _, _)| w.k == h && w.cb == mats[0].0.cb) {
+            return Ok(false);
+        }
+        let mut suh = [std::ptr::null::<c_void>(); 4];
+        let mut xh = [std::ptr::null_mut::<c_void>(); 4];
+        let mut tr = [std::ptr::null::<c_void>(); 4];
+        let mut svh = [std::ptr::null::<c_void>(); 4];
+        let mut out = [std::ptr::null_mut::<c_void>(); 4];
+        let (mut n, mut sk, mut k2, mut ldy) = ([0i32; 4], [0i32; 4], [0i32; 4], [0i32; 4]);
+        for (i, (w, o, l)) in mats.iter().enumerate() {
+            suh[i] = w.suh.raw();
+            xh[i] = self.scratch.gdp_xh4.ptr_at(i * EXL3_DECODE_MAX_M * h);
+            tr[i] = w.trellis.raw();
+            svh[i] = w.svh.raw();
+            out[i] = *o;
+            n[i] = w.n as i32;
+            sk[i] = exl3_decode_tiling(w).0;
+            k2[i] = w.k2;
+            ldy[i] = *l as i32;
+        }
+        let rc = unsafe {
+            exl3m_multi_dense(
+                self.scratch.x.raw(), h as i32, 1, m as i32, h as i32, mats.len() as i32,
+                suh.as_ptr(), xh.as_ptr(), tr.as_ptr(), svh.as_ptr(), out.as_ptr(),
+                n.as_ptr(), sk.as_ptr(), k2.as_ptr(), ldy.as_ptr(),
+                self.scratch.gdp_z.raw() as *mut f32, mats[0].0.cb, 1, self.stream.raw(),
+            )
+        };
+        if rc != 0 {
+            return Ok(false);
+        }
+        ck(unsafe { tidelm_cuda::ffi::cudaGetLastError() }, "exl3_multi_decode")?;
+        Ok(true)
+    }
+
+    /// GDP in-projections x -> [q | k | v] (gdp_qkv, row stride c) and the output gate (gdp_gate):
+    /// decode fuses the four (TIDELM_GDP_FUSE=0: per-matrix launches; bit-identical either way).
+    fn gdp_in_proj(&self, gdp: &GdpWeights, m: usize) -> Result<()> {
+        let h = self.cfg.hidden_size;
+        let q_dim = self.cfg.gdp_q_dim();
+        let k_dim = self.cfg.gdp_k_dim();
+        let c = self.cfg.gdp_conv_channels();
+        let out_dim = self.cfg.gdp_out_dim();
+        // heaviest CTAs (SK 1) first: wk, wv, then wq, wo_gate
+        if self.scratch.gdp_fuse && self.exl3_multi_decode(&[
+            (&gdp.wk, self.scratch.gdp_qkv.ptr_at(q_dim), c),
+            (&gdp.wv, self.scratch.gdp_qkv.ptr_at(q_dim + k_dim), c),
+            (&gdp.wq, self.scratch.gdp_qkv.ptr_at(0), c),
+            (&gdp.wo_gate, self.scratch.gdp_gate.raw(), out_dim),
+        ], m)? {
+            return Ok(());
+        }
+        self.exl3_dense(&gdp.wq, self.scratch.x.raw(), h, self.scratch.gdp_qkv.ptr_at(0), c, m, true)?;
+        self.exl3_dense(&gdp.wk, self.scratch.x.raw(), h, self.scratch.gdp_qkv.ptr_at(q_dim), c, m, true)?;
+        self.exl3_dense(&gdp.wv, self.scratch.x.raw(), h, self.scratch.gdp_qkv.ptr_at(q_dim + k_dim), c, m, true)?;
+        self.exl3_dense(&gdp.wo_gate, self.scratch.x.raw(), h, self.scratch.gdp_gate.raw(), out_dim, m, true)
+    }
+
+    /// Sparse-MQA in-projections x -> q, k, v: decode fuses the three (TIDELM_SMQA_FUSE=0: per-matrix
+    /// launches; bit-identical either way).
+    fn smqa_in_proj(&self, smqa: &SparseMqaWeights, m: usize) -> Result<()> {
+        let h = self.cfg.hidden_size;
+        let q_dim = self.cfg.num_attention_heads * self.cfg.head_dim;
+        let kv_dim = self.cfg.head_dim;
+        if self.scratch.smqa_fuse && self.exl3_multi_decode(&[
+            (&smqa.wq, self.scratch.smqa_q.raw(), q_dim),
+            (&smqa.wk, self.scratch.smqa_k.raw(), kv_dim),
+            (&smqa.wv, self.scratch.smqa_v.raw(), kv_dim),
+        ], m)? {
+            return Ok(());
+        }
+        self.exl3_dense(&smqa.wq, self.scratch.x.raw(), h, self.scratch.smqa_q.raw(), q_dim, m, true)?;
+        self.exl3_dense(&smqa.wk, self.scratch.x.raw(), h, self.scratch.smqa_k.raw(), kv_dim, m, true)?;
+        self.exl3_dense(&smqa.wv, self.scratch.x.raw(), h, self.scratch.smqa_v.raw(), kv_dim, m, true)
+    }
+
     fn exl3_dense(&self, w: &Exl3Linear, x: *const c_void, ldx: usize, out: *mut c_void, ldy: usize, rows: usize, out_bf16: bool) -> Result<()> {
         self.exl3_dense_on(self.stream.raw(), self.scratch.exl3_xh.raw() as *mut c_void, self.scratch.exl3_z.raw() as *mut c_void, w, x, ldx, out, ldy, rows, out_bf16)
     }
@@ -493,17 +608,7 @@ impl NemoChonkEngine {
                 // - N<=768 (moe.down_proj): nt=4, SK=4 -> 48 CTAs (1 full wave)
                 // - N==3072 (gdp.out, moe.up/shared_w2, dense.w2): nt=8, SK=4 -> 96 CTAs (2 full waves)
                 // - N==4096 (smqa.wq, moe.shared_w1): nt=8, SK=3 -> 96 CTAs (2 full waves)
-                let (sk, nt) = if w.n <= 256 && w.k % 512 == 0 {
-                    (8, 4)
-                } else if w.n <= 768 && w.k % 256 == 0 {
-                    (4, 4)
-                } else if w.n <= 3072 && w.k % 256 == 0 {
-                    (4, 8)
-                } else if w.n == 4096 && w.k % 192 == 0 {
-                    (3, 8)
-                } else {
-                    (1, 8)
-                };
+                let (sk, nt) = exl3_decode_tiling(w);
                 if sk == 1 && nt == 8 {
                     exl3m_grouped_out_strided(
                         xh, xh,
@@ -860,10 +965,7 @@ impl NemoChonkEngine {
                         self.copy2d(self.scratch.gdp_qkv.raw(), c, self.scratch.ov_fused.raw(), fn_, c, m)?;
                         self.copy2d(self.scratch.gdp_gate.raw(), out_dim, self.scratch.ov_fused.ptr_at(c), fn_, out_dim, m)?;
                     } else {
-                    self.exl3_dense(&gdp.wq, self.scratch.x.raw(), h, self.scratch.gdp_qkv.ptr_at(0), c, m, true)?;
-                    self.exl3_dense(&gdp.wk, self.scratch.x.raw(), h, self.scratch.gdp_qkv.ptr_at(q_dim), c, m, true)?;
-                    self.exl3_dense(&gdp.wv, self.scratch.x.raw(), h, self.scratch.gdp_qkv.ptr_at(q_dim + k_dim), c, m, true)?;
-                    self.exl3_dense(&gdp.wo_gate, self.scratch.x.raw(), h, self.scratch.gdp_gate.raw(), out_dim, m, true)?;
+                    self.gdp_in_proj(gdp, m)?;
                     }
                     self.bf16_linear(&gdp.decay_beta, self.scratch.x.raw(), m, self.scratch.gdp_db.raw(), std::ptr::null_mut())?;
                     if let Some(p) = prof.as_deref_mut() { p.gdp_proj_ms += mark_end(&ev_a, &ev_b)?; }
@@ -911,9 +1013,7 @@ impl NemoChonkEngine {
                         self.copy2d(self.scratch.smqa_k.raw(), kv_dim, self.scratch.ov_fused.ptr_at(q_dim), fn_, kv_dim, m)?;
                         self.copy2d(self.scratch.smqa_v.raw(), kv_dim, self.scratch.ov_fused.ptr_at(q_dim + kv_dim), fn_, kv_dim, m)?;
                     } else {
-                    self.exl3_dense(&smqa.wq, self.scratch.x.raw(), h, self.scratch.smqa_q.raw(), q_dim, m, true)?;
-                    self.exl3_dense(&smqa.wk, self.scratch.x.raw(), h, self.scratch.smqa_k.raw(), kv_dim, m, true)?;
-                    self.exl3_dense(&smqa.wv, self.scratch.x.raw(), h, self.scratch.smqa_v.raw(), kv_dim, m, true)?;
+                    self.smqa_in_proj(smqa, m)?;
                     }
                     if let Some(p) = prof.as_deref_mut() { p.smqa_proj_ms += mark_end(&ev_a, &ev_b)?; }
 
@@ -1545,10 +1645,7 @@ impl NemoChonkEngine {
                         self.copy2d(self.scratch.gdp_qkv.raw(), c, self.scratch.ov_fused.raw(), fn_, c, m)?;
                         self.copy2d(self.scratch.gdp_gate.raw(), out_dim, self.scratch.ov_fused.ptr_at(c), fn_, out_dim, m)?;
                     } else {
-                    self.exl3_dense(&gdp.wq, self.scratch.x.raw(), h, self.scratch.gdp_qkv.ptr_at(0), c, m, true)?;
-                    self.exl3_dense(&gdp.wk, self.scratch.x.raw(), h, self.scratch.gdp_qkv.ptr_at(q_dim), c, m, true)?;
-                    self.exl3_dense(&gdp.wv, self.scratch.x.raw(), h, self.scratch.gdp_qkv.ptr_at(q_dim + k_dim), c, m, true)?;
-                    self.exl3_dense(&gdp.wo_gate, self.scratch.x.raw(), h, self.scratch.gdp_gate.raw(), out_dim, m, true)?;
+                    self.gdp_in_proj(gdp, m)?;
                     }
                     self.bf16_linear(&gdp.decay_beta, self.scratch.x.raw(), m, self.scratch.gdp_db.raw(), std::ptr::null_mut())?;
 
@@ -1607,9 +1704,7 @@ impl NemoChonkEngine {
                         self.copy2d(self.scratch.smqa_k.raw(), kv_dim, self.scratch.ov_fused.ptr_at(q_dim), fn_, kv_dim, m)?;
                         self.copy2d(self.scratch.smqa_v.raw(), kv_dim, self.scratch.ov_fused.ptr_at(q_dim + kv_dim), fn_, kv_dim, m)?;
                     } else {
-                    self.exl3_dense(&smqa.wq, self.scratch.x.raw(), h, self.scratch.smqa_q.raw(), q_dim, m, true)?;
-                    self.exl3_dense(&smqa.wk, self.scratch.x.raw(), h, self.scratch.smqa_k.raw(), kv_dim, m, true)?;
-                    self.exl3_dense(&smqa.wv, self.scratch.x.raw(), h, self.scratch.smqa_v.raw(), kv_dim, m, true)?;
+                    self.smqa_in_proj(smqa, m)?;
                     }
                     self.bf16_linear(&smqa.idx_wk, self.scratch.x.raw(), m, self.scratch.dsa_k_raw.raw(), std::ptr::null_mut())?;
                     ck(unsafe { nc_layernorm_bf16(st, self.scratch.dsa_k_raw.raw(), smqa.idx_k_norm_w.raw(), smqa.idx_k_norm_b.raw(), self.scratch.dsa_k_norm.raw(), m as i32, self.cfg.dsa_head_dim as i32, self.cfg.dsa_norm_eps) }, "batch_dsa_knorm")?;

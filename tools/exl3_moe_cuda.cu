@@ -3018,6 +3018,196 @@ __global__ void __launch_bounds__(64) group_small_kernel(const int* __restrict__
     if (i == 63) ucount[0] = __popc(lead0) + __popc(b);
 }
 
+
+// ---------------------------------------------------------------- multi-matrix decode GEMM (GDP in-projections)
+// NemoChonk's GDP mixer reads the same normed x through four EXL3 matrices (wq | wk | wv | wo_gate,
+// same K, different N/SK/suh/svh). Decode used to issue them as 4 x dense_rot + 4 grouped launches +
+// 2 dense_out = 10 dependent launches a block; with tiny grids (36..96 CTAs on 48 SMs) each launch
+// left the GPU partly idle in its ramp and tail. These three kernels issue the same work as one
+// rot, one GEMM and one split-sum launch. Every output element is produced by the same instructions
+// in the same order as the per-matrix path (same NT=8/W=4/PF=-2 tiling, the same per-matrix SK, the
+// same RMAX, the same epilogues), so the result is bit-identical; only the CTA -> work mapping and
+// the launch count change.
+constexpr int MD_MAX = 4;
+struct MultiDenseDesc {
+    const half* X[MD_MAX];        // rotated input of each matrix [rows, K] (fp16)
+    const uint32_t* T[MD_MAX];    // trellis
+    const half* svh[MD_MAX];
+    const half* suh[MD_MAX];
+    void* out[MD_MAX];            // final output (bf16 or fp32), row stride ldy
+    float* Z[MD_MAX];             // SK > 1: partials [SK, rows, N]
+    int N[MD_MAX], SK[MD_MAX], k2[MD_MAX], ldy[MD_MAX];
+    int cta0[MD_MAX + 1];         // GEMM CTA prefix (cta0[nmat] = total)
+    int ob0[MD_MAX + 1];          // split-sum block prefix over the SK > 1 matrices
+    int nmat;
+};
+
+template <typename TIN>
+__global__ void multi_rot_kernel(const TIN* __restrict__ x, int x_stride, const __grid_constant__ MultiDenseDesc d, int K) {
+    pdl_enter();
+    const int r = blockIdx.x, blk = blockIdx.y, lane = threadIdx.x, mi = blockIdx.z;
+    const half* s = d.suh[mi] + blk * 128 + 4 * lane;
+    const TIN* xr = x + (size_t)r * x_stride + blk * 128 + 4 * lane;
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = to_f<TIN>(xr[j]) * __half2float(s[j]);
+    fwht128(v, lane);
+    half* o = const_cast<half*>(d.X[mi]) + (size_t)r * K + blk * 128 + 4 * lane;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) o[j] = __float2half_rn(v[j] * HAD_SCALE);
+}
+
+template <int CB, int LO, int HI, int RMAX>
+__global__ void __launch_bounds__(4 * 32) multi_dense_kernel(const __grid_constant__ MultiDenseDesc d, int K, int rows,
+                                                            int out_bf16) {
+    constexpr int NT = 8, W = 4, S = 2;
+    pdl_enter();
+    int mi = 0;
+#pragma unroll
+    for (int i = 1; i < MD_MAX; ++i)
+        if (i < d.nmat && (int)blockIdx.x >= d.cta0[i]) mi = i;
+    const int N = d.N[mi], SK = d.SK[mi];
+    const int NB = N / (16 * NT);
+    const int local = (int)blockIdx.x - d.cta0[mi];
+    const int split = local / NB, nb = local % NB;
+    const half* X = d.X[mi];
+    const uint32_t* T = d.T[mi];
+    const int k2 = d.k2[mi];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int g = lane >> 2, t = lane & 3;
+    const int KT = K >> 4, NTILES = N >> 4;
+
+    __shared__ int rows_sh[16];
+    if (threadIdx.x < 16) rows_sh[threadIdx.x] = ((int)threadIdx.x < RMAX && (int)threadIdx.x < rows) ? (int)threadIdx.x : -1;
+    __syncthreads();
+    const int r0 = rows_sh[g], r1 = (RMAX > 8) ? rows_sh[g + 8] : -1;
+    const half* x0 = X + (size_t)(r0 < 0 ? 0 : r0) * K + 2 * t;
+    const half* x1 = X + (size_t)(r1 < 0 ? 0 : r1) * K + 2 * t;
+
+    const int per_split = KT / SK, per_warp = per_split / W;
+    const int kt0 = split * per_split + warp * per_warp;
+    const int nt0 = nb * NT;
+    extern __shared__ __align__(16) uint32_t dyn_sh[];
+    constexpr int ring_words = S * NT * 4 * HI;
+
+    float acc[NT][2][4];
+#pragma unroll
+    for (int i = 0; i < NT; ++i)
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) acc[i][h][c] = 0.f;
+
+    switch (k2) {
+#define EXL3_CASE(K2_)                                                                                          \
+    case K2_:                                                                                                   \
+        if constexpr (K2_ >= LO && K2_ <= HI) {                                                                 \
+            warp_tiles_cp<CB, K2_, NT, S, (RMAX <= 8)>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0 >= 0, r1 >= 0,  \
+                                                       lane, acc, dyn_sh + warp * ring_words);                 \
+        } else                                                                                                  \
+            __trap();                                                                                           \
+        break;
+        EXL3_CASE(2) EXL3_CASE(3) EXL3_CASE(4) EXL3_CASE(5) EXL3_CASE(6) EXL3_CASE(7) EXL3_CASE(8)
+        EXL3_CASE(9) EXL3_CASE(10) EXL3_CASE(11) EXL3_CASE(12) EXL3_CASE(13) EXL3_CASE(14) EXL3_CASE(15)
+        EXL3_CASE(16)
+#undef EXL3_CASE
+        default:
+            __trap();
+    }
+
+    __syncthreads();   // every warp is done with its ring, which red overlays
+    float (*red)[RMAX][NT * 16] = reinterpret_cast<float (*)[RMAX][NT * 16]>(dyn_sh);
+#pragma unroll
+    for (int i = 0; i < NT; ++i)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int col = i * 16 + h * 8 + 2 * t;
+            if (g < RMAX) {
+                red[warp][g][col] = acc[i][h][0];
+                red[warp][g][col + 1] = acc[i][h][1];
+            }
+            if constexpr (RMAX > 8) {
+                red[warp][g + 8][col] = acc[i][h][2];
+                red[warp][g + 8][col + 1] = acc[i][h][3];
+            }
+        }
+    __syncthreads();
+    if (SK == 1) {
+        // grouped_kernel's fused dense_out epilogue (SK == 1, slots == 1), at the matrix's row stride
+        const half* svh = d.svh[mi];
+        void* out = d.out[mi];
+        const int n0 = nt0 * 16 + 4 * lane;
+        const size_t stride = (size_t)d.ldy[mi];
+        for (int row = warp; row < RMAX; row += W) {
+            const int r = rows_sh[row];
+            if (r < 0) continue;
+            float v[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int col = 4 * lane + j;
+                float s = red[0][row][col];
+#pragma unroll
+                for (int w = 1; w < W; ++w) s += red[w][row][col];
+                v[j] = s;
+            }
+            fwht128(v, lane);
+            const half* sv = svh + n0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float y = v[j] * HAD_SCALE * __half2float(sv[j]);
+                if (out_bf16)
+                    reinterpret_cast<__nv_bfloat16*>(out)[(size_t)r * stride + n0 + j] = __float2bfloat16_rn(y);
+                else
+                    reinterpret_cast<float*>(out)[(size_t)r * stride + n0 + j] = y;
+            }
+        }
+        return;
+    }
+    float* Z = d.Z[mi];
+    for (int idx = threadIdx.x; idx < RMAX * NT * 16; idx += W * 32) {
+        const int row = idx / (NT * 16), col = idx % (NT * 16);
+        const int r = rows_sh[row];
+        if (r < 0) continue;
+        float s = red[0][row][col];
+#pragma unroll
+        for (int w = 1; w < W; ++w) s += red[w][row][col];
+        Z[((size_t)split * rows + r) * N + nt0 * 16 + col] = s;
+    }
+}
+
+// dense_out_kernel (G == 1) over every SK > 1 matrix of a MultiDenseDesc: one launch
+__global__ void multi_dense_out_kernel(const __grid_constant__ MultiDenseDesc d, int rows, int out_bf16) {
+    pdl_enter();
+    int mi = -1;
+    for (int i = 0; i < d.nmat; ++i)
+        if (d.SK[i] > 1 && (int)blockIdx.y >= d.ob0[i] && (int)blockIdx.y < d.ob0[i + 1]) mi = i;
+    if (mi < 0) return;
+    const int N = d.N[mi], SK = d.SK[mi];
+    const float* Z = d.Z[mi];
+    const size_t ldy = (size_t)d.ldy[mi];
+    const int r = blockIdx.x, blk = (int)blockIdx.y - d.ob0[mi], lane = threadIdx.x;
+    const int n = blk * 128 + 4 * lane;
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float s = 0.f;
+        for (int q = 0; q < SK; ++q) s += Z[((size_t)q * rows + r) * N + n + j];
+        v[j] = s;
+    }
+    fwht128(v, lane);
+    const half* sv = d.svh[mi] + n;
+    void* out = d.out[mi];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float y = v[j] * HAD_SCALE * __half2float(sv[j]);
+        if (out_bf16)
+            reinterpret_cast<__nv_bfloat16*>(out)[r * ldy + n + j] = __float2bfloat16_rn(y);
+        else
+            reinterpret_cast<float*>(out)[r * ldy + n + j] = y;
+    }
+}
+
+
 }  // namespace exl3
 
 // ---------------------------------------------------------------- C ABI (ctypes; no torch/libtorch)
@@ -3493,5 +3683,58 @@ void exl3m_dense_prefill_fat(const void* x, const void* tr, const void* svh, voi
     else
         EXL3_CHECK(false, "dense_prefill_fat: unsupported codebook");
 }
+
+
+// Decode (rows <= 16) of up to four EXL3 matrices that read the same input x (bf16 or fp16, row
+// stride x_stride): out_i = dense(x, W_i) for each i, bit-identical to exl3m_dense_rot +
+// exl3m_grouped_out_strided (SK_i == 1) or exl3m_grouped_cap + exl3m_dense_out (SK_i > 1) with nt 8,
+// warps 4, pf -2, lo 2, hi k2_i, row_cap rows, in three launches. xh_i: [rows, K] fp16 scratch each;
+// z: fp32 scratch of sum over SK_i > 1 of SK_i * rows * N_i. Returns 0 launched, 1 not applicable
+// (the caller runs the per-matrix path).
+int exl3m_multi_dense(const void* x, int x_stride, int x_bf16, int rows, int K, int nmat, const void* const* suh,
+                      void* const* xh, const void* const* trellis, const void* const* svh, void* const* out,
+                      const int* N, const int* SK, const int* k2, const int* ldy, float* z, int cb, int out_bf16,
+                      cudaStream_t s) {
+    if (nmat < 1 || nmat > exl3::MD_MAX || rows < 1 || rows > 16 || K % 128 != 0 || cb != 2) return 1;
+    exl3::MultiDenseDesc d = {};
+    d.nmat = nmat;
+    int cta = 0, ob = 0, hi = 2;
+    size_t zoff = 0;
+    for (int i = 0; i < nmat; ++i) {
+        if (N[i] % 128 != 0 || SK[i] < 1 || (K / 16) % (SK[i] * 4) != 0 || k2[i] < 2 || k2[i] > 16) return 1;
+        d.X[i] = (const half*)xh[i]; d.T[i] = (const uint32_t*)trellis[i]; d.svh[i] = (const half*)svh[i];
+        d.suh[i] = (const half*)suh[i]; d.out[i] = out[i];
+        d.N[i] = N[i]; d.SK[i] = SK[i]; d.k2[i] = k2[i]; d.ldy[i] = ldy[i] > 0 ? ldy[i] : N[i];
+        d.cta0[i] = cta; cta += (N[i] / 128) * SK[i];
+        d.ob0[i] = ob;
+        if (SK[i] > 1) { d.Z[i] = z + zoff; zoff += (size_t)SK[i] * rows * N[i]; ob += N[i] / 128; }
+        d.ob0[i + 1] = ob;
+        if (k2[i] > hi) hi = k2[i];
+    }
+    d.cta0[nmat] = cta;
+    // the rotations
+    if (x_bf16)
+        pdl_launch(exl3::multi_rot_kernel<__nv_bfloat16>, dim3((unsigned)rows, (unsigned)(K / 128), (unsigned)nmat), 32, 0, s,
+                   (const __nv_bfloat16*)x, x_stride, d, K);
+    else
+        pdl_launch(exl3::multi_rot_kernel<half>, dim3((unsigned)rows, (unsigned)(K / 128), (unsigned)nmat), 32, 0, s,
+                   (const half*)x, x_stride, d, K);
+    // the GEMMs (grouped_launch's rmax and lo/hi range choice)
+    const int rmax = rows <= 4 ? 4 : (rows <= 8 ? 8 : 16);
+#define MD_LAUNCH_R(HI_, RM_)                                                                                   \
+    pdl_launch(exl3::multi_dense_kernel<2, 2, HI_, RM_>, dim3((unsigned)cta), 128,                              \
+               exl3::grouped_smem<8, 4, 2, HI_, RM_>(), s, d, K, rows, out_bf16)
+#define MD_LAUNCH(HI_)                                                                                          \
+    do { if (rmax == 4) MD_LAUNCH_R(HI_, 4); else if (rmax == 8) MD_LAUNCH_R(HI_, 8); else MD_LAUNCH_R(HI_, 16); } while (0)
+    if (hi <= 8) MD_LAUNCH(8);
+    else if (hi <= 10) MD_LAUNCH(10);
+    else MD_LAUNCH(16);
+#undef MD_LAUNCH
+#undef MD_LAUNCH_R
+    if (ob > 0)
+        pdl_launch(exl3::multi_dense_out_kernel, dim3((unsigned)rows, (unsigned)ob), 32, 0, s, d, rows, out_bf16);
+    return 0;
+}
+
 
 }  // extern "C"

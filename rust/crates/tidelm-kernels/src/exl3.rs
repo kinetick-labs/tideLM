@@ -160,6 +160,15 @@ extern "C" {
                         slots: c_int, e: c_int, suh_d_stride: c_int, limit: f32, act_mode: c_int, s: CudaStream);
     pub fn exl3m_dense_rot(x: *const c_void, x_stride: c_int, suh: *const c_void, out: *mut c_void, rows: c_int,
                            k: c_int, g: c_int, x_bf16: c_int, s: CudaStream);
+    /// Decode (rows <= 16) of up to four EXL3 matrices over the same input: the dense_rot + grouped
+    /// (+ dense_out) launches of each, bit-identical, in three launches (0 launched, 1 not applicable).
+    /// Arrays are host arrays of nmat entries; xh: per-matrix fp16 [rows, k] scratch; z: fp32 scratch
+    /// of sum(sk * rows * n) over the sk > 1 matrices.
+    pub fn exl3m_multi_dense(x: *const c_void, x_stride: c_int, x_bf16: c_int, rows: c_int, k: c_int, nmat: c_int,
+                             suh: *const *const c_void, xh: *const *mut c_void, trellis: *const *const c_void,
+                             svh: *const *const c_void, out: *const *mut c_void, n: *const c_int, sk: *const c_int,
+                             k2: *const c_int, ldy: *const c_int, z: *mut f32, cb: c_int, out_bf16: c_int,
+                             s: CudaStream) -> c_int;
     pub fn exl3m_dense_out(z: *const c_void, svh: *const c_void, out: *mut c_void, rows: c_int, n: c_int, sk: c_int,
                            g: c_int, out_bf16: c_int, out_stride: c_int, s: CudaStream);
     /// int8 dense prefill (TIDELM_INT8_DENSE): exl3m_dense_rot to int8 rows + a scale a row (0 launched, 1 not

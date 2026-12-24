@@ -133,6 +133,12 @@ struct Scratch {
     exl3_single_uid: DeviceBuffer<i32>,
     exl3_single_cnts: DeviceBuffer<i32>,
     exl3_single_mem: DeviceBuffer<i32>,
+    /// Lossless MoE fork (decode/verify, rows <= EXL3_DECODE_MAX_M): private EXL3 scratch for the
+    /// routed-MoE side stream so it can overlap the block's mixer + shared expert on the main stream.
+    exl3_xh_b: DeviceBuffer<u16>,
+    exl3_z_b: DeviceBuffer<f32>,
+    /// Routed-MoE output of the side stream (the serial path writes it to 'y').
+    y_moe: DeviceBuffer<u16>,
     /// Opt-in trunk overlay: fused [q|k|v(|z)] projection output [max_m, 18432] BF16.
     ov_fused: DeviceBuffer<u16>,
     logits_f32: DeviceBuffer<f32>,
@@ -233,6 +239,9 @@ impl Scratch {
             exl3_single_uid: DeviceBuffer::from_slice(&[0i32])?,
             exl3_single_cnts: DeviceBuffer::from_slice(&single_cnts)?,
             exl3_single_mem: DeviceBuffer::from_slice(&single_mem)?,
+            exl3_xh_b: DeviceBuffer::zeroed((EXL3_DECODE_MAX_M * h).max(EXL3_DECODE_MAX_M * topk * cfg.moe_expert_latent_dim))?,
+            exl3_z_b: DeviceBuffer::zeroed((EXL3_DECODE_MAX_M * topk * cfg.moe_expert_hidden_dim).max(EXL3_DECODE_MAX_M * 8 * h))?,
+            y_moe: DeviceBuffer::zeroed(EXL3_DECODE_MAX_M * h)?,
             ov_fused: DeviceBuffer::zeroed(max_m * (cfg.gdp_conv_channels() + cfg.gdp_out_dim()).max(cfg.num_attention_heads * cfg.head_dim + 2 * cfg.head_dim))?,
             logits_f32: DeviceBuffer::zeroed(cfg.vocab_size)?,
             argmax_id: DeviceBuffer::zeroed(1)?,
@@ -289,6 +298,11 @@ pub struct NemoChonkEngine {
     mtp_step_graphs_dsa: HashMap<(usize, usize, usize), GraphExec>,
     mtp_prime_graphs: HashMap<(usize, usize), GraphExec>,
     batch_graphs: HashMap<(Vec<usize>, Vec<usize>, bool), GraphExec>,
+    /// Lossless MoE fork: side stream + fork/join events (TIDELM_NC_MOE_FORK=0 disables).
+    moe_stream: Stream,
+    moe_ev_fork: Event,
+    moe_ev_join: Event,
+    pub moe_fork: bool,
 }
 
 impl NemoChonkEngine {
@@ -340,6 +354,10 @@ impl NemoChonkEngine {
             mtp_step_graphs_dsa: HashMap::new(),
             mtp_prime_graphs: HashMap::new(),
             batch_graphs: HashMap::new(),
+            moe_stream: Stream::new()?,
+            moe_ev_fork: Event::new()?,
+            moe_ev_join: Event::new()?,
+            moe_fork: std::env::var("TIDELM_NC_MOE_FORK").map(|v| v != "0").unwrap_or(true),
         })
     }
 
@@ -461,9 +479,14 @@ impl NemoChonkEngine {
     }
 
     fn exl3_dense(&self, w: &Exl3Linear, x: *const c_void, ldx: usize, out: *mut c_void, ldy: usize, rows: usize, out_bf16: bool) -> Result<()> {
-        let st = self.stream.raw();
+        self.exl3_dense_on(self.stream.raw(), self.scratch.exl3_xh.raw() as *mut c_void, self.scratch.exl3_z.raw() as *mut c_void, w, x, ldx, out, ldy, rows, out_bf16)
+    }
+
+    /// 'exl3_dense' on stream 'st' with EXL3 scratch 'xh' (bf16) / 'z' (f32) - same kernels, same math.
+    #[allow(clippy::too_many_arguments)]
+    fn exl3_dense_on(&self, st: *mut c_void, xh: *mut c_void, z: *mut c_void, w: &Exl3Linear, x: *const c_void, ldx: usize, out: *mut c_void, ldy: usize, rows: usize, out_bf16: bool) -> Result<()> {
         unsafe {
-            exl3m_dense_rot(x, ldx as i32, w.suh.raw(), self.scratch.exl3_xh.raw(), rows as i32, w.k as i32, 1, 1, st);
+            exl3m_dense_rot(x, ldx as i32, w.suh.raw(), xh, rows as i32, w.k as i32, 1, 1, st);
             if rows <= EXL3_DECODE_MAX_M {
                 // Saturate all 48 GB10 SMs on small/medium-N dense projections:
                 // - N<=256 (wk/wv/idx_wk): nt=4, SK=8 -> 16-32 CTAs
@@ -483,37 +506,37 @@ impl NemoChonkEngine {
                 };
                 if sk == 1 && nt == 8 {
                     exl3m_grouped_out_strided(
-                        self.scratch.exl3_xh.raw(), self.scratch.exl3_xh.raw(),
+                        xh, xh,
                         w.ptr_table.raw(), w.ptr_table.raw(),
                         w.k2_table.raw(), w.k2_table.raw(),
                         self.scratch.exl3_single_uid.raw(),
                         self.scratch.exl3_single_cnts.ptr_at(rows),
                         self.scratch.exl3_single_mem.ptr_at(rows * (MAX_MEMBERS as usize)),
-                        self.scratch.exl3_z.raw(),
+                        z,
                         w.k as i32, w.n as i32, rows as i32, 1, MAX_MEMBERS,
                         1, 1, 1, 8, 4, -2, 2, w.k2, w.cb, rows as i32,
                         w.svh.raw(), out, out_bf16 as i32, ldy as i32, st,
                     );
                 } else {
                     exl3m_grouped_cap(
-                        self.scratch.exl3_xh.raw(), self.scratch.exl3_xh.raw(),
+                        xh, xh,
                         w.ptr_table.raw(), w.ptr_table.raw(),
                         w.k2_table.raw(), w.k2_table.raw(),
                         self.scratch.exl3_single_uid.raw(),
                         self.scratch.exl3_single_cnts.ptr_at(rows),
                         self.scratch.exl3_single_mem.ptr_at(rows * (MAX_MEMBERS as usize)),
-                        self.scratch.exl3_z.raw(),
+                        z,
                         w.k as i32, w.n as i32, rows as i32, sk, MAX_MEMBERS,
                         1, 1, 1, nt, 4, -2, 2, w.k2, w.cb, rows as i32, st,
                     );
                     exl3m_dense_out(
-                        self.scratch.exl3_z.raw(), w.svh.raw(), out,
+                        z, w.svh.raw(), out,
                         rows as i32, w.n as i32, sk, 1, out_bf16 as i32, ldy as i32, st,
                     );
                 }
             } else {
                 exl3m_dense_prefill_fat(
-                    self.scratch.exl3_xh.raw(), w.trellis.raw(), w.svh.raw(), out,
+                    xh, w.trellis.raw(), w.svh.raw(), out,
                     rows as i32, w.k as i32, w.n as i32, ldy as i32, w.k2, w.cb, out_bf16 as i32, st,
                 );
             }
@@ -615,7 +638,10 @@ impl NemoChonkEngine {
     }
 
     fn bf16_linear(&self, w: &Bf16Linear, x: *const c_void, rows: usize, y_bf16: *mut c_void, y_f32: *mut c_void) -> Result<()> {
-        let st = self.stream.raw();
+        self.bf16_linear_on(self.stream.raw(), w, x, rows, y_bf16, y_f32)
+    }
+
+    fn bf16_linear_on(&self, st: *mut c_void, w: &Bf16Linear, x: *const c_void, rows: usize, y_bf16: *mut c_void, y_f32: *mut c_void) -> Result<()> {
         let rc = unsafe {
             if rows <= 16 {
                 ds_linear_bf16(st, x, w.k as i64, w.w.raw(), rows as i32, w.n as i32, w.k as i32, 1, y_bf16, y_f32, w.n as i64, std::ptr::null_mut())
@@ -627,7 +653,10 @@ impl NemoChonkEngine {
     }
 
     fn exl3_moe_experts(&self, bank: &Exl3Relu2Bank, rows: usize) -> Result<()> {
-        let st = self.stream.raw();
+        self.exl3_moe_experts_on(self.stream.raw(), self.scratch.exl3_xh.raw() as *mut c_void, self.scratch.exl3_z.raw() as *mut c_void, bank, rows)
+    }
+
+    fn exl3_moe_experts_on(&self, st: *mut c_void, xh: *mut c_void, z: *mut c_void, bank: &Exl3Relu2Bank, rows: usize) -> Result<()> {
         let slots = self.cfg.moe_num_experts_per_tok as i32;
         let e = bank.num_experts as i32;
         let p = (rows as i32) * slots;
@@ -635,7 +664,7 @@ impl NemoChonkEngine {
             exl3m_rot_in(
                 self.scratch.moe_z.raw(), bank.latent_dim as i32, self.scratch.moe_ids.raw(),
                 bank.up_suh.raw(), bank.up_suh.raw(),
-                self.scratch.exl3_xh.raw(), self.scratch.exl3_xh.raw(),
+                xh, xh,
                 rows as i32, bank.latent_dim as i32, slots, e, 1, st,
             );
             if p <= 64 {
@@ -646,16 +675,16 @@ impl NemoChonkEngine {
                 );
                 let nexp_cap = p.min(e);
                 exl3m_grouped_cap(
-                    self.scratch.exl3_xh.raw(), self.scratch.exl3_xh.raw(),
+                    xh, xh,
                     bank.up_ptrs.raw(), bank.up_ptrs.raw(),
                     bank.k2_table.raw(), bank.k2_table.raw(),
                     self.scratch.exl3_uids.raw(), self.scratch.exl3_ucount.raw(),
-                    self.scratch.exl3_members.raw(), self.scratch.exl3_z.raw(),
+                    self.scratch.exl3_members.raw(), z,
                     bank.latent_dim as i32, bank.hidden_dim as i32, p, 1, MAX_MEMBERS,
                     slots, nexp_cap, 1, 8, 4, -2, 2, bank.k2, bank.cb, rows as i32, st,
                 );
                 ck(nc_moe_up_clamped_relu2_rot_in(
-                    st, self.scratch.exl3_z.raw(), self.scratch.moe_ids.raw(),
+                    st, z, self.scratch.moe_ids.raw(),
                     bank.up_svh.raw(), bank.dn_suh.raw(), self.scratch.exl3_xd.raw(),
                     p, bank.hidden_dim as i32, 1, self.cfg.activation_clamp_scale,
                 ), "nc_moe_up_clamped_relu2_rot_in")?;
@@ -664,7 +693,7 @@ impl NemoChonkEngine {
                     bank.dn_ptrs.raw(), bank.dn_ptrs.raw(),
                     bank.k2_table.raw(), bank.k2_table.raw(),
                     self.scratch.exl3_uids.raw(), self.scratch.exl3_ucount.raw(),
-                    self.scratch.exl3_members.raw(), self.scratch.exl3_z.raw(),
+                    self.scratch.exl3_members.raw(), z,
                     bank.hidden_dim as i32, bank.latent_dim as i32, p, 1, MAX_MEMBERS,
                     slots, nexp_cap, 1, 8, 4, -2, 2, bank.k2, bank.cb, rows as i32, st,
                 );
@@ -687,16 +716,16 @@ impl NemoChonkEngine {
                     self.scratch.exl3_ucount.raw(),
                 ), "nc_moe_count_live")?;
                 exl3m_prefill_fat(
-                    self.scratch.exl3_xh.raw(), self.scratch.exl3_xh.raw(),
+                    xh, xh,
                     bank.up_ptrs.raw(), bank.up_ptrs.raw(),
                     bank.k2_table.raw(), bank.k2_table.raw(),
                     self.scratch.exl3_block_slot.raw(), self.scratch.exl3_ucount.raw(),
-                    self.scratch.exl3_members.raw(), self.scratch.exl3_z.raw(),
+                    self.scratch.exl3_members.raw(), z,
                     bank.latent_dim as i32, bank.hidden_dim as i32, p, slots, nb, 1,
                     bank.cb, bank.k2, st,
                 );
                 ck(nc_moe_up_clamped_relu2_rot_in(
-                    st, self.scratch.exl3_z.raw(), self.scratch.moe_ids.raw(),
+                    st, z, self.scratch.moe_ids.raw(),
                     bank.up_svh.raw(), bank.dn_suh.raw(), self.scratch.exl3_xd.raw(),
                     p, bank.hidden_dim as i32, 1, self.cfg.activation_clamp_scale,
                 ), "nc_moe_up_clamped_relu2_rot_in")?;
@@ -705,18 +734,39 @@ impl NemoChonkEngine {
                     bank.dn_ptrs.raw(), bank.dn_ptrs.raw(),
                     bank.k2_table.raw(), bank.k2_table.raw(),
                     self.scratch.exl3_block_slot.raw(), self.scratch.exl3_ucount.raw(),
-                    self.scratch.exl3_members.raw(), self.scratch.exl3_z.raw(),
+                    self.scratch.exl3_members.raw(), z,
                     bank.hidden_dim as i32, bank.latent_dim as i32, p, slots, nb, 1,
                     bank.cb, bank.k2, st,
                 );
             }
             exl3m_down_combine_bf(
-                self.scratch.exl3_z.raw(), self.scratch.moe_ids.raw(), bank.dn_svh.raw(),
+                z, self.scratch.moe_ids.raw(), bank.dn_svh.raw(),
                 self.scratch.moe_wts.raw(), std::ptr::null(), self.scratch.moe_m.raw(),
                 rows as i32, p, bank.latent_dim as i32, 1, slots, e, st,
             );
         }
         ck(unsafe { tidelm_cuda::ffi::cudaGetLastError() }, "exl3_moe_experts")
+    }
+
+    /// Routed MoE of one block (gate -> sigmoid top-k -> latent down -> experts -> latent norm -> up)
+    /// enqueued on 'st' with EXL3 scratch 'xh'/'z', output into 'y_out'. Reads only 'x_sc', which the
+    /// block computes BEFORE its mixer (shortcut MoE), so it can run concurrently with the mixer and
+    /// the shared expert. Same kernels and inputs as the serial path -> bit-exact.
+    fn enqueue_moe_routed_on(&self, moe: &crate::weights::LatentMoeWeights, st: *mut c_void, xh: *mut c_void, z: *mut c_void, m: usize, y_out: *mut c_void) -> Result<()> {
+        let h = self.cfg.hidden_size;
+        let lat = self.cfg.moe_expert_latent_dim;
+        let eps = self.cfg.rms_norm_eps;
+        self.bf16_linear_on(st, &moe.gate, self.scratch.x_sc.raw(), m, std::ptr::null_mut(), self.scratch.moe_logits.raw())?;
+        ck(unsafe { nc_route_sigmoid_bias_topk(st, self.scratch.moe_logits.raw(), 1, moe.router_bias.raw(), self.scratch.moe_ids.raw(), self.scratch.moe_wts.raw(), m as i32, self.cfg.moe_num_experts as i32, self.cfg.moe_num_experts_per_tok as i32, self.cfg.moe_routed_scale) }, "moe_route_fork")?;
+        self.exl3_dense_on(st, xh, z, &moe.down_proj, self.scratch.x_sc.raw(), h, self.scratch.moe_z.raw(), lat, m, true)?;
+        self.exl3_moe_experts_on(st, xh, z, &moe.bank, m)?;
+        if self.cfg.moe_expert_latent_rms_norm {
+            ck(unsafe { nc_rmsnorm_bf16(st, self.scratch.moe_m.raw(), moe.latent_norm.raw(), self.scratch.moe_m_norm.raw(), m as i32, lat as i32, eps) }, "moe_latent_norm_fork")?;
+            self.exl3_dense_on(st, xh, z, &moe.up_proj, self.scratch.moe_m_norm.raw(), lat, y_out, h, m, true)?;
+        } else {
+            self.exl3_dense_on(st, xh, z, &moe.up_proj, self.scratch.moe_m.raw(), lat, y_out, h, m, true)?;
+        }
+        Ok(())
     }
 
     /// Enqueue the 40-block target trunk + readout + lm_head + argmax.
@@ -776,10 +826,21 @@ impl NemoChonkEngine {
 
         for (bi, spec) in self.cfg.blocks.iter().enumerate() {
             let blk = &self.weights.blocks[bi];
+            // Lossless MoE fork only for decode / verify shapes and never while profiling
+            // (per-section timings need the serial order).
+            let fork_moe = self.moe_fork && !timing && m <= EXL3_DECODE_MAX_M
+                && blk.ffn_conn.is_some() && matches!(blk.ffn, FfnWeights::MoE(_));
 
             mark_start(&ev_a)?;
             if let FfnWeights::MoE(ref moe) = blk.ffn {
                 ck(unsafe { nc_wide_read_rmsnorm_bf16(st, self.scratch.r.raw(), moe.sc_read_logit.raw(), moe.sc_norm.raw(), self.scratch.x_sc.raw(), m as i32, s, h as i32, eps) }, "wide_read_sc")?;
+                if fork_moe {
+                    // Fork: routed MoE on the side stream, overlapping mixer + shared expert.
+                    self.moe_ev_fork.record(&self.stream)?;
+                    self.moe_stream.wait_event(&self.moe_ev_fork)?;
+                    self.enqueue_moe_routed_on(moe, self.moe_stream.raw(), self.scratch.exl3_xh_b.raw() as *mut c_void, self.scratch.exl3_z_b.raw() as *mut c_void, m, self.scratch.y_moe.raw() as *mut c_void)?;
+                    self.moe_ev_join.record(&self.moe_stream)?;
+                }
             }
             ck(unsafe { nc_wide_read_rmsnorm_bf16(st, self.scratch.r.raw(), blk.mixer_conn.read_logit.raw(), blk.mixer_conn.norm.raw(), self.scratch.x.raw(), m as i32, s, h as i32, eps) }, "wide_read_mixer")?;
             if let Some(p) = prof.as_deref_mut() { p.embed_wide_ms += mark_end(&ev_a, &ev_b)?; }
@@ -917,6 +978,7 @@ impl NemoChonkEngine {
                     }
                     FfnWeights::MoE(moe) => {
                         let lat = self.cfg.moe_expert_latent_dim;
+                        if !fork_moe {
                         mark_start(&ev_a)?;
                         self.bf16_linear(&moe.gate, self.scratch.x_sc.raw(), m, std::ptr::null_mut(), self.scratch.moe_logits.raw())?;
                         ck(unsafe { nc_route_sigmoid_bias_topk(st, self.scratch.moe_logits.raw(), 1, moe.router_bias.raw(), self.scratch.moe_ids.raw(), self.scratch.moe_wts.raw(), m as i32, self.cfg.moe_num_experts as i32, self.cfg.moe_num_experts_per_tok as i32, self.cfg.moe_routed_scale) }, "moe_route")?;
@@ -935,6 +997,7 @@ impl NemoChonkEngine {
                             self.exl3_dense(&moe.up_proj, self.scratch.moe_m.raw(), lat, self.scratch.y.raw(), h, m, true)?;
                         }
                         if let Some(p) = prof.as_deref_mut() { p.moe_router_proj_ms += mark_end(&ev_a, &ev_b)?; }
+                        }
 
                         mark_start(&ev_a)?;
                         self.exl3_dense_relu2_dense(&moe.shared_w1, &moe.shared_w2, self.scratch.x.raw(), h, self.scratch.y_sh.raw(), h, m)?;
@@ -944,7 +1007,11 @@ impl NemoChonkEngine {
                 }
 
                 mark_start(&ev_a)?;
-                if matches!(blk.ffn, FfnWeights::MoE(_)) {
+                if fork_moe {
+                    // Join the routed-MoE side stream, then the same residual write as the serial path.
+                    self.stream.wait_event(&self.moe_ev_join)?;
+                    ck(unsafe { nc_wide_write_add_bf16(st, self.scratch.r.raw(), self.scratch.y_moe.raw(), self.scratch.y_sh.raw(), ffn_conn.write_logit.raw(), ffn_conn.ret_logit.raw(), m as i32, s, h as i32, max_forget) }, "wide_write_ffn_add_fork")?;
+                } else if matches!(blk.ffn, FfnWeights::MoE(_)) {
                     ck(unsafe { nc_wide_write_add_bf16(st, self.scratch.r.raw(), self.scratch.y.raw(), self.scratch.y_sh.raw(), ffn_conn.write_logit.raw(), ffn_conn.ret_logit.raw(), m as i32, s, h as i32, max_forget) }, "wide_write_ffn_add")?;
                 } else {
                     ck(unsafe { nc_wide_write_bf16(st, self.scratch.r.raw(), self.scratch.y.raw(), ffn_conn.write_logit.raw(), ffn_conn.ret_logit.raw(), m as i32, s, h as i32, max_forget) }, "wide_write_ffn")?;

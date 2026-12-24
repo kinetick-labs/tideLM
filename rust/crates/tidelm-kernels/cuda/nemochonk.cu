@@ -965,26 +965,53 @@ __global__ void __launch_bounds__(256) nc_route_sigmoid_bias_topk_kernel(
     }
     __syncthreads();
 
-    if (tid == 0) {
+    // Lossless warp-parallel top-K (was a single-thread K x E scan: ~5k dependent shared-memory
+    // compares a row, ~20 us a MoE layer on GB10). Warp 0 keeps the E <= 512 keys in registers
+    // (16 a lane, lane-major index e = lane + 32*j) and runs K exact argmax rounds whose result is
+    // identical to the serial loop: strict '>' against -FLT_MAX (so -FLT_MAX / -inf / NaN keys are
+    // never picked), ties to the LOWEST index, best_e = 0 when nothing beats -FLT_MAX, and the
+    // chosen key set to -FLT_MAX. wsum is accumulated by lane 0 in the same pick order -> bit-exact.
+    if (tid < 32) {
+        constexpr int KPL = 16;  // keys a lane (E <= 512 = sh_key's size)
+        float key[KPL];
+#pragma unroll
+        for (int j = 0; j < KPL; ++j) {
+            const int e = tid + 32 * j;
+            key[j] = (e < E) ? sh_key[e] : -FLT_MAX;
+        }
         float wsum = 0.0f;
         int32_t chosen[16];
         float chosen_sc[16];
         for (int k = 0; k < K; ++k) {
-            int best_e = 0;
-            float best_v = -FLT_MAX;
-            for (int e = 0; e < E; ++e) {
-                float v = sh_key[e];
-                if (v > best_v) { best_v = v; best_e = e; }
+            float bv = -FLT_MAX;
+            int bi = 0x7fffffff;
+#pragma unroll
+            for (int j = 0; j < KPL; ++j) {
+                if (key[j] > bv) { bv = key[j]; bi = tid + 32 * j; }  // ascending e: first max wins
             }
-            sh_key[best_e] = -FLT_MAX;
-            chosen[k] = best_e;
-            chosen_sc[k] = sh_score[best_e];
-            wsum += chosen_sc[k];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            const int best_e = (bi == 0x7fffffff) ? 0 : bi;
+#pragma unroll
+            for (int j = 0; j < KPL; ++j) {
+                if (tid + 32 * j == best_e) key[j] = -FLT_MAX;
+            }
+            if (tid == 0) {
+                chosen[k] = best_e;
+                chosen_sc[k] = sh_score[best_e];
+                wsum += chosen_sc[k];
+            }
         }
-        const float inv = (wsum > 0.0f) ? (routed_scale / wsum) : 0.0f;
-        for (int k = 0; k < K; ++k) {
-            ids_out[(int64_t)m * K + k] = chosen[k];
-            wts_out[(int64_t)m * K + k] = chosen_sc[k] * inv;
+        if (tid == 0) {
+            const float inv = (wsum > 0.0f) ? (routed_scale / wsum) : 0.0f;
+            for (int k = 0; k < K; ++k) {
+                ids_out[(int64_t)m * K + k] = chosen[k];
+                wts_out[(int64_t)m * K + k] = chosen_sc[k] * inv;
+            }
         }
     }
 }

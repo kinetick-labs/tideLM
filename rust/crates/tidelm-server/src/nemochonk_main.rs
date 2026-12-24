@@ -74,67 +74,77 @@ impl Rng64 {
     }
 }
 
+/// The canonical sampling law (the same as the GPU sampler nc_canon_sample_rows and the DFlash2
+/// rejection sampler nc_spec_accept): temperature, then top_k (0 = off; NO implicit cap), top_p on the
+/// top-k-renormalised distribution, min_p relative to the max; every filter keeps { x >= threshold }
+/// (ties kept). Used on the host only for the first token after prefill.
 fn sample_logits(logits: &[f32], p: &SampleParams, rng: &mut Rng64) -> u32 {
-    if p.is_greedy() {
-        let mut best_i = 0usize;
-        let mut best_v = f32::NEG_INFINITY;
-        for (i, &v) in logits.iter().enumerate() {
-            if v > best_v {
-                best_v = v;
-                best_i = i;
-            }
+    let mut mx = f32::NEG_INFINITY;
+    let mut best_i = 0usize;
+    for (i, &v) in logits.iter().enumerate() {
+        if v.is_finite() && v > mx {
+            mx = v;
+            best_i = i;
         }
+    }
+    if p.is_greedy() || !mx.is_finite() {
         return best_i as u32;
     }
-
-    let inv_t = 1.0 / p.temperature.max(1e-5);
-    let mut pairs: Vec<(usize, f32)> = logits
-        .iter()
-        .enumerate()
-        .filter(|(_, &v)| v.is_finite())
-        .map(|(i, &v)| (i, v * inv_t))
-        .collect();
-    if pairs.is_empty() {
-        return 0;
+    let t = p.temperature;
+    // candidates sorted by value desc (elements more than 40 nats below the max carry < 1e-17 of the
+    // mass each and can never be inside a top_p / min_p threshold that matters)
+    let mut vals: Vec<f32> = logits.iter().copied().filter(|v| v.is_finite() && (v - mx) / t > -40.0).collect();
+    vals.sort_unstable_by(|a, b| b.total_cmp(a));
+    let mut thr = f32::NEG_INFINITY;
+    let mut zk_end = vals.len();
+    if p.top_k > 0 && p.top_k < logits.len() {
+        let kth = if p.top_k <= vals.len() { vals[p.top_k - 1] } else { f32::NEG_INFINITY };
+        thr = thr.max(kth);
+        zk_end = vals.iter().position(|&v| v < kth).unwrap_or(vals.len());
     }
-    let k = if p.top_k > 0 && p.top_k < pairs.len() { p.top_k } else { pairs.len().min(256) };
-    pairs.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
-    pairs.truncate(k);
-    pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-
-    let max_v = pairs[0].1;
-    let mut probs: Vec<(usize, f32)> = Vec::with_capacity(pairs.len());
-    let mut sum = 0.0f32;
-    for (i, v) in pairs {
-        let pr = (v - max_v).exp();
-        sum += pr;
-        probs.push((i, pr));
+    if p.top_p > 0.0 && p.top_p < 1.0 {
+        let w: Vec<f64> = vals[..zk_end].iter().map(|&v| (((v - mx) / t) as f64).exp()).collect();
+        let zk: f64 = w.iter().sum();
+        let target = p.top_p as f64 * zk;
+        let mut cum = 0.0f64;
+        let mut tp = vals[0];
+        let mut j = 0;
+        while j < zk_end {
+            // a whole tie group at once (ties are kept)
+            let v = vals[j];
+            while j < zk_end && vals[j] == v {
+                cum += w[j];
+                j += 1;
+            }
+            tp = v;
+            if cum >= target {
+                break;
+            }
+        }
+        thr = thr.max(tp);
     }
-    if sum <= 0.0 {
-        return probs[0].0 as u32;
+    if p.min_p > 0.0 {
+        thr = thr.max(if p.min_p >= 1.0 { mx } else { mx + t * p.min_p.ln() });
     }
-    let inv_sum = 1.0 / sum;
-    let cutoff = p.top_p.clamp(1e-4, 1.0);
-    let mut cum = 0.0f32;
-    let mut keep = probs.len();
-    for (idx, (_, pr)) in probs.iter_mut().enumerate() {
-        *pr *= inv_sum;
-        cum += *pr;
-        if cum >= cutoff {
-            keep = idx + 1;
-            break;
+    let mut total = 0.0f64;
+    for &v in logits {
+        if v.is_finite() && v >= thr {
+            total += (((v - mx) / t) as f64).exp();
         }
     }
-    probs.truncate(keep);
-    let total: f32 = probs.iter().map(|(_, pr)| *pr).sum();
-    let mut r = rng.next_f32() * total;
-    for &(i, pr) in &probs {
-        r -= pr;
-        if r <= 0.0 {
-            return i as u32;
+    let mut r = rng.next_f32() as f64 * total;
+    let mut last = best_i;
+    for (i, &v) in logits.iter().enumerate() {
+        if v.is_finite() && v >= thr {
+            let w = (((v - mx) / t) as f64).exp();
+            last = i;
+            if r < w {
+                return i as u32;
+            }
+            r -= w;
         }
     }
-    probs[0].0 as u32
+    last as u32
 }
 
 // ============================================================================
@@ -475,6 +485,7 @@ struct ActiveSession {
     spec_rounds: usize,
     spec_proposed: usize,
     spec_accepted: usize,
+    df_stats: tidelm_nemochonk::DFlashRoundStats,
 }
 
 impl ActiveSession {
@@ -526,6 +537,9 @@ impl ActiveSession {
                     "[nemochonk] req={} spec={} rounds={} proposed={} accepted={} ({:.1}%) avg_tok/round={:.2} decode_tok_s={:.2} gen={}",
                     self.id, lbl, self.spec_rounds, self.spec_proposed, self.spec_accepted, acc_pct, avg_tpr, decode_tok_s, self.generated
                 );
+                if self.df_stats.rounds > 0 {
+                    eprintln!("[dflash2-stats] req={} {}", self.id, self.df_stats.report());
+                }
             }
         }
         let _ = self.tx.send(NcEvent::Done {
@@ -755,6 +769,7 @@ fn run_scheduler(
                         spec_rounds: 0,
                         spec_proposed: 0,
                         spec_accepted: 0,
+                        df_stats: Default::default(),
                     };
 
                     if let Some(reason) = sess.emit_and_check(first_tok, &tokenizer) {
@@ -803,6 +818,9 @@ fn run_scheduler(
                     active[0].spec_rounds += 1;
                     active[0].spec_proposed += b.saturating_sub(1);
                     active[0].spec_accepted += acc;
+                    if let Some(st) = engine.dflash_take_stats() {
+                        active[0].df_stats.merge(&st);
+                    }
                     let mut done_reason: Option<&'static str> = None;
                     for (tid, _val) in committed {
                         let t = tid as u32;
@@ -866,7 +884,8 @@ fn run_scheduler(
             let slots: Vec<usize> = active.iter().map(|s| s.slot).collect();
             let toks: Vec<u32> = active.iter().map(|s| s.last_token).collect();
             let all_greedy = active.iter().all(|s| s.sample.is_greedy());
-            let can_gpu_sample = !all_greedy && active.iter().all(|s| s.sample.top_k == 0);
+            // one canonical law on the GPU for every stochastic row (no CPU fallback, no top_k cap)
+            let can_gpu_sample = !all_greedy;
             if all_greedy {
                 match engine.decode_batch_argmax(&slots, &toks) {
                     Ok(next_toks) => {
@@ -895,8 +914,10 @@ fn run_scheduler(
             } else if can_gpu_sample {
                 let temps: Vec<f32> = active.iter().map(|s| s.sample.temperature).collect();
                 let top_ps: Vec<f32> = active.iter().map(|s| s.sample.top_p).collect();
+                let top_ks: Vec<i32> = active.iter().map(|s| s.sample.top_k.min(i32::MAX as usize) as i32).collect();
+                let min_ps: Vec<f32> = active.iter().map(|s| s.sample.min_p).collect();
                 let seeds: Vec<u64> = active.iter_mut().map(|s| s.rng.next_u64()).collect();
-                match engine.decode_batch_sample(&slots, &toks, &temps, &top_ps, &seeds) {
+                match engine.decode_batch_sample(&slots, &toks, &temps, &top_ps, &top_ks, &min_ps, &seeds) {
                     Ok(next_toks) => {
                         let mut finished: Vec<(usize, &'static str)> = Vec::new();
                         for (i, &next_tok) in next_toks.iter().enumerate() {
@@ -1988,6 +2009,11 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
                 if st.proposed > 0 { 100.0 * st.accepted as f64 / st.proposed as f64 } else { 0.0 },
                 if st.rounds > 0 { st.emitted as f64 / st.rounds as f64 } else { 0.0 },
             );
+        }
+        if let Some(st) = engine.dflash_take_stats() {
+            if st.rounds > 0 {
+                eprintln!("[dflash2-stats] cli {}", st.report());
+            }
         }
         println!("TOKENS: {}", gen_ids.join(","));
         println!("FIRST_LOGIT: {:.4}", first_logit);

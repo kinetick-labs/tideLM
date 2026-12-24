@@ -113,6 +113,15 @@ extern "C" {
         top_k: c_int, part_vals: *mut c_void, part_ids: *mut c_void, out_vals: *mut c_void,
         out_ids: *mut c_void,
     ) -> c_int;
+    /// Split-K GQA DFlash2 block attention (one CTA per kv head x key split, all query rows of the
+    /// head); returns -1 without launching when the shape is not covered (caller falls back to attn).
+    pub fn df2_launch_attn_split(
+        stream: CudaStream, q: *const c_void, kb: *const c_void, vb: *const c_void,
+        k_cache: *const c_void, v_cache: *const c_void, ctx_len: i64, kv_cap: i64,
+        is_ring: c_int, sliding_window: c_int, is_causal: c_int, block_len: c_int,
+        qh: c_int, kvh: c_int, scale: f32, part_ml: *mut c_void, part_acc: *mut c_void,
+        max_splits: c_int, out: *mut c_void,
+    ) -> c_int;
     pub fn df2_launch_selector_walk(
         stream: CudaStream, pred_cb: *const c_void, succ_cb: *const c_void, sel_z: *const c_void,
         cand_vals: *const c_void, cand_ids: *const c_void, anchor_token: c_int, steps: c_int,

@@ -140,7 +140,7 @@ __global__ void __launch_bounds__(256) nc_wide_read_rmsnorm_kernel(
     const __nv_bfloat16* __restrict__ read_logit,
     const __nv_bfloat16* __restrict__ norm_w,
     __nv_bfloat16* __restrict__ out,
-    int S, int H, float eps
+    int S, int H, float eps, long long out_stride
 ) {
     const int m = (int)blockIdx.x;
     const int tid = (int)threadIdx.x;
@@ -153,7 +153,7 @@ __global__ void __launch_bounds__(256) nc_wide_read_rmsnorm_kernel(
     __syncthreads();
 
     const __nv_bfloat16* r_row = R + (int64_t)m * S * H;
-    __nv_bfloat16* o_row = out + (int64_t)m * H;
+    __nv_bfloat16* o_row = out + (int64_t)m * out_stride;
 
     if (H == 3072 && S == 3) {
         // 3072 / (256 * 4) = 3 vectorized chunks of 4 BF16s per thread — single pass, zero re-read of R!
@@ -2230,7 +2230,21 @@ int nc_wide_read_rmsnorm_bf16(void* stream, const void* R, const void* read_logi
     if (M <= 0) return 0;
     nc_launch(nc_wide_read_rmsnorm_kernel, dim3((unsigned)M), dim3(256), 0, NC_ST,
               static_cast<const __nv_bfloat16*>(R), static_cast<const __nv_bfloat16*>(read_logit),
-              static_cast<const __nv_bfloat16*>(norm_w), static_cast<__nv_bfloat16*>(out), S, H, eps);
+              static_cast<const __nv_bfloat16*>(norm_w), static_cast<__nv_bfloat16*>(out), S, H, eps, (long long)H);
+    NC_RET;
+}
+
+// DFlash2 "block_readout" tap (TensorFold contract): the tap of target block bi is the NEXT block's
+// normed mixer input (x_mixer = rmsnorm(readout(R, blocks[bi+1].read), blocks[bi+1].norm)) and, for
+// the last block, h_final = rmsnorm(readout(R, head.read), final_norm). Same kernel/bits as the
+// forward's own read, stored into slot tap_slot of the packed [M, num_taps, H] tap rows.
+extern "C" int nc_wide_read_rmsnorm_tap_bf16(void* stream, const void* R, const void* read_logit, const void* norm_w,
+                                            void* out_taps, int M, int S, int H, float eps, int num_taps, int tap_slot) {
+    if (M <= 0) return 0;
+    nc_launch(nc_wide_read_rmsnorm_kernel, dim3((unsigned)M), dim3(256), 0, NC_ST,
+              static_cast<const __nv_bfloat16*>(R), static_cast<const __nv_bfloat16*>(read_logit),
+              static_cast<const __nv_bfloat16*>(norm_w),
+              static_cast<__nv_bfloat16*>(out_taps) + (int64_t)tap_slot * H, S, H, eps, (long long)num_taps * H);
     NC_RET;
 }
 
@@ -3272,5 +3286,364 @@ extern "C" int nc_wide_readout_tap_bf16(
         static_cast<const __nv_bfloat16*>(read_logit),
         static_cast<__nv_bfloat16*>(out_taps),
         M, S, H, num_taps, tap_slot, mode);
+    NC_RET;
+}
+
+
+// ============================================================================
+// Canonical stochastic sampler: ONE law for every stochastic path (batched decode,
+// DFlash2 rejection sampling), entirely on the GPU, deterministic for a given seed.
+//
+// Law for a row x[0..V) with (T, top_k, top_p, min_p), T > 0 (T <= 0: argmax, first index):
+//   z_i = (x_i - max x) / T over finite x_i; every filter keeps { i : x_i >= t } (ties kept):
+//   top_k (0 < k < V): t_k = the k-th largest x;
+//   top_p (0 < p < 1): t_p = the largest t >= t_k with  sum_{x_i >= t} e^z_i >= p * sum_{x_i >= t_k} e^z_i
+//                      (nucleus of the top-k-renormalised distribution);
+//   min_p (> 0):       t_m = max x + T ln(min_p)  (p_i >= min_p * p_max);
+//   kept = { x_i >= max(t_k, t_p, t_m) },  P(i) = e^z_i / S,  S = sum_kept e^z_i.
+// No implicit top-k cap. Draws: Gumbel-max over kept (argmax z_i - ln E_i, E_i ~ Exp(1) from a
+// counter-based hash of (seed, stream, i)), so a draw is one parallel pass, no sort, no scan.
+// ============================================================================
+namespace ncs {
+constexpr int CT = 1024;
+constexpr int NW = CT / 32;
+
+__device__ __forceinline__ unsigned f2key(float x) {
+    const unsigned u = __float_as_uint(x);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+__device__ __forceinline__ unsigned long long mix64(unsigned long long z) {
+    z += 0x9e3779b97f4a7c15ULL;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+__device__ __forceinline__ unsigned hash32(unsigned long long seed, unsigned long long stream, unsigned idx) {
+    return (unsigned)(mix64(seed ^ mix64((stream << 32) ^ (unsigned long long)idx ^ 0x5851f42d4c957f2dULL)) >> 32);
+}
+// u in (0, 1)
+__device__ __forceinline__ float unif(unsigned long long seed, unsigned long long stream, unsigned idx) {
+    return ((float)(hash32(seed, stream, idx) >> 8) + 0.5f) * (1.0f / 16777216.0f);
+}
+// E ~ Exp(1) = -ln u, accurate at both ends (32-bit u)
+__device__ __forceinline__ float exp1(unsigned long long seed, unsigned long long stream, unsigned idx) {
+    const unsigned r = hash32(seed, stream, idx);
+    if (r < 0x80000000u) return -logf(((float)r + 0.5f) * 2.3283064365386963e-10f);
+    const float v = ((float)(0xffffffffu - r) + 0.5f) * 2.3283064365386963e-10f;
+    return -log1pf(-v);
+}
+
+__device__ __forceinline__ float block_max(float v, float* red) {
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
+    __syncthreads();
+    if (l == 0) red[w] = v;
+    __syncthreads();
+    if (w == 0) {
+        float x = (l < NW) ? red[l] : -INFINITY;
+        for (int o = 16; o > 0; o >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, o));
+        if (l == 0) red[0] = x;
+    }
+    __syncthreads();
+    return red[0];
+}
+// deterministic: fixed shuffle tree, then warp sums added in warp order
+__device__ __forceinline__ float block_sum(float v, float* red) {
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
+    __syncthreads();
+    if (l == 0) red[w] = v;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float x = 0.0f;
+        for (int i = 0; i < NW; ++i) x += red[i];
+        red[0] = x;
+    }
+    __syncthreads();
+    return red[0];
+}
+__device__ __forceinline__ unsigned block_count(unsigned v, unsigned* red) {
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
+    __syncthreads();
+    if (l == 0) red[w] = v;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        unsigned x = 0;
+        for (int i = 0; i < NW; ++i) x += red[i];
+        red[0] = x;
+    }
+    __syncthreads();
+    return red[0];
+}
+// (value, index) argmax, ties to the smaller index
+__device__ __forceinline__ void block_argmax(float& v, int& idx, float* redv, int* redi) {
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, v, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, idx, o);
+        if (ov > v || (ov == v && (unsigned)oi < (unsigned)idx)) { v = ov; idx = oi; }
+    }
+    const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
+    __syncthreads();
+    if (l == 0) { redv[w] = v; redi[w] = idx; }
+    __syncthreads();
+    if (w == 0) {
+        float x = (l < NW) ? redv[l] : -INFINITY;
+        int xi = (l < NW) ? redi[l] : -1;
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, x, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, xi, o);
+            if (ov > x || (ov == x && (unsigned)oi < (unsigned)xi)) { x = ov; xi = oi; }
+        }
+        if (l == 0) { redv[0] = x; redi[0] = xi; }
+    }
+    __syncthreads();
+    v = redv[0];
+    idx = redi[0];
+}
+
+struct Stats { float mx; unsigned thr; float lnS; float T; };
+
+// Row statistics of the canonical law (block of CT threads, every thread gets the result).
+__device__ Stats row_stats(const float* __restrict__ x, int V, float T, int top_k, float top_p, float min_p,
+                           float* red, unsigned* redu) {
+    Stats st;
+    float mx = -INFINITY;
+    for (int i = threadIdx.x; i < V; i += CT) {
+        const float v = x[i];
+        if (isfinite(v)) mx = fmaxf(mx, v);
+    }
+    mx = block_max(mx, red);
+    st.mx = mx;
+    st.T = T;
+    st.lnS = 0.0f;
+    if (!(T > 0.0f) || !isfinite(mx)) { st.thr = isfinite(mx) ? f2key(mx) : 0u; return st; }
+    const float inv_t = 1.0f / T;
+    const unsigned kmax = f2key(mx);
+    unsigned thr_k = 0u;
+    if (top_k > 0 && top_k < V) {
+        unsigned lo = 0u, hi = kmax;        // largest t with count(key >= t) >= top_k
+        while (lo < hi) {
+            const unsigned mid = lo + (unsigned)(((unsigned long long)hi - lo + 1ULL) >> 1);
+            unsigned c = 0;
+            for (int i = threadIdx.x; i < V; i += CT) {
+                const float v = x[i];
+                c += (isfinite(v) && f2key(v) >= mid) ? 1u : 0u;
+            }
+            c = block_count(c, redu);
+            if (c >= (unsigned)top_k) lo = mid; else hi = mid - 1u;
+        }
+        thr_k = lo;
+    }
+    unsigned thr_p = thr_k;
+    if (top_p > 0.0f && top_p < 1.0f) {
+        float zk = 0.0f;
+        for (int i = threadIdx.x; i < V; i += CT) {
+            const float v = x[i];
+            if (isfinite(v) && f2key(v) >= thr_k) zk += __expf((v - mx) * inv_t);
+        }
+        zk = block_sum(zk, red);
+        const float target = top_p * zk;
+        unsigned lo = thr_k, hi = kmax;     // largest t >= thr_k with mass(key >= t) >= target
+        while (lo < hi) {
+            const unsigned mid = lo + (unsigned)(((unsigned long long)hi - lo + 1ULL) >> 1);
+            float m = 0.0f;
+            for (int i = threadIdx.x; i < V; i += CT) {
+                const float v = x[i];
+                if (isfinite(v) && f2key(v) >= mid) m += __expf((v - mx) * inv_t);
+            }
+            m = block_sum(m, red);
+            if (m >= target) lo = mid; else hi = mid - 1u;
+        }
+        thr_p = lo;
+    }
+    unsigned thr = thr_k > thr_p ? thr_k : thr_p;
+    if (min_p > 0.0f) {
+        const unsigned tm = (min_p >= 1.0f) ? kmax : f2key(mx + T * logf(min_p));
+        if (tm > thr) thr = tm;
+    }
+    float S = 0.0f;
+    for (int i = threadIdx.x; i < V; i += CT) {
+        const float v = x[i];
+        if (isfinite(v) && f2key(v) >= thr) S += __expf((v - mx) * inv_t);
+    }
+    S = block_sum(S, red);
+    st.thr = thr;
+    st.lnS = logf(S);
+    return st;
+}
+
+// log P(i) under the canonical law, -inf when filtered out
+__device__ __forceinline__ float log_p(float v, const Stats& st) {
+    if (!isfinite(v) || f2key(v) < st.thr) return -INFINITY;
+    return (v - st.mx) / st.T - st.lnS;
+}
+
+// One draw from P (ncand == 0) or from the rejection residual max(P - q, 0) over the sorted
+// candidate list (cid ascending, cq their draft probabilities). Returns -1 if the residual is empty.
+__device__ int gumbel_draw(const float* __restrict__ x, int V, const Stats& st, unsigned long long seed,
+                           unsigned long long stream, const int* cid, const float* cq, int ncand,
+                           float* redv, int* redi) {
+    if (!(st.T > 0.0f)) {
+        // argmax, first index
+        float best = -INFINITY; int bi = 0x7fffffff;
+        for (int i = threadIdx.x; i < V; i += CT) {
+            const float v = x[i];
+            if (isfinite(v) && (v > best)) { best = v; bi = i; }
+        }
+        block_argmax(best, bi, redv, redi);
+        return bi == 0x7fffffff ? 0 : bi;
+    }
+    float best = -INFINITY; int bi = 0x7fffffff;
+    for (int i = threadIdx.x; i < V; i += CT) {
+        float lp = log_p(x[i], st);
+        if (lp == -INFINITY) continue;
+        if (ncand > 0) {
+            int lo = 0, hi = ncand - 1, at = -1;
+            while (lo <= hi) {
+                const int mid = (lo + hi) >> 1;
+                if (cid[mid] == i) { at = mid; break; }
+                if (cid[mid] < i) lo = mid + 1; else hi = mid - 1;
+            }
+            if (at >= 0) {
+                const float r = __expf(lp) - cq[at];
+                if (!(r > 0.0f)) continue;
+                lp = logf(r);
+            }
+        }
+        const float g = lp - logf(exp1(seed, stream, (unsigned)i));
+        if (g > best) { best = g; bi = i; }
+    }
+    block_argmax(best, bi, redv, redi);
+    return (best == -INFINITY) ? -1 : bi;
+}
+}  // namespace ncs
+
+// Batched decode draw, one block a row, per-row (T, top_k, top_p, min_p, seed).
+__global__ void __launch_bounds__(1024) nc_canon_sample_rows_kernel(
+    const float* __restrict__ logits, int V, const float* __restrict__ temps, const float* __restrict__ top_ps,
+    const int* __restrict__ top_ks, const float* __restrict__ min_ps, const unsigned long long* __restrict__ seeds,
+    int* __restrict__ out_ids) {
+    __shared__ float red[32];
+    __shared__ unsigned redu[32];
+    __shared__ int redi[32];
+    const int row = blockIdx.x;
+    const float* x = logits + (size_t)row * V;
+    const ncs::Stats st = ncs::row_stats(x, V, temps[row], top_ks[row], top_ps[row], min_ps[row], red, redu);
+    int tok = ncs::gumbel_draw(x, V, st, seeds[row], 0x5A3D1ULL, nullptr, nullptr, 0, red, redi);
+    if (threadIdx.x == 0) out_ids[row] = tok < 0 ? 0 : tok;
+}
+
+// Per-row statistics for speculative verification (rows = verify_m), one law for all rows.
+__global__ void __launch_bounds__(1024) nc_spec_row_stats_kernel(
+    const float* __restrict__ logits, int V, float T, int top_k, float top_p, float min_p, float4* __restrict__ out) {
+    __shared__ float red[32];
+    __shared__ unsigned redu[32];
+    const int row = blockIdx.x;
+    const ncs::Stats st = ncs::row_stats(logits + (size_t)row * V, V, T, top_k, top_p, min_p, red, redu);
+    if (threadIdx.x == 0) out[row] = make_float4(st.mx, __uint_as_float(st.thr), st.lnS, st.T);
+}
+
+// Speculative acceptance on the GPU. greedy: longest prefix with draft[j] == argmax_ids[j], bonus =
+// argmax_ids[acc]. Stochastic (lossless): accept draft j with prob min(1, P_j(d)/q_j(d)); at the first
+// rejection draw from max(P_j - q_j, 0), else the bonus from P_steps. Packs, for one small D2H:
+// out[0] = accepted, out[1] = committed token after the accepted drafts, out[2] = its logit (bits),
+// out[3 + j] = draft[j], out[3 + steps + j] = logit of draft[j] (bits), j < steps.
+__global__ void __launch_bounds__(1024) nc_spec_accept_kernel(
+    const float* __restrict__ logits, int V, int steps, const int* __restrict__ draft,
+    const int* __restrict__ cand_ids, const float* __restrict__ q_probs, int K, const float4* __restrict__ stats,
+    unsigned long long seed, int greedy, const int* __restrict__ argmax_ids, const float* __restrict__ argmax_vals,
+    int* __restrict__ out) {
+    __shared__ float redv[32];
+    __shared__ int redi[32];
+    __shared__ int s_cid[64];
+    __shared__ float s_cq[64];
+    __shared__ int s_acc, s_ncand;
+    const int tid = threadIdx.x;
+    if (tid < steps) {
+        const int d = draft[tid];
+        out[3 + tid] = d;
+        out[3 + steps + tid] = __float_as_int(logits[(size_t)tid * V + d]);
+    }
+    if (greedy) {
+        if (tid == 0) {
+            int acc = 0;
+            while (acc < steps && draft[acc] == argmax_ids[acc]) ++acc;
+            out[0] = acc;
+            out[1] = argmax_ids[acc];
+            out[2] = __float_as_int(argmax_vals[acc]);
+        }
+        return;
+    }
+    if (tid == 0) {
+        int acc = 0;
+        for (; acc < steps; ++acc) {
+            const float4 s4 = stats[acc];
+            const ncs::Stats st{s4.x, __float_as_uint(s4.y), s4.z, s4.w};
+            const int d = draft[acc];
+            const float p = __expf(ncs::log_p(logits[(size_t)acc * V + d], st));
+            float q = 0.0f;
+            for (int c = 0; c < K; ++c)
+                if (cand_ids[acc * K + c] == d) q += q_probs[acc * K + c];
+            const float u = ncs::unif(seed, 0xACCE97ULL, (unsigned)acc);
+            if (!(u * q < p)) break;      // accept iff u < p / q
+        }
+        s_acc = acc;
+        int n = 0;
+        if (acc < steps) {
+            for (int c = 0; c < K && c < 64; ++c) {
+                const int id = cand_ids[acc * K + c];
+                const float qv = q_probs[acc * K + c];
+                int at = -1;
+                for (int t = 0; t < n; ++t) if (s_cid[t] == id) { at = t; break; }
+                if (at >= 0) { s_cq[at] += qv; continue; }
+                int pos = n++;
+                while (pos > 0 && s_cid[pos - 1] > id) { s_cid[pos] = s_cid[pos - 1]; s_cq[pos] = s_cq[pos - 1]; --pos; }
+                s_cid[pos] = id; s_cq[pos] = qv;
+            }
+        }
+        s_ncand = n;
+    }
+    __syncthreads();
+    const int row = s_acc;
+    const float4 s4 = stats[row];
+    const ncs::Stats st{s4.x, __float_as_uint(s4.y), s4.z, s4.w};
+    const float* x = logits + (size_t)row * V;
+    int tok = ncs::gumbel_draw(x, V, st, seed, 0xB0005ULL + (unsigned long long)row, s_cid, s_cq, s_ncand, redv, redi);
+    if (tok < 0)   // residual numerically empty (P == q): draw from P
+        tok = ncs::gumbel_draw(x, V, st, seed, 0xB0105ULL + (unsigned long long)row, nullptr, nullptr, 0, redv, redi);
+    if (tid == 0) {
+        if (tok < 0) tok = 0;
+        out[0] = row;
+        out[1] = tok;
+        out[2] = __float_as_int(x[tok]);
+    }
+}
+
+extern "C" int nc_canon_sample_rows(void* stream, const void* logits, int rows, int V, const void* temps,
+                                    const void* top_ps, const void* top_ks, const void* min_ps, const void* seeds,
+                                    void* out_ids) {
+    if (rows <= 0) return 0;
+    nc_launch(nc_canon_sample_rows_kernel, dim3((unsigned)rows), dim3(1024), 0, NC_ST,
+              static_cast<const float*>(logits), V, static_cast<const float*>(temps),
+              static_cast<const float*>(top_ps), static_cast<const int*>(top_ks), static_cast<const float*>(min_ps),
+              static_cast<const unsigned long long*>(seeds), static_cast<int*>(out_ids));
+    NC_RET;
+}
+
+extern "C" int nc_spec_accept(void* stream, const void* logits, int V, int steps, const void* draft,
+                              const void* cand_ids, const void* q_probs, int K, void* stats, float T, int top_k,
+                              float top_p, float min_p, unsigned long long seed, int greedy, const void* argmax_ids,
+                              const void* argmax_vals, void* out) {
+    if (steps < 0 || K > 64) return 1;
+    if (!greedy) {
+        nc_launch(nc_spec_row_stats_kernel, dim3((unsigned)(steps + 1)), dim3(1024), 0, NC_ST,
+                  static_cast<const float*>(logits), V, T, top_k, top_p, min_p, static_cast<float4*>(stats));
+    }
+    nc_launch(nc_spec_accept_kernel, dim3(1), dim3(1024), 0, NC_ST,
+              static_cast<const float*>(logits), V, steps, static_cast<const int*>(draft),
+              static_cast<const int*>(cand_ids), static_cast<const float*>(q_probs), K,
+              static_cast<const float4*>(stats), seed, greedy, static_cast<const int*>(argmax_ids),
+              static_cast<const float*>(argmax_vals), static_cast<int*>(out));
     NC_RET;
 }

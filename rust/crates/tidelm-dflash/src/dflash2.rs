@@ -208,14 +208,18 @@ impl DFlash2Config {
             match ov.as_str() {
                 "mean" => return 1,
                 "stream0" => return 2,
-                "readout" | "block_readout" => return 0,
+                // legacy (pre-fix) un-normalised head-readout taps, kept only for A/B diagnostics
+                "raw_readout" | "readout" => return 0,
+                "block_readout" | "normed" => return 3,
                 _ => {}
             }
         }
         match self.tap_mode.as_str() {
             "mean" => 1,
             "stream0" => 2,
-            _ => 0, // "block_readout"
+            "wide_residual_readout" => 0,
+            // "block_readout" (TensorFold contract): next block's normed mixer input / final-normed h
+            _ => 3,
         }
     }
 }
@@ -515,10 +519,10 @@ pub fn rejection_sample_stochastic(
 mod cuda_impl {
     use super::*;
     use std::os::raw::c_void;
-    use tidelm_cuda::{DeviceBuffer, Stream};
+    use tidelm_cuda::{DeviceBuffer, Event, Stream};
     use tidelm_kernels::blas::{Blas, Mat, R_16BF};
     use tidelm_kernels::dflash::{
-        df2_launch_attn, df2_launch_block_qkv, df2_launch_ctx_kv_write, df2_launch_dyn_conv,
+        df2_launch_attn, df2_launch_attn_split, df2_launch_block_qkv, df2_launch_ctx_kv_write, df2_launch_dyn_conv,
         df2_launch_rmsnorm, df2_launch_selector_walk, df2_launch_swiglu_sep, df2_launch_topk_f32,
     };
     use tidelm_kernels::exl3::{
@@ -531,8 +535,106 @@ mod cuda_impl {
     const EXL3_DECODE_MAX_M: usize = 16;
     const TOPK_CHUNKS: usize = 64;
     const INGEST_CHUNK: usize = 256;
+    /// Key splits of the split-K block attention (64 context splits + the block's own keys).
+    const ATTN_MAX_SPLITS: usize = 65;
+
+    /// Phases of a DFlash2 speculative round, for the opt-in per-phase profiler.
+    pub const PH_VERIFY: usize = 0;
+    pub const PH_DRAFT_LAYERS: usize = 1;
+    pub const PH_DRAFT_ATTN: usize = 2;
+    pub const PH_DRAFT_LM_HEAD: usize = 3;
+    pub const PH_DRAFT_SELECT: usize = 4;
+    pub const PH_INGEST: usize = 5;
+    pub const PH_ACCEPT: usize = 6;
+    pub const PH_MISC: usize = 7;
+    pub const NUM_PHASES: usize = 8;
+    pub const PHASE_NAMES: [&str; NUM_PHASES] =
+        ["verify", "draft_layers", "draft_attn", "draft_lm_head", "draft_topk_select", "ingest", "accept_sample", "misc_gpu"];
+
+    /// Opt-in GPU phase profiler (TIDELM_DFLASH_PROFILE=1): CUDA events recorded on the stream at
+    /// phase boundaries; the time from one mark to the next is charged to the phase named by the
+    /// later mark. Nothing is recorded (no overhead) when the engine does not create one.
+    pub struct PhaseProf {
+        evs: Vec<Event>,
+        tags: Vec<usize>,
+        used: usize,
+        pub ms: [f64; NUM_PHASES],
+        pub rounds: usize,
+        pub wall_ms: f64,
+    }
+
+    impl PhaseProf {
+        pub fn new() -> Result<Self> {
+            Ok(Self { evs: Vec::new(), tags: Vec::new(), used: 0, ms: [0.0; NUM_PHASES], rounds: 0, wall_ms: 0.0 })
+        }
+        /// Start a round (records the reference event).
+        pub fn begin(&mut self, stream: &Stream) -> Result<()> {
+            self.used = 0;
+            self.mark(stream, PH_MISC)
+        }
+        /// Charge the GPU time since the previous mark to `phase`.
+        pub fn mark(&mut self, stream: &Stream, phase: usize) -> Result<()> {
+            if self.used == self.evs.len() {
+                self.evs.push(Event::timing()?);
+                self.tags.push(0);
+            }
+            self.evs[self.used].record(stream)?;
+            self.tags[self.used] = phase;
+            self.used += 1;
+            Ok(())
+        }
+        /// After the stream reached the last mark: accumulate the phase times of this round.
+        pub fn finish(&mut self) -> Result<()> {
+            if self.used == 0 {
+                return Ok(());
+            }
+            self.evs[self.used - 1].synchronize()?;
+            for i in 1..self.used {
+                let dt = self.evs[i].elapsed_ms(&self.evs[i - 1])? as f64;
+                self.ms[self.tags[i]] += dt;
+            }
+            self.used = 0;
+            self.rounds += 1;
+            Ok(())
+        }
+        pub fn reset(&mut self) {
+            self.ms = [0.0; NUM_PHASES];
+            self.rounds = 0;
+            self.wall_ms = 0.0;
+        }
+    }
 
     fn buf_bytes<T: Copy>(b: &DeviceBuffer<T>) -> usize { b.len() * std::mem::size_of::<T>() }
+
+    // ---- P0 debug dump (TIDELM_DFLASH_DUMP=<dir>, TIDELM_DFLASH_DUMP_N=<drafts>, default 4) ----
+    static DUMP_DRAFTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn dump_dir() -> Option<String> {
+        std::env::var("TIDELM_DFLASH_DUMP").ok().filter(|s| !s.is_empty())
+    }
+    fn dump_limit() -> usize {
+        std::env::var("TIDELM_DFLASH_DUMP_N").ok().and_then(|s| s.parse().ok()).unwrap_or(4)
+    }
+    fn dump_active_draft() -> Option<(String, usize)> {
+        let dir = dump_dir()?;
+        let n = DUMP_DRAFTS.load(std::sync::atomic::Ordering::Relaxed);
+        if n < dump_limit() { Some((dir, n)) } else { None }
+    }
+    fn dump_bytes<T: Copy>(path: &str, v: &[T], append: bool) {
+        use std::io::Write;
+        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) };
+        let f = if append {
+            std::fs::OpenOptions::new().create(true).append(true).open(path)
+        } else {
+            std::fs::File::create(path)
+        };
+        if let Ok(mut f) = f { let _ = f.write_all(bytes); }
+    }
+    fn dump_dev<T: Copy + Default>(stream: &Stream, path: &str, buf: &DeviceBuffer<T>, elems: usize) -> Result<()> {
+        stream.synchronize()?;
+        let all = buf.download()?;
+        dump_bytes(path, &all[..elems.min(all.len())], false);
+        Ok(())
+    }
 
     fn ck(rc: i32, what: &str) -> Result<()> {
         if rc == 0 {
@@ -802,6 +904,9 @@ mod cuda_impl {
         cand_ids: DeviceBuffer<i32>,
         draft_tokens: DeviceBuffer<i32>,
         draft_probs: DeviceBuffer<f32>,
+        attn_ml: DeviceBuffer<f32>,
+        attn_acc: DeviceBuffer<f32>,
+        attn_ref: DeviceBuffer<u16>,
     }
 
     /// Loaded DFlash2 drafter (EXL3 8bpw or BF16) + reusable workspace.
@@ -879,7 +984,7 @@ mod cuda_impl {
             let tap_in = cfg.target_layer_ids.len() * d;
             let max_k = tap_in.max(inter).max(d);
             let max_n = inter.max(q_dim).max(d);
-            let max_rows = INGEST_CHUNK.max(max_block_size);
+            let max_rows = INGEST_CHUNK.max(cfg.block_size);
 
             let single_uid = DeviceBuffer::from_slice(&[0i32])?;
             // Per-rows member table: for rows=r (1..=16), entries 0..r are j*32 and r..16 are -1 sentinel.
@@ -893,33 +998,36 @@ mod cuda_impl {
                 }
             }
 
-            let steps = max_block_size - 1;
+            // The drafter always runs its native block (cfg.block_size rows: anchor + masks, the training
+            // shape); max_block_size only caps how many proposals a round verifies.
+            let nb = cfg.block_size.max(2);
+            let steps = nb - 1;
             let scratch = Scratch {
                 exl3_xh: DeviceBuffer::zeroed(max_rows * max_k)?,
                 exl3_z: DeviceBuffer::zeroed(EXL3_DECODE_MAX_M * max_n * 8)?,
                 exl3_single_uid: single_uid,
                 exl3_single_cnts: DeviceBuffer::from_slice(&single_cnts)?,
                 exl3_single_mem: DeviceBuffer::from_slice(&single_mem)?,
-                block_tokens: DeviceBuffer::zeroed(max_block_size)?,
+                block_tokens: DeviceBuffer::zeroed(nb)?,
                 ctx_proj: DeviceBuffer::zeroed(INGEST_CHUNK * d)?,
                 ctx_k: DeviceBuffer::zeroed(INGEST_CHUNK * kvw)?,
                 ctx_v: DeviceBuffer::zeroed(INGEST_CHUNK * kvw)?,
-                h: DeviceBuffer::zeroed(max_block_size * d)?,
-                h_norm: DeviceBuffer::zeroed(max_block_size * d)?,
-                conv_dyn: DeviceBuffer::zeroed(max_block_size * cfg.conv_proj_dim())?,
-                conv_out: DeviceBuffer::zeroed(max_block_size * d)?,
-                q_raw: DeviceBuffer::zeroed(max_block_size * q_dim)?,
-                k_raw: DeviceBuffer::zeroed(max_block_size * kvw)?,
-                v_raw: DeviceBuffer::zeroed(max_block_size * kvw)?,
-                q: DeviceBuffer::zeroed(max_block_size * q_dim)?,
-                kb: DeviceBuffer::zeroed(max_block_size * kvw)?,
-                vb: DeviceBuffer::zeroed(max_block_size * kvw)?,
-                attn_out: DeviceBuffer::zeroed(max_block_size * q_dim)?,
-                o_out: DeviceBuffer::zeroed(max_block_size * d)?,
-                gate: DeviceBuffer::zeroed(max_block_size * inter)?,
-                up: DeviceBuffer::zeroed(max_block_size * inter)?,
-                sw: DeviceBuffer::zeroed(max_block_size * inter)?,
-                down: DeviceBuffer::zeroed(max_block_size * d)?,
+                h: DeviceBuffer::zeroed(nb * d)?,
+                h_norm: DeviceBuffer::zeroed(nb * d)?,
+                conv_dyn: DeviceBuffer::zeroed(nb * cfg.conv_proj_dim())?,
+                conv_out: DeviceBuffer::zeroed(nb * d)?,
+                q_raw: DeviceBuffer::zeroed(nb * q_dim)?,
+                k_raw: DeviceBuffer::zeroed(nb * kvw)?,
+                v_raw: DeviceBuffer::zeroed(nb * kvw)?,
+                q: DeviceBuffer::zeroed(nb * q_dim)?,
+                kb: DeviceBuffer::zeroed(nb * kvw)?,
+                vb: DeviceBuffer::zeroed(nb * kvw)?,
+                attn_out: DeviceBuffer::zeroed(nb * q_dim)?,
+                o_out: DeviceBuffer::zeroed(nb * d)?,
+                gate: DeviceBuffer::zeroed(nb * inter)?,
+                up: DeviceBuffer::zeroed(nb * inter)?,
+                sw: DeviceBuffer::zeroed(nb * inter)?,
+                down: DeviceBuffer::zeroed(nb * d)?,
                 logits_f32: DeviceBuffer::zeroed(steps * cfg.vocab_size)?,
                 sel_z: DeviceBuffer::zeroed(steps * cfg.selector_rank)?,
                 topk_part_v: DeviceBuffer::zeroed(steps * TOPK_CHUNKS * cfg.selector_top_k)?,
@@ -928,6 +1036,9 @@ mod cuda_impl {
                 cand_ids: DeviceBuffer::zeroed(steps * cfg.selector_top_k)?,
                 draft_tokens: DeviceBuffer::zeroed(steps)?,
                 draft_probs: DeviceBuffer::zeroed(steps * cfg.selector_top_k)?,
+                attn_ml: DeviceBuffer::zeroed(ATTN_MAX_SPLITS * nb * cfg.num_attention_heads * 2)?,
+                attn_acc: DeviceBuffer::zeroed(ATTN_MAX_SPLITS * nb * cfg.num_attention_heads * cfg.head_dim)?,
+                attn_ref: DeviceBuffer::zeroed(nb * q_dim)?,
             };
 
             Ok(Self {
@@ -987,19 +1098,11 @@ mod cuda_impl {
                     ptr_table,
                     k2_table,
                 } => {
-                    // dense_prefill_fat_kernel<CB, 16> hits CUDA 715 on sm_121a for 8bpw (k2=16);
-                    // chunk rows > 16 into 16-row exl3m_grouped_cap calls (96 CTAs, full SM saturation).
-                    if rows > EXL3_DECODE_MAX_M && *k2 > 8 {
-                        let mut r0 = 0usize;
-                        while r0 < rows {
-                            let chunk = (rows - r0).min(EXL3_DECODE_MAX_M);
-                            let x_sub = unsafe { (x as *const u16).add(r0 * (*k)) as *const c_void };
-                            let out_sub = unsafe { (out as *mut u16).add(r0 * (*n)) as *mut c_void };
-                            self.run_linear(stream, blas, lin, x_sub, out_sub, chunk)?;
-                            r0 += chunk;
-                        }
-                        return Ok(());
-                    }
+                    // rows > 16 (ingest chunks of up to 256 tap rows) take the fat prefill tile at every
+                    // width, 8bpw (k2 = 16) included: dense_prefill_fat_kernel<CB, 16> matches the 16-row
+                    // grouped path to 1 bf16 ulp (tools/dpf_k2_test.cu). Its CUDA 715 was a ptxas misencoding
+                    // of the L2 evict-first cp.async at K2 = 16 (misaligned desc[UR1], --evict-first 1 only);
+                    // the hint is now off for that instantiation (exl3_moe_cuda.cu), so no 16-row chunking.
                     unsafe {
                         exl3m_dense_rot(
                             x,
@@ -1137,6 +1240,16 @@ mod cuda_impl {
             let eps = self.cfg.rms_norm_eps;
             let theta = self.cfg.rope_theta;
 
+            if let Some(dir) = dump_dir() {
+                if DUMP_DRAFTS.load(std::sync::atomic::Ordering::Relaxed) < dump_limit() {
+                    stream.synchronize()?;
+                    let mut host = vec![0u16; num_tokens * tap_in];
+                    tidelm_cuda::check(unsafe { tidelm_cuda::ffi::cudaMemcpy(host.as_mut_ptr() as *mut c_void, taps_dev, host.len() * 2, tidelm_cuda::ffi::MEMCPY_DEVICE_TO_HOST) }, "dump taps")?;
+                    dump_bytes(&format!("{dir}/taps.bin"), &host, true);
+                    dump_bytes(&format!("{dir}/taps_log.txt"), format!("{} {}\n", kv.ctx_len, num_tokens).as_bytes(), true);
+                }
+            }
+
             let mut off = 0usize;
             while off < num_tokens {
                 let rows = (num_tokens - off).min(INGEST_CHUNK);
@@ -1215,13 +1328,127 @@ mod cuda_impl {
             block_size: usize,
             temperature: f32,
             seed: u64,
-            mut run_lm_head: F,
+            run_lm_head: F,
         ) -> Result<DFlash2Proposal>
         where
             F: FnMut(*const c_void, usize, *mut c_void) -> Result<()>,
         {
-            let b = block_size.clamp(2, self.max_block_size);
-            let steps = b - 1;
+            let steps = self.draft_block_dev(
+                stream, blas, kv, embed_dev, anchor_token, block_size, temperature, seed, run_lm_head, None,
+            )?;
+            stream.synchronize()?;
+            let raw_toks = self.scratch.draft_tokens.download()?;
+            let tokens: Vec<u32> = raw_toks[..steps].iter().map(|&x| x as u32).collect();
+            let (cand_ids, q_probs) = if temperature > 0.0 {
+                let n = steps * self.cfg.selector_top_k;
+                let cids = self.scratch.cand_ids.download()?[..n].to_vec();
+                let qp = self.scratch.draft_probs.download()?[..n].to_vec();
+                (cids, Some(qp))
+            } else {
+                (Vec::new(), None)
+            };
+            Ok(DFlash2Proposal { tokens, cand_ids, q_probs })
+        }
+
+        /// Device pointers of the last draft_block_dev: tokens [steps] i32, candidate ids and proposal
+        /// probabilities [steps][selector_top_k] (probabilities only written when temperature > 0).
+        pub fn draft_tokens_ptr(&self) -> *const c_void { self.scratch.draft_tokens.raw() }
+        pub fn cand_ids_ptr(&self) -> *const c_void { self.scratch.cand_ids.raw() }
+        pub fn draft_probs_ptr(&self) -> *const c_void { self.scratch.draft_probs.raw() }
+
+        /// Block attention: split-K GQA kernel (default) or attn_k (TIDELM_DFLASH_ATTN=old, or a shape
+        /// the split kernel does not cover). TIDELM_DFLASH_ATTN_CHECK=N runs both on the first N calls and
+        /// prints the max |difference| (validation only: it synchronizes).
+        #[allow(clippy::too_many_arguments)]
+        fn run_attn(
+            &self, stream: &Stream, lkv: &LayerKv, ctx_len: usize, sw: i32, is_causal: i32, rows: usize,
+            qh: i32, kvh: i32, scale: f32,
+        ) -> Result<()> {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::OnceLock;
+            static MODE_OLD: OnceLock<bool> = OnceLock::new();
+            static CHECK_LEFT: OnceLock<AtomicUsize> = OnceLock::new();
+            let old = *MODE_OLD.get_or_init(|| std::env::var("TIDELM_DFLASH_ATTN").map(|v| v == "old").unwrap_or(false));
+            let check_left = CHECK_LEFT.get_or_init(|| {
+                AtomicUsize::new(std::env::var("TIDELM_DFLASH_ATTN_CHECK").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+            });
+            let st = stream.raw();
+            let launch_old = |out: *mut c_void| -> Result<()> {
+                ck(
+                    unsafe {
+                        df2_launch_attn(
+                            st, self.scratch.q.raw(), self.scratch.kb.raw(), self.scratch.vb.raw(),
+                            lkv.k.raw(), lkv.v.raw(), ctx_len as i64, lkv.cap as i64, lkv.is_ring as i32, sw,
+                            is_causal, rows as i32, qh, kvh, scale, out,
+                        )
+                    },
+                    "attn",
+                )
+            };
+            if old {
+                return launch_old(self.scratch.attn_out.raw());
+            }
+            let rc = unsafe {
+                df2_launch_attn_split(
+                    st, self.scratch.q.raw(), self.scratch.kb.raw(), self.scratch.vb.raw(),
+                    lkv.k.raw(), lkv.v.raw(), ctx_len as i64, lkv.cap as i64, lkv.is_ring as i32, sw,
+                    is_causal, rows as i32, qh, kvh, scale, self.scratch.attn_ml.raw(),
+                    self.scratch.attn_acc.raw(), ATTN_MAX_SPLITS as i32, self.scratch.attn_out.raw(),
+                )
+            };
+            if rc == -1 {
+                return launch_old(self.scratch.attn_out.raw());
+            }
+            ck(rc, "attn_split")?;
+            if check_left.load(Ordering::Relaxed) > 0 {
+                check_left.fetch_sub(1, Ordering::Relaxed);
+                launch_old(self.scratch.attn_ref.raw())?;
+                stream.synchronize()?;
+                let n = rows * qh as usize * self.cfg.head_dim;
+                let a = self.scratch.attn_out.download()?;
+                let b = self.scratch.attn_ref.download()?;
+                let bf = |x: u16| f32::from_bits((x as u32) << 16);
+                let (mut maxd, mut maxv) = (0f32, 0f32);
+                for i in 0..n {
+                    maxd = maxd.max((bf(a[i]) - bf(b[i])).abs());
+                    maxv = maxv.max(bf(b[i]).abs());
+                }
+                eprintln!(
+                    "[dflash2-attn-check] ctx_len={ctx_len} sw={sw} rows={rows} split-vs-attn_k max|d|={maxd:.3e} max|ref|={maxv:.3e}"
+                );
+            }
+            Ok(())
+        }
+
+        /// One DFlash2 draft pass, enqueued only (no host sync): always the native block
+        /// (cfg.block_size rows), proposals for the first `block_size - 1` positions (lm_head, top-k and
+        /// the selector walk only on those rows). Returns the number of proposals (steps).
+        #[allow(clippy::too_many_arguments)]
+        pub fn draft_block_dev<F>(
+            &self,
+            stream: &Stream,
+            blas: &Blas,
+            kv: &DFlash2SessionKv,
+            embed_dev: *const c_void,
+            anchor_token: u32,
+            block_size: usize,
+            temperature: f32,
+            seed: u64,
+            mut run_lm_head: F,
+            mut prof: Option<&mut PhaseProf>,
+        ) -> Result<usize>
+        where
+            F: FnMut(*const c_void, usize, *mut c_void) -> Result<()>,
+        {
+            let b = self.cfg.block_size.max(2);
+            let steps = block_size.clamp(2, self.max_block_size.min(b)) - 1;
+            macro_rules! mark {
+                ($ph:expr) => {
+                    if let Some(p) = prof.as_deref_mut() {
+                        p.mark(stream, $ph)?;
+                    }
+                };
+            }
             let st = stream.raw();
             let d = self.cfg.hidden_size;
             let qh = self.cfg.num_attention_heads as i32;
@@ -1249,7 +1476,11 @@ mod cuda_impl {
                 },
                 "draft_embed",
             )?;
+            if let Some((dir, n)) = dump_active_draft() {
+                dump_dev(stream, &format!("{dir}/d{n}_emb.bin"), &self.scratch.h, b * d)?;
+            }
 
+            mark!(PH_MISC);
             let pos_start = kv.ctx_len as i64;
             for (l, layer) in self.layers.iter().enumerate() {
                 ck(
@@ -1347,29 +1578,9 @@ mod cuda_impl {
                 } else {
                     0
                 };
-                ck(
-                    unsafe {
-                        df2_launch_attn(
-                            st,
-                            self.scratch.q.raw(),
-                            self.scratch.kb.raw(),
-                            self.scratch.vb.raw(),
-                            lkv.k.raw(),
-                            lkv.v.raw(),
-                            kv.ctx_len as i64,
-                            lkv.cap as i64,
-                            lkv.is_ring as i32,
-                            sw,
-                            is_causal,
-                            b as i32,
-                            qh,
-                            kvh,
-                            scale,
-                            self.scratch.attn_out.raw(),
-                        )
-                    },
-                    "attn",
-                )?;
+                mark!(PH_DRAFT_LAYERS);
+                self.run_attn(stream, lkv, kv.ctx_len, sw, is_causal, b, qh, kvh, scale)?;
+                mark!(PH_DRAFT_ATTN);
                 self.run_linear(
                     stream,
                     blas,
@@ -1498,6 +1709,9 @@ mod cuda_impl {
                     },
                     "mlp_conv_finish",
                 )?;
+                if let Some((dir, n)) = dump_active_draft() {
+                    dump_dev(stream, &format!("{dir}/d{n}_h{l}.bin"), &self.scratch.h, b * d)?;
+                }
             }
 
             let draft_h = self.scratch.h.ptr_at(d);
@@ -1516,7 +1730,9 @@ mod cuda_impl {
                 "final_norm",
             )?;
 
+            mark!(PH_DRAFT_LAYERS);
             run_lm_head(self.scratch.h_norm.raw(), steps, self.scratch.logits_f32.raw())?;
+            mark!(PH_DRAFT_LM_HEAD);
 
             ck(
                 unsafe {
@@ -1569,30 +1785,27 @@ mod cuda_impl {
                 },
                 "selector_walk",
             )?;
-
-            stream.synchronize()?;
-            let raw_toks = self.scratch.draft_tokens.download()?;
-            let tokens: Vec<u32> = raw_toks[..steps].iter().map(|&x| x as u32).collect();
-            let (cand_ids, q_probs) = if temperature > 0.0 {
-                let n = steps * self.cfg.selector_top_k;
-                let cids = self.scratch.cand_ids.download()?[..n].to_vec();
-                let qp = self.scratch.draft_probs.download()?[..n].to_vec();
-                (cids, Some(qp))
-            } else {
-                (Vec::new(), None)
-            };
-
-            Ok(DFlash2Proposal {
-                tokens,
-                cand_ids,
-                q_probs,
-            })
+            mark!(PH_DRAFT_SELECT);
+            if let Some((dir, n)) = dump_active_draft() {
+                let k = self.cfg.selector_top_k;
+                dump_dev(stream, &format!("{dir}/d{n}_hnorm.bin"), &self.scratch.h_norm, steps * d)?;
+                dump_dev(stream, &format!("{dir}/d{n}_cand_vals.bin"), &self.scratch.cand_vals, steps * k)?;
+                dump_dev(stream, &format!("{dir}/d{n}_cand_ids.bin"), &self.scratch.cand_ids, steps * k)?;
+                dump_dev(stream, &format!("{dir}/d{n}_selz.bin"), &self.scratch.sel_z, steps * self.cfg.selector_rank)?;
+                dump_dev(stream, &format!("{dir}/d{n}_draft.bin"), &self.scratch.draft_tokens, steps)?;
+                dump_bytes(&format!("{dir}/d{n}_meta.txt"), format!("ctx_len={} anchor={} steps={} b={}\n", kv.ctx_len, anchor_token, steps, b).as_bytes(), false);
+                DUMP_DRAFTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(steps)
         }
     }
 }
 
 #[cfg(feature = "cuda")]
-pub use cuda_impl::{DFlash2Drafter, DFlash2Proposal, DFlash2SessionKv, DFlashLinear};
+pub use cuda_impl::{
+    DFlash2Drafter, DFlash2Proposal, DFlash2SessionKv, DFlashLinear, PhaseProf, NUM_PHASES, PHASE_NAMES, PH_ACCEPT,
+    PH_DRAFT_ATTN, PH_DRAFT_LAYERS, PH_DRAFT_LM_HEAD, PH_DRAFT_SELECT, PH_INGEST, PH_MISC, PH_VERIFY,
+};
 
 #[cfg(test)]
 mod tests {

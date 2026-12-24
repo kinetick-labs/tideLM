@@ -71,5 +71,11 @@ extern "C" {
     pub fn nc_add_residual_bf16(stream: CudaStream, dst: *mut c_void, src: *const c_void, n: i64) -> c_int;
     pub fn nc_mtp_pack_round_out(stream: CudaStream, tokens: *const c_void, verify_ids: *const c_void, verify_vals: *const c_void, pack_out: *mut c_void, verify_m: c_int) -> c_int;
     pub fn nc_sample_topp_f32_batched(stream: CudaStream, logits: *const c_void, m: c_int, v: c_int, temps: *const c_void, top_ps: *const c_void, seeds: *const c_void, out_ids: *mut c_void) -> c_int;
+    /// Canonical sampler (one law: temperature, top_k, top_p, min_p; no implicit cap), one row a block.
+    pub fn nc_canon_sample_rows(stream: CudaStream, logits: *const c_void, rows: c_int, v: c_int, temps: *const c_void, top_ps: *const c_void, top_ks: *const c_void, min_ps: *const c_void, seeds: *const c_void, out_ids: *mut c_void) -> c_int;
+    /// Speculative acceptance on the GPU (greedy prefix match or lossless rejection sampling under the
+    /// canonical law); packs [acc, token, logit_bits, draft[steps], draft_logit_bits[steps]] into `out`.
+    pub fn nc_spec_accept(stream: CudaStream, logits: *const c_void, v: c_int, steps: c_int, draft: *const c_void, cand_ids: *const c_void, q_probs: *const c_void, k: c_int, stats: *mut c_void, t: f32, top_k: c_int, top_p: f32, min_p: f32, seed: u64, greedy: c_int, argmax_ids: *const c_void, argmax_vals: *const c_void, out: *mut c_void) -> c_int;
     pub fn nc_wide_readout_tap_bf16(stream: CudaStream, r: *const c_void, read_logit: *const c_void, out_taps: *mut c_void, m: c_int, s: c_int, h: c_int, num_taps: c_int, tap_slot: c_int, mode: c_int) -> c_int;
+    pub fn nc_wide_read_rmsnorm_tap_bf16(stream: CudaStream, r: *const c_void, read_logit: *const c_void, norm_w: *const c_void, out_taps: *mut c_void, m: c_int, s: c_int, h: c_int, eps: f32, num_taps: c_int, tap_slot: c_int) -> c_int;
 }

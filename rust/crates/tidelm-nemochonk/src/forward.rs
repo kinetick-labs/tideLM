@@ -8,13 +8,13 @@ use tidelm_cuda::{memcpy_async, DeviceBuffer, Event, GraphExec, Stream, MEMCPY_D
 use tidelm_kernels::ds41::{ds_linear_bf16, ds_mma_bf16, ds_route_blocks, ds_route_large};
 use tidelm_kernels::exl3::{
     exl3m_dense_out, exl3m_dense_prefill_fat, exl3m_dense_rot, exl3m_down_combine_bf,
-    exl3m_group, exl3m_grouped_cap, exl3m_grouped_out_strided, exl3m_prefill_fat, exl3m_rot_in,
+    exl3m_group, exl3m_grouped_cap, exl3m_grouped_out_strided, exl3m_prefill_fat, exl3m_rot_in, exl3m_rot_in_narrow,
     exl3m_set_evict_first, exl3m_set_pdl, MAX_MEMBERS,
 };
 use tidelm_kernels::glm::{glm_count_live, glm_member_codes};
 use tidelm_dflash::dflash2::{
-    rejection_sample_greedy, rejection_sample_stochastic, target_sampling_probs, DFlash2Drafter,
-    DFlash2SessionKv, DFlashSampleParams,
+    DFlash2Drafter, DFlash2SessionKv, DFlashSampleParams, PhaseProf, NUM_PHASES, PHASE_NAMES, PH_ACCEPT, PH_INGEST,
+    PH_MISC, PH_VERIFY,
 };
 use tidelm_kernels::blas::Blas;
 use tidelm_kernels::nemochonk::*;
@@ -161,6 +161,8 @@ struct Scratch {
     sample_temps: DeviceBuffer<f32>,
     sample_top_ps: DeviceBuffer<f32>,
     sample_seeds: DeviceBuffer<u64>,
+    sample_top_ks: DeviceBuffer<i32>,
+    sample_min_ps: DeviceBuffer<f32>,
 }
 
 impl Scratch {
@@ -258,6 +260,8 @@ impl Scratch {
             sample_temps: DeviceBuffer::zeroed(max_verify)?,
             sample_top_ps: DeviceBuffer::zeroed(max_verify)?,
             sample_seeds: DeviceBuffer::zeroed(max_verify)?,
+            sample_top_ks: DeviceBuffer::zeroed(max_verify)?,
+            sample_min_ps: DeviceBuffer::zeroed(max_verify)?,
         })
     }
 }
@@ -279,6 +283,74 @@ struct DFlashState {
     tap_layers: Vec<usize>,
     tap_mode: i32,
     session_kv: Vec<DFlash2SessionKv>,
+    /// [verify rows] float4 statistics of the canonical sampling law (stochastic acceptance)
+    spec_stats: DeviceBuffer<f32>,
+    /// packed acceptance result: [acc, token, logit_bits, draft[steps], draft_logit_bits[steps]]
+    spec_out: DeviceBuffer<i32>,
+    /// opt-in per-phase GPU profiler (TIDELM_DFLASH_PROFILE=1)
+    prof: Option<PhaseProf>,
+    stats: DFlashRoundStats,
+}
+
+/// DFlash2 counters since the last `dflash_take_stats`: acceptance per draft position and, when
+/// profiling, GPU ms per phase (PHASE_NAMES order) and the wall time of the rounds.
+#[derive(Clone, Debug, Default)]
+pub struct DFlashRoundStats {
+    pub rounds: usize,
+    pub proposed: usize,
+    pub accepted: usize,
+    /// pos_tried[j] / pos_acc[j]: rounds that proposed / accepted draft position j + 1
+    pub pos_tried: [usize; 16],
+    pub pos_acc: [usize; 16],
+    pub prof_rounds: usize,
+    pub phase_ms: [f64; NUM_PHASES],
+    pub wall_ms: f64,
+}
+
+impl DFlashRoundStats {
+    pub fn merge(&mut self, o: &DFlashRoundStats) {
+        self.rounds += o.rounds;
+        self.proposed += o.proposed;
+        self.accepted += o.accepted;
+        for j in 0..16 {
+            self.pos_tried[j] += o.pos_tried[j];
+            self.pos_acc[j] += o.pos_acc[j];
+        }
+        self.prof_rounds += o.prof_rounds;
+        for i in 0..NUM_PHASES {
+            self.phase_ms[i] += o.phase_ms[i];
+        }
+        self.wall_ms += o.wall_ms;
+    }
+
+    pub fn report(&self) -> String {
+        let mut out = format!(
+            "rounds={} proposed={} accepted={} tok/round={:.2}",
+            self.rounds,
+            self.proposed,
+            self.accepted,
+            if self.rounds > 0 { (self.accepted + self.rounds) as f64 / self.rounds as f64 } else { 0.0 }
+        );
+        let n = self.pos_tried.iter().rposition(|&t| t > 0).map(|i| i + 1).unwrap_or(0);
+        if n > 0 {
+            out.push_str(" acc_pos=[");
+            for j in 0..n {
+                let r = if self.pos_tried[j] > 0 { self.pos_acc[j] as f64 / self.pos_tried[j] as f64 } else { 0.0 };
+                out.push_str(&format!("{}{:.3}", if j > 0 { "," } else { "" }, r));
+            }
+            out.push(']');
+        }
+        if self.prof_rounds > 0 {
+            let r = self.prof_rounds as f64;
+            let gpu: f64 = self.phase_ms.iter().sum();
+            out.push_str(" ms/round:");
+            for (i, name) in PHASE_NAMES.iter().enumerate() {
+                out.push_str(&format!(" {}={:.3}", name, self.phase_ms[i] / r));
+            }
+            out.push_str(&format!(" gpu_sum={:.3} wall={:.3} host_sync={:.3}", gpu / r, self.wall_ms / r, (self.wall_ms - gpu) / r));
+        }
+        out
+    }
 }
 
 pub struct NemoChonkEngine {
@@ -360,6 +432,19 @@ impl NemoChonkEngine {
     pub fn has_vision(&self) -> bool { self.vision.is_some() }
     pub fn has_dflash(&self) -> bool { self.dflash.is_some() }
     pub fn dflash_block_size(&self) -> usize { self.dflash.as_ref().map(|d| d.block_size).unwrap_or(0) }
+    /// DFlash2 counters since the last call (acceptance per position, per-phase ms when profiling); resets them.
+    pub fn dflash_take_stats(&mut self) -> Option<DFlashRoundStats> {
+        let df = self.dflash.as_mut()?;
+        let mut st = std::mem::take(&mut df.stats);
+        if let Some(p) = df.prof.as_mut() {
+            st.prof_rounds = p.rounds;
+            st.phase_ms = p.ms;
+            st.wall_ms = p.wall_ms;
+            p.reset();
+        }
+        Some(st)
+    }
+
     pub fn session_dflash_ready(&self, slot: usize) -> bool {
         self.dflash
             .as_ref()
@@ -408,9 +493,17 @@ impl NemoChonkEngine {
 
         // Expand rollback snaps & verify buffers to eff_block (up to 16)
         self.mtp_snaps = MtpSnaps::new_with_slots(&self.cfg, eff_block)?;
-        self.scratch.verify_logits = DeviceBuffer::zeroed(eff_block * self.cfg.vocab_size)?;
-        self.scratch.verify_ids = DeviceBuffer::zeroed(eff_block)?;
-        self.scratch.verify_vals = DeviceBuffer::zeroed(eff_block)?;
+        // verify rows (eff_block) and batched-decode rows (max_sessions) share these buffers
+        let vrows = eff_block.max(self.sessions.len()).max(MAX_MTP_SNAPS + 1);
+        self.scratch.verify_logits = DeviceBuffer::zeroed(vrows * self.cfg.vocab_size)?;
+        self.scratch.verify_ids = DeviceBuffer::zeroed(vrows)?;
+        self.scratch.verify_vals = DeviceBuffer::zeroed(vrows)?;
+        let prof = if std::env::var("TIDELM_DFLASH_PROFILE").map(|v| v == "1").unwrap_or(false) {
+            eprintln!("[nemochonk] DFlash2 per-phase profiling ON (TIDELM_DFLASH_PROFILE=1: one extra sync a round)");
+            Some(PhaseProf::new()?)
+        } else {
+            None
+        };
 
         let w_gib = drafter.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
         let kv_mib: f64 = session_kv.iter().map(|k| k.bytes()).sum::<usize>() as f64 / (1024.0 * 1024.0);
@@ -435,6 +528,10 @@ impl NemoChonkEngine {
             tap_layers,
             tap_mode,
             session_kv,
+            spec_stats: DeviceBuffer::zeroed((MAX_DFLASH_SNAPS + 1) * 4)?,
+            spec_out: DeviceBuffer::zeroed(3 + 2 * MAX_DFLASH_SNAPS)?,
+            prof,
+            stats: DFlashRoundStats::default(),
         });
         Ok(())
     }
@@ -705,13 +802,26 @@ impl NemoChonkEngine {
         let e = bank.num_experts as i32;
         let p = (rows as i32) * slots;
         unsafe {
-            exl3m_rot_in(
-                self.scratch.moe_z.raw(), bank.latent_dim as i32, self.scratch.moe_ids.raw(),
-                bank.up_suh.raw(), bank.up_suh.raw(),
-                self.scratch.exl3_xh.raw(), self.scratch.exl3_xh.raw(),
-                rows as i32, bank.latent_dim as i32, slots, e, 1, st,
-            );
-            if p <= 64 {
+            // Decode / speculative-verify rows (m <= 16, p <= 16 x top-k): the narrow rotation + grouped
+            // decode GEMMs at every m, so each row is bit-identical to the m = 1 decode (the fat prefill
+            // tile and the wide rot4 forms accumulate in another order: B=8/16 verify diverged from m=1).
+            let decode_path = rows <= EXL3_DECODE_MAX_M;
+            if decode_path {
+                exl3m_rot_in_narrow(
+                    self.scratch.moe_z.raw(), bank.latent_dim as i32, self.scratch.moe_ids.raw(),
+                    bank.up_suh.raw(), bank.up_suh.raw(),
+                    self.scratch.exl3_xh.raw(), self.scratch.exl3_xh.raw(),
+                    rows as i32, bank.latent_dim as i32, slots, e, 1, st,
+                );
+            } else {
+                exl3m_rot_in(
+                    self.scratch.moe_z.raw(), bank.latent_dim as i32, self.scratch.moe_ids.raw(),
+                    bank.up_suh.raw(), bank.up_suh.raw(),
+                    self.scratch.exl3_xh.raw(), self.scratch.exl3_xh.raw(),
+                    rows as i32, bank.latent_dim as i32, slots, e, 1, st,
+                );
+            }
+            if decode_path {
                 exl3m_group(
                     self.scratch.moe_ids.raw(), self.scratch.exl3_uids.raw(),
                     self.scratch.exl3_ucount.raw(), self.scratch.exl3_members.raw(),
@@ -1010,20 +1120,45 @@ impl NemoChonkEngine {
 
             if let Some(ref df) = self.dflash {
                 if let Some(tap_slot) = df.tap_layers.iter().position(|&id| id == bi) {
-                    ck(unsafe {
-                        nc_wide_readout_tap_bf16(
-                            st,
-                            self.scratch.r.raw(),
-                            self.weights.readout_logit.raw(),
-                            df.taps.raw(),
-                            m as i32,
-                            s,
-                            h as i32,
-                            df.tap_layers.len() as i32,
-                            tap_slot as i32,
-                            df.tap_mode,
-                        )
-                    }, "dflash_tap")?;
+                    if df.tap_mode == 3 {
+                        // block_readout: next block's normed mixer input, or final-normed h after the last block
+                        let (rd, nw) = if bi + 1 < self.weights.blocks.len() {
+                            let nx = &self.weights.blocks[bi + 1];
+                            (nx.mixer_conn.read_logit.raw(), nx.mixer_conn.norm.raw())
+                        } else {
+                            (self.weights.readout_logit.raw(), self.weights.final_norm.raw())
+                        };
+                        ck(unsafe {
+                            nc_wide_read_rmsnorm_tap_bf16(
+                                st,
+                                self.scratch.r.raw(),
+                                rd,
+                                nw,
+                                df.taps.raw(),
+                                m as i32,
+                                s,
+                                h as i32,
+                                eps,
+                                df.tap_layers.len() as i32,
+                                tap_slot as i32,
+                            )
+                        }, "dflash_tap")?;
+                    } else {
+                        ck(unsafe {
+                            nc_wide_readout_tap_bf16(
+                                st,
+                                self.scratch.r.raw(),
+                                self.weights.readout_logit.raw(),
+                                df.taps.raw(),
+                                m as i32,
+                                s,
+                                h as i32,
+                                df.tap_layers.len() as i32,
+                                tap_slot as i32,
+                                df.tap_mode,
+                            )
+                        }, "dflash_tap")?;
+                    }
                 }
             }
         }
@@ -1695,6 +1830,51 @@ impl NemoChonkEngine {
                     ck(unsafe { nc_wide_write_bf16(st, self.scratch.r.raw(), self.scratch.y.raw(), ffn_conn.write_logit.raw(), ffn_conn.ret_logit.raw(), m as i32, s, h as i32, max_forget) }, "batch_wide_write_ffn")?;
                 }
             }
+            // DFlash2 taps for every batch row (row ri = slots[ri]): the drafter KV of each session keeps
+            // up with batched decode, so DFlash resumes as soon as the session is alone again.
+            if let Some(ref df) = self.dflash {
+                if let Some(tap_slot) = df.tap_layers.iter().position(|&id| id == bi) {
+                    if df.tap_mode == 3 {
+                        // block_readout: next block's normed mixer input, or final-normed h after the last block
+                        let (rd, nw) = if bi + 1 < self.weights.blocks.len() {
+                            let nx = &self.weights.blocks[bi + 1];
+                            (nx.mixer_conn.read_logit.raw(), nx.mixer_conn.norm.raw())
+                        } else {
+                            (self.weights.readout_logit.raw(), self.weights.final_norm.raw())
+                        };
+                        ck(unsafe {
+                            nc_wide_read_rmsnorm_tap_bf16(
+                                st,
+                                self.scratch.r.raw(),
+                                rd,
+                                nw,
+                                df.taps.raw(),
+                                m as i32,
+                                s,
+                                h as i32,
+                                eps,
+                                df.tap_layers.len() as i32,
+                                tap_slot as i32,
+                            )
+                        }, "batch_dflash_tap")?;
+                    } else {
+                        ck(unsafe {
+                            nc_wide_readout_tap_bf16(
+                                st,
+                                self.scratch.r.raw(),
+                                self.weights.readout_logit.raw(),
+                                df.taps.raw(),
+                                m as i32,
+                                s,
+                                h as i32,
+                                df.tap_layers.len() as i32,
+                                tap_slot as i32,
+                                df.tap_mode,
+                            )
+                        }, "batch_dflash_tap")?;
+                    }
+                }
+            }
         }
 
         ck(unsafe { nc_wide_read_rmsnorm_bf16(st, self.scratch.r.raw(), self.weights.readout_logit.raw(), self.weights.final_norm.raw(), self.scratch.h_tgt.raw(), m as i32, s, h as i32, eps) }, "batch_wide_readout")?;
@@ -1756,6 +1936,17 @@ impl NemoChonkEngine {
             self.enqueue_decode_batch(slots, &dsa_buckets, do_argmax)?;
         }
 
+        // DFlash2: ingest this step's tap row of every session whose drafter KV was in sync
+        // (ctx_len == pos before the step), one row each (rows of df.taps follow `slots`).
+        if let Some(ref mut df) = self.dflash {
+            let tap_row = df.tap_layers.len() * self.cfg.hidden_size;
+            for (ri, &slot) in slots.iter().enumerate() {
+                if self.sessions[slot].pos > 0 && df.session_kv[slot].ctx_len == self.sessions[slot].pos {
+                    let src = unsafe { (df.taps.raw() as *const u16).add(ri * tap_row) as *const c_void };
+                    df.drafter.ingest_taps(&self.stream, &df.blas, &mut df.session_kv[slot], src, 1)?;
+                }
+            }
+        }
         for (ri, &slot) in slots.iter().enumerate() {
             self.sessions[slot].pos += 1;
             self.sessions[slot].fed_tokens.push(tokens[ri]);
@@ -1773,8 +1964,10 @@ impl NemoChonkEngine {
 
 
     /// Run one DFlash2 block-diffusion speculative round on session slot with anchor x0.
-    /// Supports BOTH 100% bit-exact greedy AND 100% lossless stochastic rejection sampling.
-    /// Returns (committed_tokens_with_logit_or_prob, accepted_draft_count).
+    /// 100% bit-exact greedy (prefix match on the verify argmax) or 100% lossless stochastic rejection
+    /// sampling under the canonical sampling law, both decided on the GPU: one small D2H a round
+    /// (accepted count, committed token, draft tokens and their logits), no logits download.
+    /// Returns (committed_tokens_with_logit, accepted_draft_count).
     pub fn decode_session_dflash(
         &mut self,
         slot: usize,
@@ -1783,14 +1976,42 @@ impl NemoChonkEngine {
         sample: &DFlashSampleParams,
         rng_seed: u64,
     ) -> Result<(Vec<(usize, f32)>, usize)> {
+        let t_wall = std::time::Instant::now();
+        let greedy = sample.is_greedy();
+        let mut prof = self.dflash.as_mut().ok_or("DFlash2 drafter is not attached")?.prof.take();
+        let res = self.dflash_round(slot, x0, block_size, sample, rng_seed, greedy, prof.as_mut());
+        if let Some(p) = prof.as_mut() {
+            if res.is_ok() {
+                p.finish()?;
+                p.wall_ms += t_wall.elapsed().as_secs_f64() * 1000.0;
+            }
+        }
+        if let Some(df) = self.dflash.as_mut() {
+            df.prof = prof;
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dflash_round(
+        &mut self,
+        slot: usize,
+        x0: u32,
+        block_size: usize,
+        sample: &DFlashSampleParams,
+        rng_seed: u64,
+        greedy: bool,
+        mut prof: Option<&mut PhaseProf>,
+    ) -> Result<(Vec<(usize, f32)>, usize)> {
+        if let Some(p) = prof.as_deref_mut() { p.begin(&self.stream)?; }
         let df = self.dflash.take().ok_or("DFlash2 drafter is not attached")?;
         let eff_block = block_size.clamp(2, df.block_size);
         let old_pos = self.sessions[slot].pos;
 
-        // 1. Draft (eff_block - 1) tokens reusing target embed_tokens and lm_head
+        // 1. Draft on the drafter's native block, proposals for positions 1..eff_block (enqueued only)
         let embed_ptr = self.weights.embed.raw();
-        let temp = if sample.is_greedy() { 0.0 } else { sample.temperature };
-        let proposal_res = df.drafter.draft_block(
+        let temp = if greedy { 0.0 } else { sample.temperature };
+        let steps_res = df.drafter.draft_block_dev(
             &self.stream,
             &df.blas,
             &df.session_kv[slot],
@@ -1800,88 +2021,73 @@ impl NemoChonkEngine {
             temp,
             rng_seed,
             |h_ptr, rows, logits_out| {
-                self.exl3_dense(
-                    &self.weights.lm_head,
-                    h_ptr,
-                    self.cfg.hidden_size,
-                    logits_out,
-                    self.cfg.vocab_size,
-                    rows,
-                    false,
-                )
+                self.exl3_dense(&self.weights.lm_head, h_ptr, self.cfg.hidden_size, logits_out, self.cfg.vocab_size, rows, false)
             },
+            prof.as_deref_mut(),
         );
+        let draft_ptr = df.drafter.draft_tokens_ptr();
+        let cand_ptr = df.drafter.cand_ids_ptr();
+        let probs_ptr = df.drafter.draft_probs_ptr();
+        let sel_k = df.drafter.cfg.selector_top_k;
         self.dflash = Some(df);
-        let proposal = proposal_res?;
+        let steps = steps_res?;
 
-        // 2. Batched target verify on [x0, d_1, ..., d_{B-1}] with GDP-3 rollback snapshots
-        let verify_m = 1 + proposal.tokens.len();
+        // 2. Batched target verify on [x0, d_1, ..., d_steps] (drafts copied on the device) with GDP-3
+        //    rollback snapshots and the DFlash taps of every row
+        let verify_m = 1 + steps;
         self.ensure_session_pages(slot, old_pos + verify_m)?;
-        let mut verify_toks = Vec::with_capacity(verify_m);
-        verify_toks.push(x0 as i32);
-        for &dt in &proposal.tokens {
-            verify_toks.push(dt as i32);
+        self.scratch.tokens.upload_async(0, &[x0 as i32], &self.stream)?;
+        unsafe {
+            memcpy_async(self.scratch.tokens.ptr_at(1), draft_ptr, steps * std::mem::size_of::<i32>(), MEMCPY_DEVICE_TO_DEVICE, &self.stream)?;
         }
-        self.scratch.tokens.upload_async(0, &verify_toks, &self.stream)?;
+        if let Some(p) = prof.as_deref_mut() { p.mark(&self.stream, PH_MISC)?; }
         let kv_len = old_pos + verify_m;
         let dsa_kv_cap = if kv_len <= self.cfg.dsa_topk { 0 } else { kv_len };
-        self.enqueue_forward_body(
-            slot,
-            verify_m,
-            old_pos,
-            std::ptr::null(),
-            dsa_kv_cap,
-            true,
-            true,
-            true,
-            &[],
-            None,
-        )?;
-        self.stream.synchronize()?;
+        self.enqueue_forward_body(slot, verify_m, old_pos, std::ptr::null(), dsa_kv_cap, true, true, true, &[], None)?;
+        if let Some(p) = prof.as_deref_mut() { p.mark(&self.stream, PH_VERIFY)?; }
 
-        // 3. 100% lossless greedy or stochastic rejection sampling
-        let (accepted, committed): (usize, Vec<(usize, f32)>) = if sample.is_greedy() {
-            let v_ids = self.scratch.verify_ids.download()?;
-            let v_vals = self.scratch.verify_vals.download()?;
-            let target_argmax: Vec<u32> = v_ids[..verify_m].iter().map(|&x| x as u32).collect();
-            let (acc, bonus) = rejection_sample_greedy(&proposal.tokens, &target_argmax);
-            let mut out = Vec::with_capacity(acc + 1);
-            for j in 0..acc {
-                out.push((proposal.tokens[j] as usize, v_vals[j]));
-            }
-            out.push((bonus as usize, v_vals[acc]));
-            (acc, out)
-        } else {
-            let all_logits = self.scratch.verify_logits.download()?;
-            let v = self.cfg.vocab_size;
-            let mut target_probs = Vec::with_capacity(verify_m);
-            for j in 0..verify_m {
-                target_probs.push(target_sampling_probs(&all_logits[j * v..(j + 1) * v], sample));
-            }
-            let top_k = self.dflash.as_ref().unwrap().drafter.cfg.selector_top_k;
-            let q_probs = proposal.q_probs.as_deref().ok_or("dflash2: missing stochastic q_probs")?;
-            let (acc, bonus) = rejection_sample_stochastic(
-                &proposal.tokens,
-                &target_probs,
-                &proposal.cand_ids,
-                q_probs,
-                top_k,
-                rng_seed ^ 0x517cc1b727220a95,
-            );
-            let mut out = Vec::with_capacity(acc + 1);
-            for j in 0..acc {
-                let tok = proposal.tokens[j] as usize;
-                let logit = all_logits[j * v + tok];
-                out.push((tok, logit));
-            }
-            let bonus_logit = all_logits[acc * v + (bonus as usize)];
-            out.push((bonus as usize, bonus_logit));
-            (acc, out)
+        // 3. Acceptance on the GPU (greedy prefix match / lossless rejection sampling)
+        let (stats_ptr, out_ptr) = {
+            let df = self.dflash.as_ref().unwrap();
+            (df.spec_stats.raw(), df.spec_out.raw())
         };
+        ck(unsafe {
+            nc_spec_accept(
+                self.stream.raw(),
+                self.scratch.verify_logits.raw(),
+                self.cfg.vocab_size as i32,
+                steps as i32,
+                draft_ptr,
+                cand_ptr,
+                probs_ptr,
+                sel_k as i32,
+                stats_ptr,
+                sample.temperature,
+                sample.top_k.min(i32::MAX as usize) as i32,
+                sample.top_p,
+                sample.min_p,
+                rng_seed ^ 0x517cc1b727220a95,
+                greedy as i32,
+                self.scratch.verify_ids.raw(),
+                self.scratch.verify_vals.raw(),
+                out_ptr,
+            )
+        }, "nc_spec_accept")?;
+        if let Some(p) = prof.as_deref_mut() { p.mark(&self.stream, PH_ACCEPT)?; }
+        let n_out = 3 + 2 * steps;
+        let mut packed = vec![0i32; n_out];
+        self.dflash.as_ref().unwrap().spec_out.download_async(0, &mut packed, &self.stream)?;
+        self.stream.synchronize()?;
+        let accepted = (packed[0].max(0) as usize).min(steps);
+        let mut committed = Vec::with_capacity(accepted + 1);
+        for j in 0..accepted {
+            committed.push((packed[3 + j] as u32 as usize, f32::from_bits(packed[3 + steps + j] as u32)));
+        }
+        committed.push((packed[1] as u32 as usize, f32::from_bits(packed[2] as u32)));
 
-        // 4. Exact GDP-3 rollback + advance session pos + ingest accepted taps into drafter KV
+        // 4. Exact GDP-3 rollback + advance session pos + ingest the committed rows' taps
         let num_committed = accepted + 1;
-        if accepted < proposal.tokens.len() {
+        if accepted < steps {
             self.sessions[slot].restore_gdp_snap(&self.mtp_snaps, accepted, &self.stream)?;
         }
         self.sessions[slot].pos = old_pos + num_committed;
@@ -1891,7 +2097,18 @@ impl NemoChonkEngine {
         }
         if let Some(ref mut df) = self.dflash {
             df.drafter.ingest_taps(&self.stream, &df.blas, &mut df.session_kv[slot], df.taps.raw(), num_committed)?;
+            let st = &mut df.stats;
+            st.rounds += 1;
+            st.proposed += steps;
+            st.accepted += accepted;
+            for j in 0..steps.min(16) {
+                st.pos_tried[j] += 1;
+                if j < accepted {
+                    st.pos_acc[j] += 1;
+                }
+            }
         }
+        if let Some(p) = prof.as_deref_mut() { p.mark(&self.stream, PH_INGEST)?; }
         Ok((committed, accepted))
     }
 
@@ -1907,34 +2124,44 @@ impl NemoChonkEngine {
     }
 
     /// GPU-sampled batched decode (temperature + top-p nucleus sampling on GPU, 0 CPU logits download).
+    /// Batched decode + one draw a row under the canonical sampling law (temperature, top_k, top_p,
+    /// min_p; the same law as the DFlash2 rejection sampler), on the GPU.
+    #[allow(clippy::too_many_arguments)]
     pub fn decode_batch_sample(
         &mut self,
         slots: &[usize],
         tokens: &[u32],
         temps: &[f32],
         top_ps: &[f32],
+        top_ks: &[i32],
+        min_ps: &[f32],
         seeds: &[u64],
     ) -> Result<Vec<u32>> {
         self.run_decode_batch_inner(slots, tokens, false)?;
         let m = slots.len();
         self.scratch.sample_temps.upload_async(0, temps, &self.stream)?;
         self.scratch.sample_top_ps.upload_async(0, top_ps, &self.stream)?;
+        self.scratch.sample_top_ks.upload_async(0, top_ks, &self.stream)?;
+        self.scratch.sample_min_ps.upload_async(0, min_ps, &self.stream)?;
         self.scratch.sample_seeds.upload_async(0, seeds, &self.stream)?;
         ck(unsafe {
-            nc_sample_topp_f32_batched(
+            nc_canon_sample_rows(
                 self.stream.raw(),
                 self.scratch.verify_logits.raw(),
                 m as i32,
                 self.cfg.vocab_size as i32,
                 self.scratch.sample_temps.raw(),
                 self.scratch.sample_top_ps.raw(),
+                self.scratch.sample_top_ks.raw(),
+                self.scratch.sample_min_ps.raw(),
                 self.scratch.sample_seeds.raw(),
                 self.scratch.verify_ids.raw(),
             )
-        }, "batch_sample_topp")?;
+        }, "batch_canon_sample")?;
+        let mut ids = vec![0i32; m];
+        self.scratch.verify_ids.download_async(0, &mut ids, &self.stream)?;
         self.stream.synchronize()?;
-        let ids = self.scratch.verify_ids.download()?;
-        Ok(ids[..m].iter().map(|&id| id as u32).collect())
+        Ok(ids.iter().map(|&id| id as u32).collect())
     }
 
     /// Run one chunk (`1 <= tokens.len() <= max_m`) on session 0 and return `(argmax_id, argmax_val)`.
@@ -2014,6 +2241,11 @@ impl NemoChonkEngine {
             self.decode_graphs_dsa.get(&(0, bucket)).unwrap().launch(&self.stream)?;
         }
 
+        if let Some(ref mut df) = self.dflash {
+            if df.session_kv[0].ctx_len == start_pos {
+                df.drafter.ingest_taps(&self.stream, &df.blas, &mut df.session_kv[0], df.taps.raw(), 1)?;
+            }
+        }
         self.sessions[0].pos += 1;
         self.sessions[0].fed_tokens.push(token);
         self.stream.synchronize()?;

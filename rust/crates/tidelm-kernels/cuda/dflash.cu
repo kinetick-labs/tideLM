@@ -891,6 +891,180 @@ __global__ void __launch_bounds__(128) attn_k(
     orow[d] = tobf(gl > 0.0f ? (ga / gl) : 0.0f);
 }
 
+// Split-K GQA attention for the DFlash2 block (flash-decoding layout): one CTA per (kv head, key split)
+// serves ALL block_len x (QH/KVH) query vectors of that kv head, so every context K/V row is read from
+// memory once per kv head (attn_k re-read it once per query row and q head: 48x at B=16, the 8K-context
+// cliff). Key tiles of 64 rows staged in shared memory; each warp owns up to 6 query vectors with an
+// online softmax; split partials (m, l, acc[128]) merged in fixed split order by attn_merge_k.
+// Same masking as attn_k: per query row b, context keys [max(sliding lo, ring lo), p_hi) and block keys
+// [0, block_len) (causal: <= b). The last split (index nsplit_ctx) is the block's own keys.
+constexpr int AT_TILE = 64;
+constexpr int AT_KSTR = 65;      // words a staged K row: 64 bf16x2 + 1 pad (conflict-free per-lane rows)
+constexpr int AT_MAXG = 48;      // query vectors a kv head (16 rows x 3 heads)
+constexpr int AT_QPW = AT_MAXG / 8;
+
+__device__ __forceinline__ float2 bf2f2(uint32_t w) {
+    return make_float2(__uint_as_float(w << 16), __uint_as_float(w & 0xffff0000u));
+}
+
+__global__ void __launch_bounds__(256) attn_gqa_split_k(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ kb,
+    const __nv_bfloat16* __restrict__ vb,
+    const __nv_bfloat16* __restrict__ k_cache,
+    const __nv_bfloat16* __restrict__ v_cache,
+    long long ctx_len, long long kv_cap, int is_ring, int sliding_window, int is_causal,
+    int block_len, int QH, int KVH, float scale,
+    long long p_base, long long p_hi, long long keys_per_split, int nsplit_ctx,
+    float* __restrict__ part_ml, float* __restrict__ part_acc
+) {
+    __shared__ uint32_t sK[AT_TILE * AT_KSTR];
+    __shared__ uint32_t sV[AT_TILE * 64];
+    __shared__ uint32_t sQ[AT_MAXG * 64];
+    const int kvh = blockIdx.x;
+    const int split = blockIdx.y;
+    const int grp = QH / KVH;
+    const int G = block_len * grp;
+    const int NQ = block_len * QH;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int kvw = KVH * 128;
+
+    for (int idx = tid; idx < G * 64; idx += 256) {
+        const int g = idx >> 6, w = idx & 63;
+        const int b = g / grp, hq = kvh * grp + g % grp;
+        sQ[idx] = reinterpret_cast<const uint32_t*>(q + (long long)b * (QH * 128) + hq * 128)[w];
+    }
+
+    const bool blk = split == nsplit_ctx;
+    long long k0, k1;
+    if (blk) { k0 = 0; k1 = block_len; }
+    else {
+        k0 = p_base + (long long)split * keys_per_split;
+        k1 = k0 + keys_per_split;
+        if (k1 > p_hi) k1 = p_hi;
+    }
+
+    float m[AT_QPW], l[AT_QPW], acc[AT_QPW][4];
+    long long lo_q[AT_QPW];
+    int row_q[AT_QPW];
+#pragma unroll
+    for (int i = 0; i < AT_QPW; ++i) {
+        m[i] = -INFINITY; l[i] = 0.0f;
+        acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.0f;
+        const int g = warp + 8 * i;
+        const int b = g < G ? g / grp : 0;
+        row_q[i] = b;
+        long long lo = 0;
+        if (sliding_window > 0) {
+            const long long w_lo = ctx_len + b - (long long)sliding_window + 1;
+            if (w_lo > lo) lo = w_lo;
+        }
+        if (is_ring && ctx_len - kv_cap > lo) lo = ctx_len - kv_cap;
+        lo_q[i] = lo;
+    }
+
+    for (long long t0 = k0; t0 < k1; t0 += AT_TILE) {
+        const int n = (int)((k1 - t0) < AT_TILE ? (k1 - t0) : AT_TILE);
+        __syncthreads();
+        for (int idx = tid; idx < n * 64; idx += 256) {
+            const int key = idx >> 6, w = idx & 63;
+            const uint32_t* kr;
+            const uint32_t* vr;
+            if (blk) {
+                kr = reinterpret_cast<const uint32_t*>(kb + (long long)(t0 + key) * kvw + kvh * 128);
+                vr = reinterpret_cast<const uint32_t*>(vb + (long long)(t0 + key) * kvw + kvh * 128);
+            } else {
+                const long long p = t0 + key;
+                const long long slot = is_ring ? (p % kv_cap) : p;
+                kr = reinterpret_cast<const uint32_t*>(k_cache + slot * kvw + kvh * 128);
+                vr = reinterpret_cast<const uint32_t*>(v_cache + slot * kvw + kvh * 128);
+            }
+            sK[key * AT_KSTR + w] = kr[w];
+            sV[key * 64 + w] = vr[w];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < AT_QPW; ++i) {
+            const int g = warp + 8 * i;
+            if (g >= G) break;
+            const uint32_t* qw = sQ + g * 64;
+            const uint32_t* kr0 = sK + lane * AT_KSTR;
+            const uint32_t* kr1 = sK + (lane + 32) * AT_KSTR;
+            float d0 = 0.0f, d1 = 0.0f;
+#pragma unroll 8
+            for (int w = 0; w < 64; ++w) {
+                const float2 qq = bf2f2(qw[w]);
+                const float2 a = bf2f2(kr0[w]);
+                const float2 c = bf2f2(kr1[w]);
+                d0 = fmaf(qq.x, a.x, fmaf(qq.y, a.y, d0));
+                d1 = fmaf(qq.x, c.x, fmaf(qq.y, c.y, d1));
+            }
+            bool v0, v1;
+            if (blk) {
+                v0 = lane < n && (!is_causal || lane <= row_q[i]);
+                v1 = lane + 32 < n && (!is_causal || lane + 32 <= row_q[i]);
+            } else {
+                v0 = lane < n && t0 + lane >= lo_q[i];
+                v1 = lane + 32 < n && t0 + lane + 32 >= lo_q[i];
+            }
+            const float s0 = v0 ? d0 * scale : -INFINITY;
+            const float s1 = v1 ? d1 * scale : -INFINITY;
+            float mt = fmaxf(s0, s1);
+            for (int o = 16; o > 0; o >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, o));
+            if (mt == -INFINITY) continue;
+            const float mn = fmaxf(m[i], mt);
+            const float alpha = __expf(m[i] - mn);
+            const float p0 = v0 ? __expf(s0 - mn) : 0.0f;
+            const float p1 = v1 ? __expf(s1 - mn) : 0.0f;
+            l[i] = l[i] * alpha + p0 + p1;
+            float a0 = acc[i][0] * alpha, a1 = acc[i][1] * alpha, a2 = acc[i][2] * alpha, a3 = acc[i][3] * alpha;
+            for (int k = 0; k < n; ++k) {
+                const float pk = __shfl_sync(0xffffffffu, k < 32 ? p0 : p1, k & 31);
+                const uint2 vv = *reinterpret_cast<const uint2*>(sV + k * 64 + 2 * lane);
+                const float2 x01 = bf2f2(vv.x), x23 = bf2f2(vv.y);
+                a0 = fmaf(pk, x01.x, a0); a1 = fmaf(pk, x01.y, a1);
+                a2 = fmaf(pk, x23.x, a2); a3 = fmaf(pk, x23.y, a3);
+            }
+            acc[i][0] = a0; acc[i][1] = a1; acc[i][2] = a2; acc[i][3] = a3;
+            m[i] = mn;
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < AT_QPW; ++i) {
+        const int g = warp + 8 * i;
+        if (g >= G) break;
+        float lt = l[i];
+        for (int o = 16; o > 0; o >>= 1) lt += __shfl_xor_sync(0xffffffffu, lt, o);
+        const int b = g / grp, hq = kvh * grp + g % grp;
+        const long long qi = (long long)split * NQ + (long long)b * QH + hq;
+        if (lane == 0) {
+            part_ml[qi * 2] = m[i];
+            part_ml[qi * 2 + 1] = lt;
+        }
+        *reinterpret_cast<float4*>(part_acc + qi * 128 + 4 * lane) = make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
+    }
+}
+
+// Merge the split partials of each (row, q head) in split order; layout of out as attn_k's.
+__global__ void __launch_bounds__(128) attn_merge_k(const float* __restrict__ part_ml, const float* __restrict__ part_acc,
+                                                     int nsplit, int NQ, __nv_bfloat16* __restrict__ out) {
+    const int qi = blockIdx.x, d = threadIdx.x;
+    float gm = -INFINITY;
+    for (int s = 0; s < nsplit; ++s) gm = fmaxf(gm, part_ml[((long long)s * NQ + qi) * 2]);
+    float gl = 0.0f, ga = 0.0f;
+    if (gm != -INFINITY) {
+        for (int s = 0; s < nsplit; ++s) {
+            const float ms = part_ml[((long long)s * NQ + qi) * 2];
+            if (ms == -INFINITY) continue;
+            const float e = __expf(ms - gm);
+            gl += part_ml[((long long)s * NQ + qi) * 2 + 1] * e;
+            ga += part_acc[((long long)s * NQ + qi) * 128 + d] * e;
+        }
+    }
+    out[(long long)qi * 128 + d] = tobf(gl > 0.0f ? (ga / gl) : 0.0f);
+}
+
 // Exact chunked top-K (K <= 32) over f32 logits [rows, vocab].
 __global__ void __launch_bounds__(256) topk_f32_part_k(
     const float* __restrict__ logits,
@@ -1193,6 +1367,41 @@ extern "C" int df2_launch_attn(cudaStream_t st, const void* q, const void* kb, c
         (const __nv_bfloat16*)q, (const __nv_bfloat16*)kb, (const __nv_bfloat16*)vb,
         (const __nv_bfloat16*)k_cache, (const __nv_bfloat16*)v_cache,
         ctx_len, kv_cap, is_ring, sliding_window, is_causal, block_len, QH, KVH, scale, (__nv_bfloat16*)out);
+    return df_check();
+}
+
+// Split-K GQA attention (attn_gqa_split_k + attn_merge_k); part_ml [max_splits][block_len*QH][2],
+// part_acc [max_splits][block_len*QH][128] f32. Returns -1 (nothing launched) when the shape is not
+// covered (head_dim != 128 implied, > 48 query vectors a kv head): the caller falls back to attn_k.
+extern "C" int df2_launch_attn_split(cudaStream_t st, const void* q, const void* kb, const void* vb,
+                                     const void* k_cache, const void* v_cache, long long ctx_len, long long kv_cap,
+                                     int is_ring, int sliding_window, int is_causal, int block_len, int QH, int KVH,
+                                     float scale, void* part_ml, void* part_acc, int max_splits, void* out) {
+    if (block_len <= 0) return 0;
+    if (KVH <= 0 || QH % KVH != 0 || block_len * (QH / KVH) > df2::AT_MAXG || max_splits < 2) return -1;
+    const long long p_hi = is_ring ? ctx_len : (ctx_len < kv_cap ? ctx_len : kv_cap);
+    long long p_base = 0;
+    if (sliding_window > 0 && ctx_len - (long long)sliding_window + 1 > p_base) p_base = ctx_len - (long long)sliding_window + 1;
+    if (is_ring && ctx_len - kv_cap > p_base) p_base = ctx_len - kv_cap;
+    const long long nkeys = p_hi > p_base ? p_hi - p_base : 0;
+    int nsplit_ctx = 0;
+    long long kps = 256;
+    if (nkeys > 0) {
+        long long ns = (nkeys + 255) / 256;
+        if (ns > max_splits - 1) ns = max_splits - 1;
+        kps = (nkeys + ns - 1) / ns;
+        kps = (kps + df2::AT_TILE - 1) / df2::AT_TILE * df2::AT_TILE;
+        nsplit_ctx = (int)((nkeys + kps - 1) / kps);
+    }
+    const int nsplit = nsplit_ctx + 1;
+    df2::attn_gqa_split_k<<<dim3((unsigned)KVH, (unsigned)nsplit), 256, 0, st>>>(
+        (const __nv_bfloat16*)q, (const __nv_bfloat16*)kb, (const __nv_bfloat16*)vb,
+        (const __nv_bfloat16*)k_cache, (const __nv_bfloat16*)v_cache, ctx_len, kv_cap, is_ring, sliding_window,
+        is_causal, block_len, QH, KVH, scale, p_base, p_hi, kps, nsplit_ctx, (float*)part_ml, (float*)part_acc);
+    int rc = df_check();
+    if (rc != 0) return rc;
+    df2::attn_merge_k<<<dim3((unsigned)(block_len * QH)), 128, 0, st>>>(
+        (const float*)part_ml, (const float*)part_acc, nsplit, block_len * QH, (__nv_bfloat16*)out);
     return df_check();
 }
 

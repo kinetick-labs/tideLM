@@ -52,6 +52,10 @@ extern "C" {
     pub fn exl3m_rot_in(x: *const c_void, x_stride: c_int, pick: *const c_void, suh0: *const c_void,
                         suh1: *const c_void, out0: *mut c_void, out1: *mut c_void, rows: c_int, k: c_int,
                         slots: c_int, e: c_int, x_bf16: c_int, s: CudaStream);
+    /// `exl3m_rot_in` always on the narrow per-pick kernel (bit-identical to the m = 1 decode at any P)
+    pub fn exl3m_rot_in_narrow(x: *const c_void, x_stride: c_int, pick: *const c_void, suh0: *const c_void,
+                               suh1: *const c_void, out0: *mut c_void, out1: *mut c_void, rows: c_int, k: c_int,
+                               slots: c_int, e: c_int, x_bf16: c_int, s: CudaStream);
     /// `exl3m_rot_in` for an exlr8 pack: one rotation a row, each pick's block scales applied after it
     pub fn exl3m_rot_in_shared(x: *const c_void, x_stride: c_int, pick: *const c_void, suh0: *const c_void,
                                suh1: *const c_void, out0: *mut c_void, out1: *mut c_void, rows: c_int, k: c_int,

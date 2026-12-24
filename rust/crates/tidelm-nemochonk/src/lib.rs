@@ -29,3 +29,5 @@ pub fn ck(rc: i32, what: &str) -> Result<()> {
 }
 
 pub use tidelm_dflash::dflash2::DFlashSampleParams;
+#[cfg(feature = "cuda")]
+pub use forward::DFlashRoundStats;

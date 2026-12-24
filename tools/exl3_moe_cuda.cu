@@ -2065,7 +2065,11 @@ __global__ void __launch_bounds__(FAT_THREADS, 2) dense_prefill_fat_kernel(
     uint32_t* sh_b = reinterpret_cast<uint32_t*>(smem + FAT_STAGES * A_STAGE * 2);
 
     const LaneMap<K2> map(lane);
-    const bool ef = c_evict_first != 0;
+    // No L2 evict-first hint at K2 = 16 (8 bpw, the DFlash2 drafter): with the hinted cp.async, ptxas
+    // (CUDA 13, sm_121a) emits the B-tile LDGSTS with a misaligned uniform descriptor pair (desc[UR1])
+    // for dense_prefill_fat_kernel<CB, 16> only -> "illegal instruction" (CUDA 715) whenever
+    // exl3m_set_evict_first(1). Every other instantiation keeps the hint (cuobjdump: no odd desc[URx]).
+    const bool ef = (K2 != 16) && c_evict_first != 0;
     const uint64_t pol = ef ? l2_evict_first() : 0;
 
     float acc[FAT_MB][2][4];
@@ -3018,6 +3022,47 @@ __global__ void __launch_bounds__(64) group_small_kernel(const int* __restrict__
     if (i == 63) ucount[0] = __popc(lead0) + __popc(b);
 }
 
+// Decode grouping for 64 < P <= 256 picks (speculative verify with m = 8..16 rows x top-k): the same
+// output as group_small_kernel (leaders in first-occurrence order, members ascending, -1 padded), so
+// the grouped decode GEMMs see the same per-row work as at m = 1 and stay bit-exact. Fixed shape, graph
+// capturable; one thread per pick, eight warps.
+__global__ void __launch_bounds__(256) group_mid_kernel(const int* __restrict__ pick, int* __restrict__ uids,
+                                                        int* __restrict__ ucount, int* __restrict__ members,
+                                                        int P, int slots, int maxm) {
+    pdl_enter();
+    __shared__ int sp[256];
+    __shared__ int wcnt[8];
+    const int i = threadIdx.x, lane = i & 31, warp = i >> 5;
+    if (i < P) sp[i] = pick[i];
+    __syncthreads();
+    bool lead = false;
+    int e = 0;
+    if (i < P) {
+        e = sp[i];
+        lead = e >= 0;
+        for (int j = 0; j < i && lead; ++j)
+            if (sp[j] == e) lead = false;
+    }
+    const unsigned b = __ballot_sync(0xffffffffu, lead);
+    if (lane == 0) wcnt[warp] = __popc(b);
+    __syncthreads();
+    int before = 0;
+    for (int w = 0; w < warp; ++w) before += wcnt[w];
+    const int n = before + __popc(b & ((1u << lane) - 1u));
+    if (lead) {
+        uids[n] = e;
+        int m = 0;
+        for (int j = i; j < P && m < maxm; ++j)
+            if (sp[j] == e) members[n * maxm + m++] = (j / slots) * 32 + (j % slots);
+        for (; m < maxm; ++m) members[n * maxm + m] = -1;
+    }
+    if (i == 0) {
+        int tot = 0;
+        for (int w = 0; w < 8; ++w) tot += wcnt[w];
+        ucount[0] = tot;
+    }
+}
+
 }  // namespace exl3
 
 // ---------------------------------------------------------------- C ABI (ctypes; no torch/libtorch)
@@ -3029,8 +3074,11 @@ void exl3m_group(const int* pick, int* uids, int* ucount, int* members, int R, i
     // decode-sized: group the picks, not the arena.  E is unused here (kept for ABI stability).
     (void)E;
     const int P = R * slots;
-    EXL3_CHECK(P <= 64, "decode grouping takes at most 64 picks");
-    pdl_launch(exl3::group_small_kernel, 1, 64, 0, s, pick, uids, ucount, members, P, slots, maxm);
+    EXL3_CHECK(P <= 256, "decode grouping takes at most 256 picks");
+    if (P <= 64)
+        pdl_launch(exl3::group_small_kernel, 1, 64, 0, s, pick, uids, ucount, members, P, slots, maxm);
+    else
+        pdl_launch(exl3::group_mid_kernel, 1, 256, 0, s, pick, uids, ucount, members, P, slots, maxm);
 }
 
 static inline bool al8(const void* p) { return ((uintptr_t)p & 7) == 0; }
@@ -3082,6 +3130,19 @@ void exl3m_rot_in(const void* x, int x_stride, const int* pick, const void* suh0
                                                       (const half*)suh1, (half*)out0, (half*)out1, K, slots, E);
 }
 
+// exl3m_rot_in, always on the narrow per-pick kernel (rot_in_kernel) whatever P: the decode / verify
+// MoE path (P up to 16 x top-k) so that every row's rotated input is bit-identical to the m = 1 decode
+// (the wide rot4 forms that exl3m_rot_in picks above 64 picks round differently).
+void exl3m_rot_in_narrow(const void* x, int x_stride, const int* pick, const void* suh0, const void* suh1, void* out0,
+                         void* out1, int rows, int K, int slots, int E, int x_bf16, cudaStream_t s) {
+    dim3 grid((unsigned)(rows * slots), (unsigned)(K / 128), 2);
+    if (x_bf16)
+        pdl_launch(exl3::rot_in_kernel<__nv_bfloat16>, grid, 32, 0, s, (const __nv_bfloat16*)x, x_stride, pick,
+                   (const half*)suh0, (const half*)suh1, (half*)out0, (half*)out1, K, slots, E);
+    else
+        pdl_launch(exl3::rot_in_kernel<half>, grid, 32, 0, s, (const half*)x, x_stride, pick, (const half*)suh0,
+                   (const half*)suh1, (half*)out0, (half*)out1, K, slots, E);
+}
 // The FP8 gate/up's input (TIDELM_FP8_GU, prefill-pg): rot_in8 into out0 / out1 (the fp16 buffers: e4m3 rows
 // [P][K], then the P float scales at byte P * K).
 void exl3m_rot_in8(const void* x, int x_stride, const int* pick, const void* suh0, const void* suh1, void* out0,

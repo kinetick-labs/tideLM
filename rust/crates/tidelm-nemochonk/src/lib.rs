@@ -9,6 +9,9 @@
 
 pub mod config;
 pub mod pack;
+pub mod overlay;
+#[cfg(feature = "cuda")]
+pub mod overlay_apply;
 pub mod reference;
 
 #[cfg(feature = "cuda")]

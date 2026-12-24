@@ -104,6 +104,11 @@ if [[ -n "${NEMOCHONK_MODEL_DIR:-}" ]]; then
           --evict-first "${NC_EVICT_FIRST:-1}"
           --graph "${NC_GRAPH:-1}"
           --default-max-tokens "${NC_DEFAULT_MAX_TOKENS:-16384}")
+    if [[ -n "${NC_TRUNK_OVERLAY:-}" ]]; then
+        [[ -e "$NC_TRUNK_OVERLAY" ]] || err "NC_TRUNK_OVERLAY=$NC_TRUNK_OVERLAY does not exist"
+        ro+=("$NC_TRUNK_OVERLAY")
+        args+=(--trunk-overlay "$NC_TRUNK_OVERLAY")
+    fi
 elif [[ -n "${GLM_MODEL_DIR:-}" ]]; then
     MODEL_DIR=$GLM_MODEL_DIR
     want() { [[ "${!1:-$2}" == "$3" ]] || err "the Rust GLM engine runs $1=$3 only (profile: ${!1:-$2})"; }

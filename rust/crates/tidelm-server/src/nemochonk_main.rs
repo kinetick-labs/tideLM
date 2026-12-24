@@ -1758,11 +1758,12 @@ fn run_mtp_decode(
 }
 
 pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
-    const VALUED: [&str; 21] = [
+    const VALUED: [&str; 22] = [
         "--model-dir", "--max-seq", "--kv-tokens", "--lanes", "--max-sessions", "--chunk",
         "--host", "--port", "--served-model-name", "--vision", "--vision-max-edge",
         "--mtp", "--smoke-tokens", "--smoke-steps", "--pdl", "--evict-first", "--graph",
         "--profile", "--bench-prefill", "--default-max-tokens", "--api-key",
+        "--trunk-overlay",
     ];
     let mut i = 1;
     while i < args.len() {
@@ -1809,7 +1810,10 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
     let t0 = Instant::now();
     let cfg = load_config(&model_dir)?;
     let pack = PackLayout::discover(&model_dir)?;
-    let weights = NemoChonkWeights::load(&cfg, &pack)?;
+    // Opt-in quantized trunk / LM-head overlay (.ncto v1 or native EXL3 safetensors).
+    // Absent: the default load path, unchanged.
+    let trunk_overlay = arg(args, "--trunk-overlay").map(PathBuf::from);
+    let weights = NemoChonkWeights::load_with_overlay(&cfg, &pack, trunk_overlay.as_deref())?;
     let vision_weights = if vision_flag != 0 {
         PixtralVisionWeights::load(&cfg, &pack)?
     } else {

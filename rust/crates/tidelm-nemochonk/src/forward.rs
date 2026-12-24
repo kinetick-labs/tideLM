@@ -133,6 +133,8 @@ struct Scratch {
     exl3_single_uid: DeviceBuffer<i32>,
     exl3_single_cnts: DeviceBuffer<i32>,
     exl3_single_mem: DeviceBuffer<i32>,
+    /// Opt-in trunk overlay: fused [q|k|v(|z)] projection output [max_m, 18432] BF16.
+    ov_fused: DeviceBuffer<u16>,
     logits_f32: DeviceBuffer<f32>,
     argmax_id: DeviceBuffer<i32>,
     argmax_val: DeviceBuffer<f32>,
@@ -231,6 +233,7 @@ impl Scratch {
             exl3_single_uid: DeviceBuffer::from_slice(&[0i32])?,
             exl3_single_cnts: DeviceBuffer::from_slice(&single_cnts)?,
             exl3_single_mem: DeviceBuffer::from_slice(&single_mem)?,
+            ov_fused: DeviceBuffer::zeroed(max_m * (cfg.gdp_conv_channels() + cfg.gdp_out_dim()).max(cfg.num_attention_heads * cfg.head_dim + 2 * cfg.head_dim))?,
             logits_f32: DeviceBuffer::zeroed(cfg.vocab_size)?,
             argmax_id: DeviceBuffer::zeroed(1)?,
             argmax_val: DeviceBuffer::zeroed(1)?,
@@ -601,6 +604,16 @@ impl NemoChonkEngine {
         self.exl3_dense(w2, self.scratch.mlp_h.raw(), w1.n, out, ldy, rows, true)
     }
 
+    /// Device 2D copy of `rows` rows of `width` BF16 columns (pitches in elements).
+    fn copy2d(&self, dst: *mut c_void, dpitch: usize, src: *const c_void, spitch: usize, width: usize, rows: usize) -> Result<()> {
+        ck(unsafe {
+            tidelm_cuda::ffi::cudaMemcpy2DAsync(
+                dst, dpitch * 2, src, spitch * 2, width * 2, rows,
+                tidelm_cuda::ffi::MEMCPY_DEVICE_TO_DEVICE, self.stream.raw(),
+            )
+        }, "overlay split copy2d")
+    }
+
     fn bf16_linear(&self, w: &Bf16Linear, x: *const c_void, rows: usize, y_bf16: *mut c_void, y_f32: *mut c_void) -> Result<()> {
         let st = self.stream.raw();
         let rc = unsafe {
@@ -779,10 +792,18 @@ impl NemoChonkEngine {
                     let out_dim = self.cfg.gdp_out_dim();
 
                     mark_start(&ev_a)?;
+                    if let Some(fused) = gdp.qkvz_fused.as_ref() {
+                        // Opt-in trunk overlay: one fused [wq|wk|wv|wo_gate] GEMM, then split rows.
+                        let fn_ = fused.n;
+                        self.exl3_dense(fused, self.scratch.x.raw(), h, self.scratch.ov_fused.raw(), fn_, m, true)?;
+                        self.copy2d(self.scratch.gdp_qkv.raw(), c, self.scratch.ov_fused.raw(), fn_, c, m)?;
+                        self.copy2d(self.scratch.gdp_gate.raw(), out_dim, self.scratch.ov_fused.ptr_at(c), fn_, out_dim, m)?;
+                    } else {
                     self.exl3_dense(&gdp.wq, self.scratch.x.raw(), h, self.scratch.gdp_qkv.ptr_at(0), c, m, true)?;
                     self.exl3_dense(&gdp.wk, self.scratch.x.raw(), h, self.scratch.gdp_qkv.ptr_at(q_dim), c, m, true)?;
                     self.exl3_dense(&gdp.wv, self.scratch.x.raw(), h, self.scratch.gdp_qkv.ptr_at(q_dim + k_dim), c, m, true)?;
                     self.exl3_dense(&gdp.wo_gate, self.scratch.x.raw(), h, self.scratch.gdp_gate.raw(), out_dim, m, true)?;
+                    }
                     self.bf16_linear(&gdp.decay_beta, self.scratch.x.raw(), m, self.scratch.gdp_db.raw(), std::ptr::null_mut())?;
                     if let Some(p) = prof.as_deref_mut() { p.gdp_proj_ms += mark_end(&ev_a, &ev_b)?; }
 
@@ -821,9 +842,18 @@ impl NemoChonkEngine {
                     let kv_dim = self.cfg.head_dim;
 
                     mark_start(&ev_a)?;
+                    if let Some(fused) = smqa.qkv_fused.as_ref() {
+                        // Opt-in trunk overlay: one fused [wq|wk|wv] GEMM, then split rows.
+                        let fn_ = fused.n;
+                        self.exl3_dense(fused, self.scratch.x.raw(), h, self.scratch.ov_fused.raw(), fn_, m, true)?;
+                        self.copy2d(self.scratch.smqa_q.raw(), q_dim, self.scratch.ov_fused.raw(), fn_, q_dim, m)?;
+                        self.copy2d(self.scratch.smqa_k.raw(), kv_dim, self.scratch.ov_fused.ptr_at(q_dim), fn_, kv_dim, m)?;
+                        self.copy2d(self.scratch.smqa_v.raw(), kv_dim, self.scratch.ov_fused.ptr_at(q_dim + kv_dim), fn_, kv_dim, m)?;
+                    } else {
                     self.exl3_dense(&smqa.wq, self.scratch.x.raw(), h, self.scratch.smqa_q.raw(), q_dim, m, true)?;
                     self.exl3_dense(&smqa.wk, self.scratch.x.raw(), h, self.scratch.smqa_k.raw(), kv_dim, m, true)?;
                     self.exl3_dense(&smqa.wv, self.scratch.x.raw(), h, self.scratch.smqa_v.raw(), kv_dim, m, true)?;
+                    }
                     if let Some(p) = prof.as_deref_mut() { p.smqa_proj_ms += mark_end(&ev_a, &ev_b)?; }
 
                     let sstate = &self.kv_pool.smqa[spec.mixer_slot];
@@ -1441,10 +1471,18 @@ impl NemoChonkEngine {
                     let g_stride = self.cfg.gdp_n_v_heads;
                     let b_stride = self.cfg.gdp_n_v_heads * self.cfg.gdp_num_householder;
 
+                    if let Some(fused) = gdp.qkvz_fused.as_ref() {
+                        // Opt-in trunk overlay: one fused [wq|wk|wv|wo_gate] GEMM, then split rows.
+                        let fn_ = fused.n;
+                        self.exl3_dense(fused, self.scratch.x.raw(), h, self.scratch.ov_fused.raw(), fn_, m, true)?;
+                        self.copy2d(self.scratch.gdp_qkv.raw(), c, self.scratch.ov_fused.raw(), fn_, c, m)?;
+                        self.copy2d(self.scratch.gdp_gate.raw(), out_dim, self.scratch.ov_fused.ptr_at(c), fn_, out_dim, m)?;
+                    } else {
                     self.exl3_dense(&gdp.wq, self.scratch.x.raw(), h, self.scratch.gdp_qkv.ptr_at(0), c, m, true)?;
                     self.exl3_dense(&gdp.wk, self.scratch.x.raw(), h, self.scratch.gdp_qkv.ptr_at(q_dim), c, m, true)?;
                     self.exl3_dense(&gdp.wv, self.scratch.x.raw(), h, self.scratch.gdp_qkv.ptr_at(q_dim + k_dim), c, m, true)?;
                     self.exl3_dense(&gdp.wo_gate, self.scratch.x.raw(), h, self.scratch.gdp_gate.raw(), out_dim, m, true)?;
+                    }
                     self.bf16_linear(&gdp.decay_beta, self.scratch.x.raw(), m, self.scratch.gdp_db.raw(), std::ptr::null_mut())?;
 
                     let (has_lb, lb) = match self.cfg.gdp_decay_lower_bound { Some(v) => (1, v), None => (0, 0.0) };
@@ -1494,9 +1532,18 @@ impl NemoChonkEngine {
                     let dsa_w_dim = self.cfg.dsa_n_heads;
                     let scale = 1.0f32 / (self.cfg.head_dim as f32).sqrt();
 
+                    if let Some(fused) = smqa.qkv_fused.as_ref() {
+                        // Opt-in trunk overlay: one fused [wq|wk|wv] GEMM, then split rows.
+                        let fn_ = fused.n;
+                        self.exl3_dense(fused, self.scratch.x.raw(), h, self.scratch.ov_fused.raw(), fn_, m, true)?;
+                        self.copy2d(self.scratch.smqa_q.raw(), q_dim, self.scratch.ov_fused.raw(), fn_, q_dim, m)?;
+                        self.copy2d(self.scratch.smqa_k.raw(), kv_dim, self.scratch.ov_fused.ptr_at(q_dim), fn_, kv_dim, m)?;
+                        self.copy2d(self.scratch.smqa_v.raw(), kv_dim, self.scratch.ov_fused.ptr_at(q_dim + kv_dim), fn_, kv_dim, m)?;
+                    } else {
                     self.exl3_dense(&smqa.wq, self.scratch.x.raw(), h, self.scratch.smqa_q.raw(), q_dim, m, true)?;
                     self.exl3_dense(&smqa.wk, self.scratch.x.raw(), h, self.scratch.smqa_k.raw(), kv_dim, m, true)?;
                     self.exl3_dense(&smqa.wv, self.scratch.x.raw(), h, self.scratch.smqa_v.raw(), kv_dim, m, true)?;
+                    }
                     self.bf16_linear(&smqa.idx_wk, self.scratch.x.raw(), m, self.scratch.dsa_k_raw.raw(), std::ptr::null_mut())?;
                     ck(unsafe { nc_layernorm_bf16(st, self.scratch.dsa_k_raw.raw(), smqa.idx_k_norm_w.raw(), smqa.idx_k_norm_b.raw(), self.scratch.dsa_k_norm.raw(), m as i32, self.cfg.dsa_head_dim as i32, self.cfg.dsa_norm_eps) }, "batch_dsa_knorm")?;
 

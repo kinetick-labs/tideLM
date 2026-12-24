@@ -66,6 +66,21 @@ pub struct Exl3Linear {
 }
 
 impl Exl3Linear {
+    /// Build from host arrays (trellis in `[K/16, N/16, tw]` order), for `--trunk-overlay`.
+    pub fn from_host(k: usize, n: usize, k2: i32, trellis: &[u16], suh: &[u16], svh: &[u16]) -> Result<Self> {
+        let trellis = DeviceBuffer::from_slice(trellis)?;
+        let suh = DeviceBuffer::from_slice(suh)?;
+        let svh = DeviceBuffer::from_slice(svh)?;
+        let ptr_table = DeviceBuffer::from_slice(&[trellis.raw() as i64])?;
+        let k2_table = DeviceBuffer::from_slice(&[k2])?;
+        Ok(Self { k, n, k2, cb: CB_MUL1, trellis, suh, svh, ptr_table, k2_table })
+    }
+
+    /// Device bytes read per use (trellis + suh + svh).
+    pub fn device_bytes(&self) -> usize {
+        2 * (self.trellis.len() + self.suh.len() + self.svh.len())
+    }
+
     pub fn load(shard: &Shard, prefix: &str) -> Result<Self> {
         let mul_name = format!("{prefix}.mul1");
         let mul_bytes = read_tensor_bytes(shard, &mul_name)?;
@@ -198,6 +213,9 @@ pub struct GdpWeights {
     pub a_log: DeviceBuffer<u16>,
     pub dt_bias: DeviceBuffer<u16>,
     pub o_norm: DeviceBuffer<u16>,
+    /// Opt-in trunk overlay: `wq | wk | wv | wo_gate` fused along N (Basalt `.ncto`).
+    /// `None` on the default path.
+    pub qkvz_fused: Option<Exl3Linear>,
 }
 
 pub struct SparseMqaWeights {
@@ -213,6 +231,8 @@ pub struct SparseMqaWeights {
     pub idx_weights_proj: Bf16Linear,
     pub idx_k_norm_w: DeviceBuffer<u16>,
     pub idx_k_norm_b: DeviceBuffer<u16>,
+    /// Opt-in trunk overlay: `wq | wk | wv` fused along N (Basalt `.ncto`). `None` by default.
+    pub qkv_fused: Option<Exl3Linear>,
 }
 
 pub enum MixerWeights {
@@ -386,6 +406,11 @@ fn load_conn(shard: &Shard, layer: usize, kind: &str) -> Result<WideConnWeights>
 
 impl NemoChonkWeights {
     pub fn load(cfg: &NemoChonkConfig, pack: &PackLayout) -> Result<Self> {
+        Self::load_with_overlay(cfg, pack, None)
+    }
+
+    /// Default load, then (only when `overlay` is `Some`) apply the opt-in trunk overlay.
+    pub fn load_with_overlay(cfg: &NemoChonkConfig, pack: &PackLayout, overlay: Option<&Path>) -> Result<Self> {
         let trunk = Shard::open(&pack.trunk_shard)?;
         let exl3 = Shard::open(&pack.exl3_trunk)?;
 
@@ -429,6 +454,7 @@ impl NemoChonkWeights {
                         a_log: upload_bf16(&trunk, &format!("layers.{ml}.attention.decay.A_log"))?,
                         dt_bias: upload_bf16(&trunk, &format!("layers.{ml}.attention.decay.dt_bias"))?,
                         o_norm: upload_bf16(&trunk, &format!("layers.{ml}.attention.o_norm.weight"))?,
+                        qkvz_fused: None,
                     })
                 }
                 MixerKind::SparseMqa => MixerWeights::SparseMqa(SparseMqaWeights {
@@ -443,6 +469,7 @@ impl NemoChonkWeights {
                     idx_weights_proj: Bf16Linear::load(&trunk, &format!("layers.{ml}.attention.indexer.weights_proj.weight"))?,
                     idx_k_norm_w: upload_bf16(&trunk, &format!("layers.{ml}.attention.indexer.k_norm.weight"))?,
                     idx_k_norm_b: upload_bf16(&trunk, &format!("layers.{ml}.attention.indexer.k_norm.bias"))?,
+                    qkv_fused: None,
                 }),
             };
 
@@ -482,6 +509,10 @@ impl NemoChonkWeights {
         }
 
         let mtp = MtpWeights::load_opt(cfg, &trunk, pack.draft_head.as_deref())?;
-        Ok(Self { embed, blocks, readout_logit, final_norm, lm_head, mtp })
+        let mut w = Self { embed, blocks, readout_logit, final_norm, lm_head, mtp };
+        if let Some(path) = overlay {
+            crate::overlay_apply::apply_trunk_overlay(&mut w, cfg, &trunk, path)?;
+        }
+        Ok(w)
     }
 }
